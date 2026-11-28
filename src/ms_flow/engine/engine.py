@@ -542,8 +542,8 @@ class Engine:
         journal.close()
 
     def submit(self, executor: str, fn, chunks, *, cpu: float = 1, gpu: float = 0, mem_mb: float = 0,
-               window: int | None = None, max_cpu: float | None = None, priority: int = 0,
-               total: int | None = None, name: str = "", journal: str | None = None, key: str | None = None,
+               window: int | None = None, grow_window: bool = True, max_cpu: float | None = None,
+               priority: int = 0, total: int | None = None, name: str = "", journal: str | None = None, key: str | None = None,
                after=(), retries: int = 0, retry_wait: float = 1.0, timeout: float | None = None,
                batch: int | None = None, batched: bool = False, autobatch: bool | int | None = None,
                progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(),
@@ -558,7 +558,8 @@ class Engine:
         Chunks that take well under a task's worth of time travel several to a task where the
         executor allows it; each still succeeds, fails and is recorded on its own. Left to
         itself the window grows with them, since such chunks are small by construction: it holds
-        `default_window` tasks.
+        `default_window` tasks. Without `grow_window` it stays `default_window` chunks, for chunks
+        heavy in memory: packs then shrink to fit it, as under a `window` the caller set.
         `batch` settles it instead: that many chunks to a task, fewer only in the last one and
         where chunks with different needs meet. With `batched`, `fn` takes the list of payloads
         of a task and returns one result for each, in order; if it raises, all of them failed.
@@ -661,7 +662,7 @@ class Engine:
         job.does = tuple(steps)
         job.thread = thread and slot.threads
         job.window = max(window or default_window(slot.impl.capacity, batch or 1), batch or 1)
-        job.pace, job.pack, job.elastic, job.mean = 0.0, batch or 1, window is None, None
+        job.pace, job.pack, job.elastic, job.mean = 0.0, batch or 1, window is None and grow_window, None
         job.auto = _Autobatch(batch, getattr(slot.impl, "batch_max", 0), getattr(slot.impl, "task_seconds", 0),
                               start) if autobatch else None
         if job.auto is not None:
