@@ -556,6 +556,43 @@ def test_short_chunks_share_a_task_and_long_ones_do_not(monkeypatch):
         assert "worker process died" in died.error and pool.tasks < 1500 and engine.tokens.free[0] == 4
 
 
+@pytest.mark.slow
+def test_chunks_that_turn_slow_never_leave_workers_idle_behind_a_shrunk_window():
+    # Fast chunks first pack many to a task; once they turn slow the packs shrink, and so did the
+    # window, below what the big tasks still held: the job sent nothing until they drained.
+    payloads = [{"idx": i, "s": 0.005} for i in range(12)] + [{"idx": i, "s": 0.3} for i in range(12, 132)]
+    with Engine(cpus=4, mem_mb=0) as engine:
+        engine.register("process", ProcessExecutor(4))
+        job_id = engine.submit("process", workers.nap, payloads)
+        job, worst = engine._jobs[job_id], 0
+        while job.finished.wait(0.02) is False:
+            worst = max(worst, job.open - job.window)
+        assert engine.status(job_id).chunks_done == 132
+    assert worst <= 0, f"{worst} chunks in flight past the window"
+
+
+def test_a_worker_that_is_slow_to_start_does_not_make_its_tasks_bigger():
+    # A fresh worker's first trip also starts it and imports what the function needs: taken as
+    # what every trip costs, it packed chunks of a second into tasks of minutes.
+    from benchmarks.refactor_optimization import slow_start
+
+    with Engine(cpus=4, mem_mb=0) as engine:
+        pool = _CountingPool(4)
+        pool.sizes = []
+        engine.register("process", pool)
+        job = engine.wait(engine.submit("process", slow_start.nap, [{"idx": i, "s": 0.5} for i in range(24)]), 120)
+    assert job.chunks_done == 24 and max(pool.sizes) == 1, pool.sizes
+
+
+def test_a_job_says_what_its_tasks_do_and_how_long_a_chunk_takes():
+    with Engine(cpus=2, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(2))
+        job_id = engine.submit("thread", workers.nap, [{"idx": i, "s": 0.05} for i in range(6)], steps=("nap", "answer"))
+        snapshot = engine.wait(job_id, 30)
+    assert snapshot.task_steps == ("nap", "answer") and snapshot.chunks_per_task == 1
+    assert 0.04 < snapshot.chunk_seconds < 0.5
+
+
 class _FarPool(_CountingPool):
     """A pool whose every task costs 10 ms to hand out, as a remote one's would."""
 
