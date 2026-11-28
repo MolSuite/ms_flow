@@ -335,9 +335,9 @@ def test_a_commit_keeps_the_index_in_arrow(tmp_path, monkeypatch):
                     return real(path, *args)
                 return guarded
 
-            def arrow_only(path, info, rows):
+            def arrow_only(path, info, rows, *args):
                 assert not mine(path) or isinstance(rows, pa.Table), "the index rebuilt from Python rows"
-                return save(path, info, rows)
+                return save(path, info, rows, *args)
 
             monkeypatch.setattr(container, "read_index", no_rows(read))
             monkeypatch.setattr(shard, "_index", no_rows(index))

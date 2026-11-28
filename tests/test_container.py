@@ -578,3 +578,38 @@ def test_a_shard_over_2_gib_and_an_end_over_4_gib_are_read(tmp_path):
 
 if __name__ == "__main__" and sys.argv[1:2] == ["child"]:
     _child(sys.argv[2])
+
+
+def test_a_part_is_never_synced_and_contiguous_shards_are_one_read(tmp_path, monkeypatch):
+    """`write_table` writes a part the parent copies (I12): no sync. A read of shards next to each
+    other on disk is one read; a gap starts another, and every checksum is still checked."""
+    from ms_flow.core.data.shard import write_table
+
+    synced = []
+    monkeypatch.setattr(c, "_sync", lambda file: synced.append(file))
+    monkeypatch.setattr(c, "_sync_dir", lambda folder: synced.append(folder))
+    write_table(tmp_path / "part.arrows", pa.table({"x": list(range(10))}))
+    assert synced == []
+
+    path = tmp_path / "c.arrows"
+    schema = pa.schema([("x", pa.int64())])
+    appender = c.Appender.create(path, schema)
+    appender.commit([c.encode(schema, [pa.record_batch([pa.array([n])], schema=schema)],
+                              {"base_id": n, "slot_count": 1, "n_records": 1}) for n in range(4)])
+    assert synced  # a container is
+    info, rows = c.read_index(path)
+    fills = []
+    fill = c._fill
+    monkeypatch.setattr(c, "_fill", lambda *a: fills.append(a[2]) or fill(*a))
+    assert c.read_table(path, info, rows)["x"].to_pylist() == [0, 1, 2, 3]
+    assert fills == [0, rows[0]["offset"]]  # the head, then the four shards at once
+    fills.clear()
+    assert c.read_table(path, info, [rows[0], rows[1], rows[3]])["x"].to_pylist() == [0, 1, 3]
+    assert fills == [0, rows[0]["offset"], rows[3]["offset"]]
+    with open(path, "r+b") as file:  # a byte of the last shard changed
+        file.seek(rows[3]["offset"] + rows[3]["length"] - 1)
+        last = file.read(1)
+        file.seek(-1, 1)
+        file.write(bytes([last[0] ^ 0xFF]))
+    with pytest.raises(c.Damaged, match="shard 3"):
+        c.read_table(path, info, rows)
