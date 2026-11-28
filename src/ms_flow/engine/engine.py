@@ -52,6 +52,15 @@ _PER_CHUNK = ("_cpu_required", "_gpu_required", "_mem_mb")  # in the order of a 
 # under _TASK_SECONDS, which is that for a local process (~1 ms a task with every core busy).
 # ponytail: _PACK_MAX also caps a remote executor's packs; raise it if its trips stay above 1 %.
 _TASK_SECONDS, _TRIPS, _PACK_MAX = 0.1, 100, 64
+_HEADROOM = 16  # the most tasks a default window holds beyond one per worker
+
+
+def default_window(capacity: int, pack: int = 1) -> int:
+    """Chunks a window holds when the caller sets none: two tasks per worker on a small executor,
+    toward one on a big one (`capacity + min(capacity, 16)` tasks), so a cluster does not read
+    twice its workers ahead into the engine's memory. Each task is `pack` chunks."""
+    capacity = max(1, int(capacity))
+    return (capacity + min(capacity, _HEADROOM)) * max(1, int(pack))
 # Autobatch: one task of the job's size, then of twice and _STEPS times it; the size kept gets
 # through _SHARE of the most any size could.
 _SHARE, _STEPS = 0.95, 3
@@ -548,7 +557,8 @@ class Engine:
         and delivered result, and how many more may be read ahead.
         Chunks that take well under a task's worth of time travel several to a task where the
         executor allows it; each still succeeds, fails and is recorded on its own. Left to
-        itself the window grows with them, since such chunks are small by construction.
+        itself the window grows with them, since such chunks are small by construction: it holds
+        `default_window` tasks.
         `batch` settles it instead: that many chunks to a task, fewer only in the last one and
         where chunks with different needs meet. With `batched`, `fn` takes the list of payloads
         of a task and returns one result for each, in order; if it raises, all of them failed.
@@ -650,14 +660,14 @@ class Engine:
         job.batch, job.batched, job.fine, job.label = batch or 0, batched, progress, label
         job.does = tuple(steps)
         job.thread = thread and slot.threads
-        job.window = max(window or 2 * slot.impl.capacity * (batch or 1), batch or 1)
+        job.window = max(window or default_window(slot.impl.capacity, batch or 1), batch or 1)
         job.pace, job.pack, job.elastic, job.mean = 0.0, batch or 1, window is None, None
         job.auto = _Autobatch(batch, getattr(slot.impl, "batch_max", 0), getattr(slot.impl, "task_seconds", 0),
                               start) if autobatch else None
         if job.auto is not None:
             job.pack = job.auto.size
             if job.elastic:
-                job.window = max(job.window, 2 * slot.impl.capacity * job.pack)
+                job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
         job.priority, job.on_result, job.on_error, job.on_terminal = priority, on_result, on_error, on_terminal
         job.on_results, job.on_finish, job.finishing = on_results, on_finish, False
         job.status, job.chunks = WAITING if job.after else RUNNING, chunks
@@ -961,7 +971,7 @@ class Engine:
                 task = max(_TASK_SECONDS, _TRIPS * slot.trip)
                 job.pack = max(1, min(int(task / job.pace), _PACK_MAX))
                 if job.elastic:  # never smaller: a window under what is in flight sends nothing
-                    job.window = max(job.window, 2 * slot.impl.capacity * job.pack)
+                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
                 else:  # a window the caller set: packs never so big that it holds under a task per worker
                     job.pack = max(1, min(job.pack, job.window // slot.impl.capacity))
             elif job.auto is not None:
@@ -971,7 +981,7 @@ class Engine:
                 log.info("job %s: task of %d on %s, %.1f s: %s", job.id, n, used.get("where") or "?", took * n,
                          _told(used))
                 if job.elastic:  # never smaller: what is already read ahead stays readable
-                    job.window = max(job.window, 2 * slot.impl.capacity * job.pack)
+                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
                 if job.auto.settled and not settled:
                     log.info("job %s: %d chunks to a task (autobatch, from %d)", job.id, job.pack, job.batch)
                 elif job.pack != was and not job.auto.settled:
