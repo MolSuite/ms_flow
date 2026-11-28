@@ -168,6 +168,8 @@ class Group(NamedTuple):
     part: str | None = None
     meta: str | None = None
     retired: bool = False
+    stat_min: float | None = None  # the app's number of the shard's rows (`write_table`); None: not given
+    stat_max: float | None = None
 
 
 def _tmp(path: Path) -> Path:
@@ -642,7 +644,8 @@ def _index(path: Path) -> tuple[dict, list[dict], dict, list[Group]]:
         raise ValueError(f"{path}: unsupported shard format {header.get('format')!r}")
     groups = [Group(int(r["base_id"]), int(r["slot_count"]), int(r["n_records"]), r["scope"], r["origin"],
                     int(r["n_dropped"]),
-                    int(r["shard"]), r["present"], r["part"], r["meta"], bool(r["retired"]))
+                    int(r["shard"]), r["present"], r["part"], r["meta"], bool(r["retired"]),
+                    r["stat_min"], r["stat_max"])
               for r in rows]
     if len(_INDEXES) >= 256:
         _INDEXES.clear()
@@ -652,10 +655,12 @@ def _index(path: Path) -> tuple[dict, list[dict], dict, list[Group]]:
 
 def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | None = None,
                 origin: int | None = None, base_id: int = 0, slot_count: int | None = None,
-                max_rows: int = 4096) -> Path:
+                max_rows: int = 4096, stat_min: float | None = None, stat_max: float | None = None) -> Path:
     """``table`` as a part container of one shard, for a `ContainerWriter` (the worker encodes, the
     parent copies bytes: I12). Rows of the app's own schema, no scope: they are no dataset's
-    records, so no cut counts on them. ``meta``: a few facts of the part, as JSON."""
+    records, so no cut counts on them. ``meta``: a few facts of the part, as JSON. ``stat_min``,
+    ``stat_max``: the lowest and highest of one value of its rows, the app's to choose (`Group`):
+    what lets a reader skip the shard."""
     import json
 
     from ms_flow.core.data import container
@@ -665,7 +670,9 @@ def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | No
     _unlink_container(tmp)
     attrs = {"base_id": int(base_id), "slot_count": table.num_rows if slot_count is None else int(slot_count),
              "n_records": table.num_rows, "origin": origin, "part": str(part),
-             "meta": json.dumps(meta, separators=(",", ":"), default=str) if meta else None}
+             "meta": json.dumps(meta, separators=(",", ":"), default=str) if meta else None,
+             "stat_min": None if stat_min is None else float(stat_min),
+             "stat_max": None if stat_max is None else float(stat_max)}
     try:
         appender = container.Appender.create(tmp, table.schema, {"format": TABLE_FORMAT})
         appender.commit([container.encode(table.schema, table.to_batches(max_chunksize=max_rows), attrs)])

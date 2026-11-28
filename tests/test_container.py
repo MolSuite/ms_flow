@@ -578,3 +578,23 @@ def test_a_shard_over_2_gib_and_an_end_over_4_gib_are_read(tmp_path):
 
 if __name__ == "__main__" and sys.argv[1:2] == ["child"]:
     _child(sys.argv[2])
+
+
+def test_a_shard_keeps_the_numbers_its_writer_gave_and_an_old_index_reads_them_as_null(tmp_path):
+    """`stat_min`/`stat_max` of a part go with its bytes into a container; an index written before
+    the columns existed reads with them null (always read)."""
+    from ms_flow.core.data import shard
+    from ms_flow.core.data.shard import file_groups, write_table
+
+    part = write_table(tmp_path / "part.arrows", pa.table({"x": [3.0, -2.0]}), stat_min=-2.0, stat_max=3.0)
+    bare = write_table(tmp_path / "bare.arrows", pa.table({"x": [1.0]}))
+    path = tmp_path / "c.arrows"
+    appender = c.Appender.create(path, pa.schema([("x", pa.float64())]), {"format": shard.TABLE_FORMAT})
+    appender.append([part, bare])
+    assert [(g.stat_min, g.stat_max) for g in file_groups(path)] == [(-2.0, 3.0), (None, None)]
+
+    info, table = c.read_index_table(path)
+    c._save_index(path, info, table.drop_columns(["stat_min", "stat_max"]))  # as an older version wrote it
+    assert [(g.stat_min, g.stat_max) for g in file_groups(path)] == [(None, None), (None, None)]
+    c.Appender(path).append([part])  # and it takes new shards
+    assert [(g.stat_min, g.stat_max) for g in file_groups(path)][-1] == (-2.0, 3.0)

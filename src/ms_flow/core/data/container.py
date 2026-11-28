@@ -21,9 +21,13 @@ _INDEX = pa.schema([
     ("n_batches", pa.uint32()), ("base_id", pa.uint64()), ("slot_count", pa.uint64()),
     ("n_records", pa.uint32()), ("n_dropped", pa.uint32()), ("scope", pa.int64()), ("origin", pa.int64()),
     ("part", pa.string()), ("meta", pa.string()), ("present", pa.binary()), ("retired", pa.bool_()),
+    # A number per shard the app may give (its rows' lowest and highest of one value): a reader
+    # skips the shards that cannot hold what it looks for. Null: not given, always read.
+    ("stat_min", pa.float64()), ("stat_max", pa.float64()),
 ])
 _REQUIRED = ("n_batches", "n_records", "base_id", "slot_count")
-_ATTRS = ("base_id", "slot_count", "n_records", "n_dropped", "scope", "origin", "part", "meta", "present")
+_ATTRS = ("base_id", "slot_count", "n_records", "n_dropped", "scope", "origin", "part", "meta", "present",
+          "stat_min", "stat_max")
 
 
 class Damaged(ValueError):
@@ -182,7 +186,11 @@ def parse_index(data: bytes, path="an index") -> tuple[dict, pa.Table]:
     info = json.loads(table.schema.metadata[KEY])
     if info.get("format") != FORMAT:
         raise ValueError(f"{path}: unsupported container format {info.get('format')!r}")
-    return info, table.replace_schema_metadata(None).combine_chunks()
+    table = table.replace_schema_metadata(None).combine_chunks()
+    for field in _INDEX:  # an index from before a column was added: null there
+        if field.name not in table.column_names:
+            table = table.append_column(field, pa.nulls(table.num_rows, field.type))
+    return info, table.select(_INDEX.names)
 
 
 def index_end(info: dict, table: pa.Table) -> int:
