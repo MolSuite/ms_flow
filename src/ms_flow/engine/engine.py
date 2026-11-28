@@ -962,6 +962,8 @@ class Engine:
                 job.pack = max(1, min(int(task / job.pace), _PACK_MAX))
                 if job.elastic:  # never smaller: a window under what is in flight sends nothing
                     job.window = max(job.window, 2 * slot.impl.capacity * job.pack)
+                else:  # a window the caller set: packs never so big that it holds under a task per worker
+                    job.pack = max(1, min(job.pack, job.window // slot.impl.capacity))
             elif job.auto is not None:
                 settled, was, n = job.auto.settled, job.auto.size, len(pack) if pack else 1
                 job.auto.seen(n, took * n, used.get("where", ""))
