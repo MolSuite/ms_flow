@@ -557,6 +557,19 @@ def test_short_chunks_share_a_task_and_long_ones_do_not(monkeypatch):
 
 
 @pytest.mark.slow
+def test_a_window_the_caller_set_is_never_packed_under_a_task_per_worker():
+    # Short chunks pack many to a task; under a window the caller fixed, packs that big leave
+    # room for fewer tasks than workers, and the rest of the pool waits (an import of 14 workers
+    # ran 3 tasks at a time behind a window of 32).
+    with Engine(cpus=4, mem_mb=0) as engine:
+        pool = _CountingPool(4)
+        pool.sizes = []
+        engine.register("process", pool)
+        done = engine.wait(engine.submit("process", _echo, [{"idx": i} for i in range(2000)], window=8), 120)
+        assert done.chunks_done == 2000 and pool.sizes and max(pool.sizes) <= 8 // 4, max(pool.sizes)
+
+
+@pytest.mark.slow
 def test_chunks_that_turn_slow_never_leave_workers_idle_behind_a_shrunk_window():
     # Fast chunks first pack many to a task; once they turn slow the packs shrink, and so did the
     # window, below what the big tasks still held: the job sent nothing until they drained.

@@ -744,8 +744,11 @@ class _ProjectStoreSqliteOps:
         # node's id. Nodes nobody references are leaves: RETURNING there is pure
         # cost (SQLite degrades executemany to per-row when RETURNING is present).
         # The target node of a deferred relation needs ids too: the final UPDATE reads them.
-        fk_target_nodes = {str(relation["target_node"]) for relation in relations}
-        fk_target_nodes |= {str(relation["source_node"]) for relation in deferred_relations}
+        # Only relations whose source node brings rows in this request count: a chunk with no
+        # children leaves its parent a leaf, so it takes the executemany path too.
+        live = [relation for relation in relations if graph_payload.get(str(relation["source_node"]))]
+        fk_target_nodes = {str(relation["target_node"]) for relation in live}
+        fk_target_nodes |= {str(relation["source_node"]) for relation in live if relation.get("deferred")}
         ordered_nodes = self._graph_topological_order(nodes_by_name.keys(), direct_relations)
         commit_key = request.commit_key
 
