@@ -230,7 +230,7 @@ def test_project_store_ops_caches_graph_model_resolution(tmp_path, monkeypatch):
     assert model_calls["count"] == 2
 
 
-def test_insert_graph_leaf_skips_returning_but_resolves_fk(tmp_path):
+def test_insert_graph_leaf_skips_returning_but_resolves_fk(tmp_path, monkeypatch):
     """A leaf/source node takes the executemany path (no RETURNING); a FK-target
     node keeps RETURNING so the child still resolves its FK to the real parent id.
     Guards the leaf-skip optimization in insert_graph.
@@ -284,6 +284,14 @@ def test_insert_graph_leaf_skips_returning_but_resolves_fk(tmp_path):
         )
     )
     assert result.rows_written == 3
+
+    # A chunk with no children leaves the parent a leaf too: no RETURNING path at all.
+    monkeypatch.setattr(type(store._ops), "_normalize_write_rows",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("RETURNING path taken")))
+    alone = store.insert_graph(request=ProjectGraphInsertRequest(
+        graph_meta=graph_meta, payload={"parents": [{"$ref": "p2", "name": "parent-2"}], "children": []}))
+    assert alone.rows_written == 1
+    monkeypatch.undo()
 
     with store.get_session() as session:
         conn = session.connection()
