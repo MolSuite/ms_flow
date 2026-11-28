@@ -655,7 +655,8 @@ def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | No
                 max_rows: int = 4096) -> Path:
     """``table`` as a part container of one shard, for a `ContainerWriter` (the worker encodes, the
     parent copies bytes: I12). Rows of the app's own schema, no scope: they are no dataset's
-    records, so no cut counts on them. ``meta``: a few facts of the part, as JSON."""
+    records, so no cut counts on them. ``meta``: a few facts of the part, as JSON. Nothing is
+    synced to disk: the container it is copied into is (`container.Appender`, not ``durable``)."""
     import json
 
     from ms_flow.core.data import container
@@ -667,9 +668,9 @@ def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | No
              "n_records": table.num_rows, "origin": origin, "part": str(part),
              "meta": json.dumps(meta, separators=(",", ":"), default=str) if meta else None}
     try:
-        appender = container.Appender.create(tmp, table.schema, {"format": TABLE_FORMAT})
+        appender = container.Appender.create(tmp, table.schema, {"format": TABLE_FORMAT}, durable=False)
         appender.commit([container.encode(table.schema, table.to_batches(max_chunksize=max_rows), attrs)])
-        container.move(tmp, path)
+        container.move(tmp, path, durable=False)
     except BaseException:
         _unlink_container(tmp)
         raise
