@@ -660,7 +660,8 @@ def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | No
     parent copies bytes: I12). Rows of the app's own schema, no scope: they are no dataset's
     records, so no cut counts on them. ``meta``: a few facts of the part, as JSON. ``stat_min``,
     ``stat_max``: the lowest and highest of one value of its rows, the app's to choose (`Group`):
-    what lets a reader skip the shard."""
+    what lets a reader skip the shard. Nothing is synced to disk: the container it is copied into
+    is (`container.Appender`, not ``durable``)."""
     import json
 
     from ms_flow.core.data import container
@@ -674,9 +675,9 @@ def write_table(path: str | Path, table: Any, *, part: str = "", meta: dict | No
              "stat_min": None if stat_min is None else float(stat_min),
              "stat_max": None if stat_max is None else float(stat_max)}
     try:
-        appender = container.Appender.create(tmp, table.schema, {"format": TABLE_FORMAT})
+        appender = container.Appender.create(tmp, table.schema, {"format": TABLE_FORMAT}, durable=False)
         appender.commit([container.encode(table.schema, table.to_batches(max_chunksize=max_rows), attrs)])
-        container.move(tmp, path)
+        container.move(tmp, path, durable=False)
     except BaseException:
         _unlink_container(tmp)
         raise

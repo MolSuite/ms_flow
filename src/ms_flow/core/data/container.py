@@ -150,8 +150,9 @@ def encode(schema, batches, attrs: dict) -> tuple[dict, bytes]:
     return attrs, data
 
 
-def _save_index(path: Path, info: dict, rows) -> None:
-    """``rows``: the index as an Arrow table, or a list of row dicts."""
+def _save_index(path: Path, info: dict, rows, durable: bool = True) -> None:
+    """``rows``: the index as an Arrow table, or a list of row dicts. ``durable``: synced to disk
+    (`Appender`)."""
     if not isinstance(rows, pa.Table):
         rows = pa.Table.from_pylist(rows, schema=_INDEX)
     table = rows.replace_schema_metadata({KEY: json.dumps(info).encode()})
@@ -163,9 +164,11 @@ def _save_index(path: Path, info: dict, rows) -> None:
     tmp = target.with_name(target.name + ".tmp")
     with open(tmp, "wb") as file:
         _write(file, data + zlib.crc32(data).to_bytes(4, "little"))
-        _sync(file)
+        if durable:
+            _sync(file)
     os.replace(tmp, target)  # the commit
-    _sync_dir(target.parent)
+    if durable:
+        _sync_dir(target.parent)
 
 
 def read_index(path) -> tuple[dict, list[dict]]:
@@ -239,11 +242,17 @@ def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20):
         body[:put] = head
         view = memoryview(body)
         with open(path, "rb", buffering=0) as file:
-            for row in rows[at:end]:
-                _fill(file, path, row["offset"], view[put:put + row["length"]])
-                if zlib.crc32(view[put:put + row["length"]]) != row["crc"]:
-                    raise Damaged(f"{path}: shard {row['shard']} fails its checksum")
-                put += row["length"]
+            run = at
+            while run < end:  # shards next to each other on disk: one read (a seek costs on NFS/Lustre)
+                stop = run + 1
+                while stop < end and rows[stop]["offset"] == rows[stop - 1]["offset"] + rows[stop - 1]["length"]:
+                    stop += 1
+                _fill(file, path, rows[run]["offset"], view[put:put + sum(row["length"] for row in rows[run:stop])])
+                for row in rows[run:stop]:
+                    if zlib.crc32(view[put:put + row["length"]]) != row["crc"]:
+                        raise Damaged(f"{path}: shard {row['shard']} fails its checksum")
+                    put += row["length"]
+                run = stop
         table = ipc.open_stream(view, options=_read_options(fields)).read_all()
         if table.num_rows != sum(row["n_records"] + row["n_dropped"] for row in rows[at:end]):
             raise Damaged(f"{path}: not the rows the index says")
@@ -261,18 +270,21 @@ def read_table(path, info, rows, columns=None) -> pa.Table:
     return table if columns is None else table.select(columns)
 
 
-def move(tmp, path) -> None:
+def move(tmp, path, durable: bool = True) -> None:
     """Publish a container written under another name: the data, then its index."""
     os.replace(tmp, path)
     os.replace(index_path(tmp), index_path(path))
-    _sync_dir(Path(path).parent)
+    if durable:
+        _sync_dir(Path(path).parent)
 
 
 class Appender:
-    """The one writer of a container. Whoever creates one holds the container's lock."""
+    """The one writer of a container. Whoever creates one holds the container's lock. Not
+    ``durable``: nothing is synced to disk, for a part the parent copies into a container (I12),
+    whose commit is what a crash must not lose; a lost part is a task done again."""
 
-    def __init__(self, path):
-        self.path, self._broken = Path(path), None
+    def __init__(self, path, durable: bool = True):
+        self.path, self._broken, self.durable = Path(path), None, durable
         self.info, self.index = read_index_table(self.path)
         self._rows = None
         self.head = read_head(self.path, self.info)
@@ -286,17 +298,18 @@ class Appender:
                 _sync(file)
 
     @classmethod
-    def create(cls, path, schema, app: dict | None = None) -> "Appender":
+    def create(cls, path, schema, app: dict | None = None, durable: bool = True) -> "Appender":
         check_schema(schema)
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         head = schema.serialize().to_pybytes()
         with open(path, "xb") as file:
             _write(file, head)
-            _sync(file)
+            if durable:
+                _sync(file)
         _save_index(path, {"format": FORMAT, "head_length": len(head), "head_crc": zlib.crc32(head),
-                           "app": app or {}}, [])
-        return cls(path)
+                           "app": app or {}}, [], durable)
+        return cls(path, durable)
 
     @property
     def rows(self) -> list[dict]:
@@ -343,9 +356,10 @@ class Appender:
                     at += length
                 if not added:
                     return []
-                _sync(file)
+                if self.durable:
+                    _sync(file)
             table = pa.concat_tables([self.index, pa.Table.from_pylist(added, schema=_INDEX)]).combine_chunks()
-            _save_index(self.path, self.info, table)
+            _save_index(self.path, self.info, table, self.durable)
         except BaseException as error:
             if reading:  # the caller's shard was unreadable: this container is as it was
                 try:
