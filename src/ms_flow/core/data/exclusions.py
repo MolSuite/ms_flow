@@ -41,11 +41,11 @@ def exclude(
     *,
     reason: str = "",
     producer_job_id: str = "",
+    ipc_sidecar: bool = False,
 ) -> int | None:
     """Leave out ``{scope: ids}``; the artifact id of the cut, or None when it is empty."""
     import numpy as np
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
     scopes, ids = [], []
     for scope, values in sorted(keys.items()):
@@ -56,13 +56,27 @@ def exclude(
     if not n:
         return None
     root = _root(project_db)
-    rel = Path(FOLDER) / f"{uuid4().hex}.parquet"
+    extension = "arrow" if ipc_sidecar else "parquet"
+    rel = Path(FOLDER) / f"{uuid4().hex}.{extension}"
     (root / FOLDER).mkdir(parents=True, exist_ok=True)
     tmp = root / rel.with_suffix(".tmp")
-    pq.write_table(pa.table({"scope": np.concatenate(scopes), "id": np.concatenate(ids)}), tmp)
+    table = pa.table({"scope": np.concatenate(scopes), "id": np.concatenate(ids)})
+    if ipc_sidecar:
+        from ms_flow.core.data.container import _sync, _sync_dir, _write_options
+
+        with tmp.open("wb") as sink:
+            with pa.ipc.new_file(sink, table.schema, options=_write_options()) as writer:
+                writer.write_table(table)
+            _sync(sink)
+    else:
+        import pyarrow.parquet as pq
+
+        pq.write_table(table, tmp)
     os.replace(tmp, root / rel)
+    if ipc_sidecar:
+        _sync_dir(root / rel.parent)
     row = _registry(project_db).register(
-        entity_kind=KIND, artifact_kind=KIND, path=str(rel), format="parquet", status=ACTIVE,
+        entity_kind=KIND, artifact_kind=KIND, path=str(rel), format=extension, status=ACTIVE,
         producer_job_id=producer_job_id, metadata={"reason": reason, "n": n, "scopes": len(keys)},
     )
     _refresh(project_db)
@@ -198,7 +212,13 @@ def active_exclusions(project_db) -> Exclusions:
         return _KNOWN[key]
     parts: dict[int, list] = {}
     for _cut, path in files:
-        table = pq.read_table(path)
+        if path.suffix == ".arrow":
+            import pyarrow as pa
+
+            with pa.memory_map(str(path), "r") as source:
+                table = pa.ipc.open_file(source).read_all()
+        else:
+            table = pq.read_table(path)
         scope, ids = table["scope"].to_numpy(), table["id"].to_numpy()
         if scope.size and np.all(scope[:-1] <= scope[1:]):  # as `exclude` writes it: scopes in a row
             edges = np.flatnonzero(np.diff(scope)) + 1
