@@ -160,6 +160,7 @@ def delete(project_db, generation_id: int) -> None:
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
+    from ms_flow.strata_layout import for_project
 
     if generation_id == catalog.active_generation_id(project_db):
         raise ValueError("The active generation is not deleted: go back to another one first.")
@@ -172,7 +173,9 @@ def delete(project_db, generation_id: int) -> None:
             child.parent_id = None
             session.add(child)
         paths = {str(row.path) for row in files}
-        locks = {str(catalog._lock_path(Path(row.path).parent, row.role, generation_id)) for row in files}
+        layout = for_project(project_db)
+        locks = {str(catalog._lock_path(layout.folder_for(row.path, row.role) if layout else Path(row.path).parent,
+                                         row.role, generation_id)) for row in files}
         for row in files:
             session.delete(row)
         row = session.get(ShardGeneration, int(generation_id))

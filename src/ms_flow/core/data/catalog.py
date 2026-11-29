@@ -114,10 +114,12 @@ def activate_generation(project_db, generation_id: int, *, on_drop=None, keep_pr
 
     from ms_flow.core.data.states import INACTIVE, progress
     from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
+    from ms_flow.strata_layout import for_project
 
     named = {int(row["generation_id"]) for row in progress(project_db)
              if row["status"] != INACTIVE and row["generation_id"] is not None}
     paths: set[str] = set()
+    layout = for_project(project_db)
     with project_db.get_session() as session:
         generations = {int(row.id): row for row in session.exec(select(ShardGeneration)).all()}
         target = generations.get(int(generation_id))
@@ -153,7 +155,8 @@ def activate_generation(project_db, generation_id: int, *, on_drop=None, keep_pr
             savepoint.commit()
             dropped |= {str(row.path or "") for row in files} | {str(path) for path in extra}
             # Their writers' lock files too: no writer appends to a generation that went.
-            dropped |= {str(_lock_path(Path(row.path).parent, row.role, gen_id)) for row in files if row.path}
+            dropped |= {str(_lock_path(layout.folder_for(row.path, row.role) if layout else Path(row.path).parent,
+                                       row.role, gen_id)) for row in files if row.path}
         # A file may be listed twice (a step that kept it): it goes only when no row points at it.
         paths = dropped - set(session.exec(select(CatalogFile.path)).all())
         session.commit()
@@ -395,13 +398,16 @@ def _seal_shipped(project_db, path: str | Path) -> None:
 
     from ms_flow.core.database.project_models import CatalogFile
     from ms_flow.engine.journal import Busy, own
+    from ms_flow.strata_layout import for_project
 
     with project_db.get_session() as session:
         rows = session.exec(select(CatalogFile).where(CatalogFile.path == str(path), CatalogFile.location == "",
                                                       CatalogFile.status == READY)).all()
+    layout = for_project(project_db)
     for row in rows:
         try:
-            lock = own(_lock_path(Path(path).parent, row.role, row.generation_id))
+            folder = layout.folder_for(path, row.role) if layout else Path(path).parent
+            lock = own(_lock_path(folder, row.role, row.generation_id))
         except Busy as error:
             raise RuntimeError(f"{path} is still being written ({error}): send it once that ends") from None
         try:
@@ -448,6 +454,7 @@ class ContainerWriter:
         self._name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.role)
         self._lock = self._appender = self._file_id = self._head = self._app = None
         self._done: dict[str, list[int]] = {}
+        self._layout = None
 
     def __enter__(self) -> "ContainerWriter":
         return self
@@ -476,10 +483,19 @@ class ContainerWriter:
         from ms_flow.core.data.shard import SUFFIX
         from ms_flow.core.database.project_models import CatalogFile
         from ms_flow.engine.journal import own
+        from ms_flow.strata_layout import for_project
 
-        self.folder.mkdir(parents=True, exist_ok=True)
-        self._lock = own(_lock_path(self.folder, self.role, self.generation_id))  # Busy names the holder
+        layout = for_project(self.db)
+        series = layout.root(self.role) if layout else None
+        self._layout = layout if series is not None else None
+        folder = series or self.folder
+        folder.mkdir(parents=True, exist_ok=True)
+        self._lock = own(_lock_path(folder, self.role, self.generation_id))  # Busy names the holder
         try:
+            if self._layout:
+                self._layout.recover(self.db, self.role, self.generation_id)
+            self._done.clear()
+            self._head = self._app = None
             _step(2)
             with self.db.get_session() as session:
                 rows = session.exec(
@@ -494,7 +510,8 @@ class ContainerWriter:
                 for row in container.read_index(path)[1]:
                     if row["part"] and row["part"].startswith(self.prefix):
                         self._done.setdefault(row["part"], []).append(shard_id(file_id, row["shard"]))
-            if rows and rows[-1].status == READY and not rows[-1].location:  # I9: only the newest
+            if (rows and rows[-1].status == READY and not rows[-1].location
+                    and (not self._layout or self._layout.folder_for(rows[-1].path, self.role) == series)):
                 self._file_id = int(rows[-1].id)
                 self._appender = appender(self.db, self._file_id)  # I6 first
                 self._head = self._appender.head
@@ -514,10 +531,13 @@ class ContainerWriter:
         from ms_flow.core.data import container
         from ms_flow.core.data.shard import SUFFIX
 
-        path = self.folder / f"{self._name}.{uuid.uuid4().hex[:16]}{SUFFIX}"
+        path = (self._layout.allocate(self.db, self.role, self.generation_id, SUFFIX) if self._layout
+                else self.folder / f"{self._name}.{uuid.uuid4().hex[:16]}{SUFFIX}")
         self._appender = container.Appender.create(path, ipc.read_schema(ipc.read_message(head)), app)
         _step(5.5)
         self._file_id = add_file(self.db, path, generation_id=self.generation_id, role=self.role)
+        if self._layout:
+            self._layout.finish(self.db, [path])
         self._head, self._app = self._appender.head, _header(app)
 
     def _flush(self, batch: list) -> None:
@@ -855,7 +875,10 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
     from ms_flow.core.data.shard import SUFFIX
     from ms_flow.core.database.project_models import CatalogFile, RemoteLocation
     from ms_flow.engine.journal import Busy, own
+    from ms_flow.strata_layout import for_project
 
+    layout = for_project(project_db)
+    series = layout.root(role) if layout else None
     with project_db.get_session() as session:
         rows = list(session.exec(select(CatalogFile).where(
             CatalogFile.generation_id == generation_id, CatalogFile.role == str(role),
@@ -875,25 +898,35 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
             inside = None
         if inside is not None and inside in elsewhere:
             continue
-        info, index = container.read_index(path)
-        ids = np.asarray([shard_id(int(row.id), r["shard"]) for r in index], dtype=np.int64)
-        if ids.size and np.isin(ids, refs).any():
-            continue
-        live = [r for r in index if not r["retired"]]
-        if len(live) >= MAX_SHARDS and len(live) == len(index):
-            continue  # full, nothing dead in it
-        by_folder.setdefault(str(path.parent), []).append((row, path, info, live, len(index) - len(live)))
+        folder = layout.folder_for(path, role) if layout else path.parent
+        by_folder.setdefault(str(folder), []).append(row.id)
     went = 0
     name = __import__("re").sub(r"[^A-Za-z0-9._-]+", "_", str(role))
-    for folder, members in by_folder.items():
-        if len(members) < 2 and not any(dead for *_rest, dead in members):
-            continue
+    for folder, file_ids in by_folder.items():
         try:
             lock = own(_lock_path(folder, role, generation_id))
         except Busy:
             continue  # its writer appends now
         try:
             made, old = [], []
+            bucketed = series is not None and Path(folder) == series
+            if bucketed:
+                layout.recover(project_db, role, generation_id)
+            with project_db.get_session() as session:
+                current = list(session.exec(select(CatalogFile).where(CatalogFile.id.in_(file_ids),
+                    CatalogFile.status.in_(READABLE), CatalogFile.location == "").order_by(CatalogFile.id)).all())
+            members = []
+            for row in current:
+                path = Path(row.path)
+                info, index = container.read_index(path)
+                ids = np.asarray([shard_id(int(row.id), r["shard"]) for r in index], dtype=np.int64)
+                if ids.size and np.isin(ids, refs).any():
+                    continue
+                live = [r for r in index if not r["retired"]]
+                if len(live) < MAX_SHARDS or len(live) != len(index):
+                    members.append((row, path, info, live, len(index) - len(live)))
+            if len(members) < 2 and not any(dead for *_rest, dead in members):
+                continue
             by_head: dict[bytes, list] = {}
             for member in members:
                 by_head.setdefault(bytes(container.read_head(member[1], member[2])), []).append(member)
@@ -907,7 +940,8 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
                     bins[-1].append(member)
                     used, size = used + len(member[3]), size + length
                 for members_bin in bins:
-                    dest = Path(folder) / f"{name}.{uuid.uuid4().hex[:16]}{SUFFIX}"
+                    dest = (layout.allocate(project_db, role, generation_id, SUFFIX) if bucketed
+                            else Path(folder) / f"{name}.{uuid.uuid4().hex[:16]}{SUFFIX}")
                     appender = container.Appender.create(dest, ipc.read_schema(ipc.read_message(head)),
                                                          members_bin[0][2].get("app"))
                     appender.commit(({**r}, container._blocks(path, r)) for _row, path, _info, live, _d in members_bin
@@ -922,10 +956,15 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
                                             status=READY, location="", **counts))
                 for row in old:
                     session.delete(session.get(CatalogFile, int(row.id)))
+                if bucketed:
+                    layout.record_removals(session.connection(), role, generation_id, (row.path for row in old))
                 session.commit()  # the swap: either every old row or every new one
             _step("merge:swapped")
-            for row in old:
-                _unlink(row.path)
+            if bucketed:
+                layout.recover(project_db, role, generation_id)
+            else:
+                for row in old:
+                    _unlink(row.path)
             went += len(old)
         finally:
             lock.close()

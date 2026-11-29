@@ -1,0 +1,16 @@
+{"mode": "corpus", "count": 1111, "bytes": 671694597, "models": {"1": 1111}, "sizes_b": [71685, 405567, 1604407, 6196338]}
+{"rep": 0, "mode": "metadata", "rows": 1111, "scan_ms": [0.133, 0.176], "bytes": 12388}
+{"rep": 0, "mode": "volumes", "write_ms": 3059.145, "point_ms": [0.482, 1.38], "scan_ms": 848.322, "bytes": 163239979}
+{"rep": 0, "mode": "ipc", "rows_target": 4, "cap_mib": 1.0, "shards": 689, "max_rows": 4, "mean_rows": 1.61, "max_raw_mib": 5.909, "read_raw_mib": [0.845, 1.271], "bytes": 162554068, "write_ms": 3210.737, "point_ms": [0.898, 1.459], "scan_ms": 674.653, "projected_ms": 93.758}
+{"rep": 0, "mode": "ipc", "rows_target": 4, "cap_mib": 2.0, "shards": 410, "max_rows": 4, "mean_rows": 2.71, "max_raw_mib": 5.909, "read_raw_mib": [1.59, 1.981], "bytes": 162100052, "write_ms": 3082.264, "point_ms": [1.637, 2.126], "scan_ms": 688.278, "projected_ms": 95.103}
+{"rep": 0, "mode": "ipc", "rows_target": 8, "cap_mib": 2.0, "shards": 382, "max_rows": 8, "mean_rows": 2.91, "max_raw_mib": 5.909, "read_raw_mib": [1.81, 1.981], "bytes": 161905908, "write_ms": 3208.612, "point_ms": [1.902, 2.205], "scan_ms": 688.589, "projected_ms": 92.805}
+{"rep": 1, "mode": "metadata", "rows": 1111, "scan_ms": [0.126, 0.14], "bytes": 12388}
+{"rep": 1, "mode": "volumes", "write_ms": 2955.692, "point_ms": [0.489, 1.844], "scan_ms": 842.769, "bytes": 163239979}
+{"rep": 1, "mode": "ipc", "rows_target": 4, "cap_mib": 1.0, "shards": 689, "max_rows": 4, "mean_rows": 1.61, "max_raw_mib": 5.909, "read_raw_mib": [0.89, 1.708], "bytes": 162554068, "write_ms": 3332.885, "point_ms": [0.95, 2.113], "scan_ms": 671.523, "projected_ms": 91.256}
+{"rep": 1, "mode": "ipc", "rows_target": 4, "cap_mib": 2.0, "shards": 410, "max_rows": 4, "mean_rows": 2.71, "max_raw_mib": 5.909, "read_raw_mib": [1.617, 1.973], "bytes": 162100052, "write_ms": 3195.355, "point_ms": [1.742, 2.369], "scan_ms": 688.198, "projected_ms": 90.035}
+{"rep": 1, "mode": "ipc", "rows_target": 8, "cap_mib": 2.0, "shards": 382, "max_rows": 8, "mean_rows": 2.91, "max_raw_mib": 5.909, "read_raw_mib": [1.781, 1.996], "bytes": 161905908, "write_ms": 3057.893, "point_ms": [1.83, 2.266], "scan_ms": 689.322, "projected_ms": 89.75}
+{"rep": 2, "mode": "metadata", "rows": 1111, "scan_ms": [0.126, 0.142], "bytes": 12388}
+{"rep": 2, "mode": "volumes", "write_ms": 2940.482, "point_ms": [0.464, 1.482], "scan_ms": 816.874, "bytes": 163239979}
+{"rep": 2, "mode": "ipc", "rows_target": 8, "cap_mib": 2.0, "shards": 382, "max_rows": 8, "mean_rows": 2.91, "max_raw_mib": 5.909, "read_raw_mib": [1.846, 1.996], "bytes": 161905908, "write_ms": 3041.576, "point_ms": [1.873, 2.519], "scan_ms": 681.762, "projected_ms": 88.488}
+{"rep": 2, "mode": "ipc", "rows_target": 4, "cap_mib": 2.0, "shards": 410, "max_rows": 4, "mean_rows": 2.71, "max_raw_mib": 5.909, "read_raw_mib": [1.499, 1.983], "bytes": 162100052, "write_ms": 3138.098, "point_ms": [1.581, 2.169], "scan_ms": 684.454, "projected_ms": 89.116}
+{"rep": 2, "mode": "ipc", "rows_target": 4, "cap_mib": 1.0, "shards": 689, "max_rows": 4, "mean_rows": 1.61, "max_raw_mib": 5.909, "read_raw_mib": [0.86, 1.38], "bytes": 162554068, "write_ms": 3362.705, "point_ms": [0.955, 2.069], "scan_ms": 706.938, "projected_ms": 97.792}
