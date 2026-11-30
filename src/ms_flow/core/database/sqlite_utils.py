@@ -137,7 +137,11 @@ def compile_filters(
         if operator in ("eq", "ne", "in", "not_in") and value is not None:
             value = _bind((types or {}).get(field), value)
 
-        if operator == "eq":
+        if operator == "eq" and value is None:
+            conditions.append(f"{field} IS NULL")
+        elif operator == "ne" and value is None:
+            conditions.append(f"{field} IS NOT NULL")
+        elif operator == "eq":
             conditions.append(f"{field} = ?")
             params.append(value)
         elif operator == "ne":
