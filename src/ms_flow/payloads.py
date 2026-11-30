@@ -57,6 +57,8 @@ READ_WINDOW = 500  # ids read at once by `with_payloads` and `iter_bytes`
 MAGIC = b"MSVOL"
 VERSION = 1
 CODEC_NONE, CODEC_ZLIB, CODEC_ZSTD = 0, 1, 2
+_STRATA_CODEC = -1
+_STRATA_KEY = "strata_payload_storage"
 CODECS = {"none": CODEC_NONE, "zlib": CODEC_ZLIB, "zstd": CODEC_ZSTD}
 DEFAULT_CODEC = "zstd"
 ZLIB_LEVEL = 6
@@ -350,6 +352,12 @@ class PayloadStore:
         if not payloads:
             return []
         connection = session.connection()  # begins the caller's transaction
+        settings = connection.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).scalar()
+        if settings is not None:
+            import json
+            from ms_flow import strata_payloads
+
+            return strata_payloads.put(self, connection, json.loads(settings), payloads)
         tx = self._transaction(session)
         cursor = connection.connection.dbapi_connection.cursor()
         try:
@@ -510,7 +518,7 @@ class PayloadStore:
     def get(self, payload_id: int) -> bytes:
         return self.get_many([payload_id])[int(payload_id)]
 
-    def get_many(self, ids: Iterable[int]) -> dict[int, bytes]:
+    def get_many(self, ids: Iterable[int], *, _retry: int = 3) -> dict[int, bytes]:
         """Bytes by id. Read in (volume, offset) order; unknown ids raise KeyError."""
         wanted = list(dict.fromkeys(int(i) for i in ids))
         located = self._locate(wanted)
@@ -518,11 +526,24 @@ class PayloadStore:
         if missing:
             raise KeyError(f"unknown payload ids: {missing[:10]}")
         found, needle, raw = {}, None, b""
+        strata = {}
         for i in sorted(located, key=lambda i: located[i][:2]):
             location = located[i]
+            if location[4] == _STRATA_CODEC:
+                strata.setdefault(location[0], []).append(i)
+                continue
             if location[:2] != needle:  # the parts of a group: one read, one decompression
                 needle, raw = location[:2], self._read(i, location)
             found[i] = _part(raw, location)
+        if strata:
+            from ms_flow import strata_payloads
+
+            try:
+                found.update(strata_payloads.read(self, strata))
+            except (FileNotFoundError, PayloadCorrupt):
+                if _retry and self._locate(wanted) != located:
+                    return self.get_many(wanted, _retry=_retry - 1)
+                raise
         return found
 
     def kinds(self, ids: Iterable[int]) -> dict[int, str]:
@@ -673,7 +694,9 @@ class PayloadStore:
         """What is wrong or left over; `full` also reads every needle (crc32, codec, dictionary)."""
         report = Report()
         with self.engine.connect() as conn:
-            volumes = {r[0]: r[1:] for r in conn.exec_driver_sql("SELECT id, state, size FROM ms_volumes")}
+            volumes = {r[0]: r[1:] for r in conn.exec_driver_sql(
+                "SELECT id, state, size FROM ms_volumes WHERE state IN ('active','sealed','trash')")}
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
             stats = {r[0]: r[1:] for r in conn.exec_driver_sql(
                 f'SELECT volume_id, sum({NEEDLE} + length), max("offset" + {NEEDLE} + length)'
                 f" FROM {_NEEDLES} GROUP BY volume_id")}
@@ -706,7 +729,7 @@ class PayloadStore:
                     report.broken[pid] = f"past the end of volume {volume_id}"
             if full:
                 rows = conn.exec_driver_sql('SELECT id, volume_id, "offset", length, raw_length, codec, crc32'
-                                            ' FROM ms_payloads ORDER BY volume_id, "offset"')
+                                            ' FROM ms_payloads WHERE codec>=0 ORDER BY volume_id, "offset"')
                 needle, error = None, None
                 for pid, *location in rows:
                     if tuple(location[:2]) != needle:  # the parts of a group: read once
@@ -721,6 +744,10 @@ class PayloadStore:
         known = set(volumes)
         report.orphans = sorted(volume_id for volume_id in self._volume_files()
                                 if volume_id not in known and self._unowned(volume_id))
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.check(self, report, full=full)
         return report
 
     def release(self, ids: Iterable[int]) -> int:
@@ -736,7 +763,12 @@ class PayloadStore:
                     f"DELETE FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))}) AND {guard}",
                     tuple(chunk)).rowcount
             self._trash_empty(conn)
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
         self._empty_trash()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.purge(self)
         return released
 
     def compact(self, min_dead: float = 0.5, small: int | None = None, order_by: str | None = None) -> dict:
@@ -766,6 +798,12 @@ class PayloadStore:
         for series, volume_ids in picked.items():
             self._compact_series(series, volume_ids, order_by, stats)
         self._empty_trash()
+        with self.engine.connect() as conn:
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.compact(self, min_dead, stats)
         return stats
 
     def _compact_series(self, series: str, volume_ids: list[int], order_by: str | None, stats: dict) -> None:

@@ -10,19 +10,33 @@ _KEY = "strata_layout"
 _BUCKET_SIZE = 128
 
 
-def configure(project_db, series: dict[str, str], *, directory: str = "data", version: int = 1) -> None:
-    """Select the collection directories used by the existing IPC writers."""
-    paths = [PurePosixPath(s) for s in (directory, *series.values())]
-    if version < 1 or any(p.is_absolute() or not p.parts or ".." in p.parts for p in paths):
+def _validate_paths(directory, series) -> None:
+    paths = [PurePosixPath(s) for s in (directory, *series)]
+    if any(p.is_absolute() or not p.parts or ".." in p.parts or "\\" in str(p) for p in paths):
         raise ValueError("invalid container layout")
     if len(set(paths[1:])) != len(paths[1:]):
         raise ValueError("each series needs a distinct directory")
-    config = json.dumps(dict(directory=directory, version=version, series=series), sort_keys=True)
+
+
+def configure(project_db, series: dict[str, str], *, directory: str = "data", version: int = 1) -> None:
+    """Select the collection directories used by the existing IPC writers."""
+    if version < 1:
+        raise ValueError("invalid container layout version")
+    _validate_paths(directory, series.values())
+    config = dict(directory=directory, version=version, series=series)
     with project_db.engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO ms_project_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
-                             (_KEY, config))
-        if conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_KEY,)).scalar_one() != config:
+                             (_KEY, json.dumps(config, sort_keys=True)))
+        stored = json.loads(conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_KEY,)).scalar_one())
+        if (directory, version) != (stored["directory"], stored["version"]) or any(
+            role in stored["series"] and stored["series"][role] != path for role, path in series.items()
+        ):
             raise ValueError("the project already uses another container layout")
+        merged = stored["series"] | series
+        if merged != stored["series"]:
+            _validate_paths(directory, merged.values())
+            stored["series"] = merged
+            conn.exec_driver_sql("UPDATE ms_project_meta SET value=? WHERE key=?", (json.dumps(stored, sort_keys=True), _KEY))
 
 
 def for_project(project_db):
@@ -31,6 +45,17 @@ def for_project(project_db):
     with project_db.engine.connect() as conn:
         value = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_KEY,)).scalar()
     return Layout(Path(project_db.db_path).parent, **json.loads(value)) if value else None
+
+
+def _allocate_path(conn, directory, folder, suffix=".arrows") -> Path:
+    conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS ms_strata_container_sequence "
+                         "(directory TEXT PRIMARY KEY, last_number INTEGER NOT NULL)")
+    n = conn.exec_driver_sql(
+        "INSERT INTO ms_strata_container_sequence VALUES (?, 1) "
+        "ON CONFLICT(directory) DO UPDATE SET last_number=last_number + 1 RETURNING last_number",
+        (str(folder.relative_to(directory)),),
+    ).scalar_one()
+    return folder / f"{(n - 1) // _BUCKET_SIZE:04d}" / f"c{n:06d}{suffix}"
 
 
 class Layout:
@@ -63,16 +88,9 @@ class Layout:
             raise ValueError(f"no container directory for {role}")
         with db.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
-            conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS ms_strata_container_sequence "
-                                 "(directory TEXT PRIMARY KEY, last_number INTEGER NOT NULL)")
             conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS ms_strata_pending_containers "
                                  "(path TEXT PRIMARY KEY, role TEXT NOT NULL, generation INTEGER)")
-            n = conn.exec_driver_sql(
-                "INSERT INTO ms_strata_container_sequence VALUES (?, 1) "
-                "ON CONFLICT(directory) DO UPDATE SET last_number=last_number + 1 RETURNING last_number",
-                (str(root.relative_to(self.directory)),),
-            ).scalar_one()
-            path = root / f"{(n - 1) // _BUCKET_SIZE:04d}" / f"c{n:06d}{suffix}"
+            path = _allocate_path(conn, self.directory, root, suffix)
             conn.exec_driver_sql("INSERT INTO ms_strata_pending_containers VALUES (?,?,?)",
                                  (str(path), role, generation))
             return path

@@ -385,6 +385,21 @@ class Appender:
             found.extend((part, row) for row in rows if not row["retired"])
         return self.commit((row, _blocks(part, row)) for part, row in found)
 
+    def discard_unpublished(self, count: int) -> None:
+        """Cut the tail a caller wrote before its catalog transaction rolled back."""
+        if not 0 <= count <= self.index.num_rows:
+            raise Damaged(f"{self.path}: index is shorter than the catalog")
+        if count == self.index.num_rows:
+            return
+        table = self.index.slice(0, count)
+        end = index_end(self.info, table)
+        _save_index(self.path, self.info, table, self.durable)
+        with self.path.open("r+b") as file:
+            file.truncate(end)
+            if self.durable:
+                _sync(file)
+        self.index, self._rows, self.end = table, None, end
+
     def retire(self, shards) -> None:
         """Out of every read, at once. Their bytes stay until the container is merged."""
         if self._broken is not None:
