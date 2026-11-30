@@ -128,7 +128,7 @@ def check_schema(schema) -> None:
         walk(field.type)
 
 
-def encode(schema, batches, attrs: dict) -> tuple[dict, bytes]:
+def encode(schema, batches, attrs: dict, *, compress: bool = True) -> tuple[dict, bytes]:
     """One shard as the messages a container holds (no schema, no end of stream), with its
     attributes completed (`n_batches`). Both go to `Appender.commit`."""
     if not batches:
@@ -140,7 +140,8 @@ def encode(schema, batches, attrs: dict) -> tuple[dict, bytes]:
     attrs["n_batches"] = len(batches)
     stamp = {**attrs, "present": attrs["present"].hex() if attrs["present"] is not None else None}
     out = pa.BufferOutputStream()
-    with ipc.new_stream(out, schema, options=_write_options()) as writer:
+    options = _write_options() if compress else ipc.IpcWriteOptions(use_threads=False)
+    with ipc.new_stream(out, schema, options=options) as writer:
         for at, batch in enumerate(batches):
             # on the first batch: what rebuilds the index if it is lost
             writer.write_batch(batch, custom_metadata={SHARD: json.dumps(stamp)} if at == 0 else None)

@@ -1,9 +1,11 @@
 from pathlib import Path
 
+import pyarrow as pa
+
 from ms_flow.core.data import container
 from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import Payload, PayloadGroup
-from ms_flow.strata_payloads import configure, files, migrate
+from ms_flow.strata_payloads import CODEC, configure, files, migrate
 
 
 def _paths(db):
@@ -66,5 +68,42 @@ def test_compaction_rewrites_only_live_payloads_and_reclaims_empty_containers(tm
         assert db.payloads.check(full=True).dead == {}
         assert db.payloads.release([ids[0], ids[7]]) == 2
         assert not _paths(db)
+    finally:
+        db.disconnect()
+
+
+def test_new_containers_preserve_worker_frames_and_keep_old_payload_paths(tmp_path, monkeypatch):
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        configure(db, {"default": ("assets", 4, 1 << 20)})
+        old_path = tmp_path / "data/assets/v1/0000/c000001.arrows"
+        legacy = pa.table({"id": [1], "kind": ["pdb"], "data": [b"old"]},
+                          schema=pa.schema([("id", pa.int64()), ("kind", pa.string()), ("data", pa.large_binary())]))
+        writer = container.Appender.create(old_path, legacy.schema, {"kind": "project_payloads"})
+        writer.commit([container.encode(legacy.schema, legacy.to_batches(), dict(base_id=1, slot_count=1, n_records=1))])
+        with db.engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO ms_volumes (id,series,state,size) VALUES (1,'default','strata',?)", (writer.end,))
+            conn.exec_driver_sql("INSERT INTO ms_strata_payload_containers VALUES (1,?,1,1)",
+                                (old_path.relative_to(tmp_path).as_posix(),))
+            conn.exec_driver_sql('INSERT INTO ms_payloads (id,volume_id,kind,codec,"offset",length,raw_length,crc32) '
+                                "VALUES (1,1,'pdb',?,0,0,0,0)", (CODEC,))
+        configure(db, {"default": ("receptors", 4, 1 << 20, "containers")})
+        raw = b"model coordinates\n" * 1000
+        packed = Payload(raw, "pdb").packed()
+
+        def no_decode(*args):
+            raise AssertionError("decoded a worker's packed payload on write")
+
+        with monkeypatch.context() as guard, db.get_session() as session:
+            guard.setattr(db.payloads, "_decode", no_decode)
+            (new_id,) = db.payloads.put(session, [packed])
+            session.commit()
+        new_path = tmp_path / "containers/receptors/v1/0000/c000001.arrows"
+        assert set(_paths(db).values()) == {old_path, new_path}
+        info, index = container.read_index(new_path)
+        table = container.read_table(new_path, info, index)
+        assert table["data"][0].as_py() == packed.data
+        assert table["raw_length"][0].as_py() == len(raw)
+        assert db.payloads.get_many([1, new_id]) == {1: b"old", new_id: raw}
     finally:
         db.disconnect()

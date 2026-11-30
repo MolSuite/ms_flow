@@ -10,28 +10,38 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
+from ms_flow.payloads import CODECS, CODEC_NONE, Payload, PayloadCorrupt, PayloadGroup, _zstd
 from ms_flow.payloads import _STRATA_CODEC as CODEC, _STRATA_KEY as KEY
 from ms_flow.strata_layout import _allocate_path, _validate_paths
 
-SCHEMA = pa.schema([("id", pa.int64()), ("kind", pa.string()), ("data", pa.large_binary())])
+SCHEMA = pa.schema([("id", pa.int64()), ("kind", pa.string()), ("data", pa.large_binary()),
+                    ("codec", pa.uint8()), ("raw_length", pa.uint64())])
+_ENCODING = {"kind": "project_payloads", "encoding": "packed"}
 
 
-def configure(project, series: dict[str, tuple[str, int, int]], *, directory: str = "data") -> None:
-    """Declare the path, maximum rows and raw bytes per shard for each payload series."""
-    if "default" not in series or any(rows < 1 or size < 1 for _, rows, size in series.values()):
+def configure(project, series: dict[str, tuple[str, int, int] | tuple[str, int, int, str]],
+              *, directory: str = "data") -> None:
+    """Declare path and shard limits. A fourth value sets a series root for future containers."""
+    if "default" not in series or any(spec[1] < 1 or spec[2] < 1 for spec in series.values()):
         raise ValueError("Strata payloads need positive limits and a default profile")
-    _validate_paths(directory, [path for path, _, _ in series.values()])
     requested = {name: list(spec) for name, spec in series.items()}
     value = json.dumps([directory, requested], sort_keys=True)
     with project.engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO ms_project_meta VALUES (?, ?) ON CONFLICT(key) DO NOTHING", (KEY, value))
         stored_dir, stored_profiles = profile(conn)
-        if stored_dir != directory or any(name in stored_profiles and stored_profiles[name] != spec
-                                          for name, spec in requested.items()):
+        if stored_dir != directory or any(
+            name in stored_profiles and stored_profiles[name] != spec
+            and (len(spec) != 4 or stored_profiles[name][1:3] != spec[1:3])
+            for name, spec in requested.items()
+        ):
             raise ValueError("the project already has another Strata payload layout")
         merged = stored_profiles | requested
+        roots = defaultdict(list)
+        for spec in merged.values():
+            roots[spec[3] if len(spec) == 4 else directory].append(spec[0])
+        for base, paths in roots.items():
+            _validate_paths(base, paths)
         if merged != stored_profiles:
-            _validate_paths(directory, [path for path, _, _ in merged.values()])
             value = json.dumps([directory, merged], sort_keys=True)
             conn.exec_driver_sql("UPDATE ms_project_meta SET value=? WHERE key=?", (value, KEY))
         conn.exec_driver_sql("""CREATE TABLE IF NOT EXISTS ms_strata_payload_containers (
@@ -48,7 +58,7 @@ def profile(conn):
 def _blocks(rows, max_rows, max_bytes):
     block, used = [], 0
     for row in rows:
-        length = len(row[2])
+        length = row[4]
         if block and (len(block) == max_rows or used + length > max_bytes):
             yield block
             block, used = [], 0
@@ -64,12 +74,14 @@ def _open(conn, root, directory, folder, series, first_id):
         WHERE v.series=? AND v.state='strata' ORDER BY v.id DESC LIMIT 1""", (series,)).first()
     if previous is not None:
         volume_id, relpath, n_shards, last_id, size = previous
-        if first_id > last_id and n_shards < catalog.MAX_SHARDS and size < catalog.MAX_BYTES:
+        if (Path(relpath).parent.parent == folder and first_id > last_id
+                and n_shards < catalog.MAX_SHARDS and size < catalog.MAX_BYTES):
             writer = container.Appender(root / relpath)
-            writer.discard_unpublished(n_shards)
-            if writer.end != size:
-                raise container.Damaged(f"{writer.path}: index end differs from the catalog")
-            return volume_id, writer
+            if writer.info.get("app") == _ENCODING:
+                writer.discard_unpublished(n_shards)
+                if writer.end != size:
+                    raise container.Damaged(f"{writer.path}: index end differs from the catalog")
+                return volume_id, writer
 
     volume_id = conn.exec_driver_sql("INSERT INTO ms_volumes(series,state,size) VALUES (?, 'strata', 0)",
                                     (series,)).lastrowid
@@ -78,7 +90,7 @@ def _open(conn, root, directory, folder, series, first_id):
     # SQLite can reuse a sequence value from a rolled-back transaction. Only that orphan can be here.
     path.unlink(missing_ok=True)
     container.index_path(path).unlink(missing_ok=True)
-    writer = container.Appender.create(path, SCHEMA, {"kind": "project_payloads"})
+    writer = container.Appender.create(path, SCHEMA, _ENCODING)
     conn.exec_driver_sql("INSERT INTO ms_strata_payload_containers VALUES (?, ?, 0, 0)",
                          (volume_id, relpath.as_posix()))
     return volume_id, writer
@@ -90,14 +102,15 @@ def _write(conn, root, settings, rows, reserve_id):
     conn.exec_driver_sql("UPDATE ms_project_meta SET value=value WHERE key=?", (KEY,))
     by_series = defaultdict(list)
     ids = []
-    for payload_id, series, kind, data in rows:
+    for payload_id, item in rows:
         if payload_id is None:
-            payload_id = reserve_id(kind)
+            payload_id = reserve_id(item.kind)
         ids.append(payload_id)
-        by_series[series].append((payload_id, kind, data))
+        by_series[item.series].append((payload_id, item.kind, item.data, CODECS[item.codec], item.raw_length))
     for series, values in by_series.items():
-        name, max_rows, max_bytes = profiles.get(series, profiles["default"])
-        folder = Path(directory) / name / "v1"
+        name, max_rows, max_bytes, *base = profiles.get(series, profiles["default"])
+        series_root = base[0] if base else directory
+        folder = Path(series_root) / name / "v1"
         if series not in profiles:
             from hashlib import sha256
 
@@ -105,15 +118,17 @@ def _write(conn, root, settings, rows, reserve_id):
         pending = list(_blocks(values, max_rows, max_bytes))
         at = 0
         while at < len(pending):
-            volume_id, writer = _open(conn, root, directory, folder, series, pending[at][0][0])
+            volume_id, writer = _open(conn, root, series_root, folder, series, pending[at][0][0])
             batch, mappings = [], []
             size = writer.end
             while at < len(pending) and writer.index.num_rows + len(batch) < catalog.MAX_SHARDS:
                 block = pending[at]
                 first_id, last_id = block[0][0], block[-1][0]
                 table = pa.Table.from_arrays(list(zip(*block)), schema=SCHEMA)
+                # Split groups contain raw parts. IPC can compress those together again.
+                compress = any(record[3] == CODEC_NONE for record in block)
                 entry = container.encode(SCHEMA, table.to_batches(), dict(
-                    base_id=first_id, slot_count=last_id - first_id + 1, n_records=len(block)))
+                    base_id=first_id, slot_count=last_id - first_id + 1, n_records=len(block)), compress=compress)
                 if (writer.index.num_rows or batch) and size + len(entry[1]) > catalog.MAX_BYTES:
                     # Mark this file as closed for the next allocation, including after a retry.
                     conn.exec_driver_sql("UPDATE ms_volumes SET state='strata-sealed' WHERE id=?", (volume_id,))
@@ -134,23 +149,21 @@ def _write(conn, root, settings, rows, reserve_id):
 
 
 def put(store, conn, settings, payloads):
-    from ms_flow.payloads import CODECS, PayloadGroup
-
     def unpack():
         for item in payloads:
             if isinstance(item, PayloadGroup):
                 item, sizes = item.packed()
-            else:
-                sizes = None
-            raw = item.data if item.raw_length is None else store._decode(
-                0, item.data, CODECS[item.codec], item.raw_length)
-            if sizes is None:
-                yield None, item.series, item.kind, raw
-            else:
+                raw = store._decode(0, item.data, CODECS[item.codec], item.raw_length) if sizes else b""
                 at = 0
                 for size in sizes:
-                    yield None, item.series, item.kind, raw[at:at + size]
+                    yield None, Payload(raw[at:at + size], item.kind, item.series, codec="none", raw_length=size)
                     at += size
+            else:
+                item = item.packed()
+                if item.codec == "zstd" and _zstd().get_frame_parameters(item.data).dict_id:
+                    raw = store._decode(0, item.data, CODECS[item.codec], item.raw_length)
+                    item = Payload(raw, item.kind, item.series, item.codec).packed()
+                yield None, item
 
     def reserve(kind):
         nonlocal anchor
@@ -166,8 +179,6 @@ def put(store, conn, settings, payloads):
 
 
 def read(store, groups):
-    from ms_flow.payloads import PayloadCorrupt
-
     found = {}
     with store.engine.connect() as conn:
         for volume_id, ids in groups.items():
@@ -177,6 +188,7 @@ def read(store, groups):
                 raise PayloadCorrupt(ids[0], "no Arrow container in the catalog")
             path = store.directory.parent / record.path
             info, index = container.read_index_table(path)
+            packed = (info.get("app") or {}).get("encoding") == "packed"
             if index.num_rows < record.n_shards:
                 raise PayloadCorrupt(ids[0], "Arrow index is shorter than the catalog")
             index = index.slice(0, record.n_shards)
@@ -188,10 +200,13 @@ def read(store, groups):
                     raise PayloadCorrupt(payload_id, "not in the Arrow index")
                 rows[at].add(payload_id)
             for at, wanted in rows.items():
-                data = container.read_table(path, info, index.slice(at, 1).to_pylist(), ["id", "data"])
+                columns = ["id", "data", "codec", "raw_length"] if packed else ["id", "data"]
+                data = container.read_table(path, info, index.slice(at, 1).to_pylist(), columns)
                 for i, payload_id in enumerate(data["id"].to_pylist()):
                     if payload_id in wanted:
-                        found[payload_id] = data["data"][i].as_py()
+                        value = data["data"][i].as_py()
+                        found[payload_id] = store._decode(payload_id, value, data["codec"][i].as_py(),
+                                                         data["raw_length"][i].as_py()) if packed else value
                 if missing := wanted - found.keys():
                     raise PayloadCorrupt(min(missing), "not in the indexed Arrow shard")
     return found
@@ -271,7 +286,7 @@ def compact(store, min_dead, stats) -> None:
                                                "ORDER BY id LIMIT 64", (row.id, cursor)).all():
                 raw = store.get_many(item.id for item in batch)
                 _write(conn, store.directory.parent, settings,
-                       ((item.id, series, item.kind, raw[item.id]) for item in batch), None)
+                       ((item.id, Payload(raw[item.id], item.kind, series).packed()) for item in batch), None)
                 moved += len(batch)
                 cursor = batch[-1].id
             conn.exec_driver_sql("UPDATE ms_volumes SET state='strata-trash' WHERE id=?", (row.id,))
@@ -300,5 +315,5 @@ def migrate(project, *, batch_size: int = 64) -> int:
                 return migrated
             raw = store.get_many(row.id for row in batch)
             _write(conn, store.directory.parent, settings,
-                   ((row.id, row.series, row.kind, raw[row.id]) for row in batch), None)
+                   ((row.id, Payload(raw[row.id], row.kind, row.series).packed()) for row in batch), None)
         migrated += len(batch)
