@@ -171,19 +171,24 @@ class PayloadVolume(SQLModel, table=True):
 
 
 class PayloadRecord(SQLModel, table=True):
-    """Pointer to one stored payload. `volume_id` points to `ms_volumes.id` when `codec >= 0`
-    (volumes mode) and to `ms_containers.id` when `codec == -1` (Strata mode)."""
+    """Pointer to one stored payload, in a volume or in a Strata container (exactly one is set).
+
+    Volumes mode: `volume_id` -> `ms_volumes.id`, needle at `offset` (`length`, `codec`, `crc32`).
+    Strata mode: `container_id` -> `ms_containers.id`, record `row` of shard `shard`."""
 
     __tablename__ = "ms_payloads"
     __table_args__ = {"sqlite_autoincrement": True}
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    volume_id: int = Field(index=True)
-    offset: int = 0
-    length: int = 0
+    volume_id: Optional[int] = Field(default=None, index=True)
+    container_id: Optional[int] = Field(default=None, index=True)
+    shard: Optional[int] = None
+    row: Optional[int] = None
+    offset: Optional[int] = None
+    length: Optional[int] = None
     raw_length: int = 0
-    codec: int = 0
-    crc32: int = 0
+    codec: Optional[int] = None
+    crc32: Optional[int] = None
     kind: str = ""
     part_offset: Optional[int] = None
     part_length: Optional[int] = None

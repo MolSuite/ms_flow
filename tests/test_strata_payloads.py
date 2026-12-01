@@ -10,7 +10,7 @@ import pytest
 from ms_flow.core.data import container
 from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import CODEC_ZSTD, Payload, PayloadGroup
-from ms_flow.strata_payloads import CODEC, configure, files
+from ms_flow.strata_payloads import configure, files
 
 
 def _paths(db):
@@ -71,6 +71,12 @@ def test_payloads_direct_mode_groups_rollback_and_locations(tmp_path):
         locs = db.payloads.locations(ids)
         (cid,) = _paths(db).keys()
         assert locs == {ids[0]: (cid, 0), ids[1]: (cid, 0), ids[2]: (cid, 1)}
+        # Explicit pointers: a volume row has only volume_id, a Strata row only (container, shard, row).
+        with db.engine.connect() as conn:
+            rows = [tuple(r) for r in conn.exec_driver_sql(
+                "SELECT volume_id, container_id, shard, row FROM ms_payloads ORDER BY id")]
+        assert rows[0][0] is not None and rows[0][1:] == (None, None, None)
+        assert rows[1:] == [(None, cid, 0, 0), (None, cid, 0, 0), (None, cid, 1, 0)]
 
         # Rollback immediately hides the payload. The next writer cuts the unpublished tail.
         with db.get_session() as session:
@@ -200,39 +206,6 @@ def test_orphan_detection_and_repair(tmp_path):
         assert not orphan.exists() and not container.index_path(orphan).exists()
         assert after.ok and not after.strata_orphans
         assert db.payloads.get(pid) == b"live-data"
-    finally:
-        db.disconnect()
-
-
-def test_legacy_v1_container_remains_readable_alongside_v2(tmp_path):
-    db = ProjectStore.open_at(tmp_path / "project.db")
-    try:
-        configure(db, {"default": ("assets", 4, 1 << 20)})
-        old_path = tmp_path / "data/assets/v1/0000/c000001.arrows"
-        legacy = pa.table(
-            {"id": [1], "kind": ["pdb"], "data": [b"old"]},
-            schema=pa.schema([("id", pa.int64()), ("kind", pa.string()), ("data", pa.large_binary())]),
-        )
-        writer = container.Appender.create(old_path, legacy.schema, {"kind": "project_payloads"})
-        writer.commit([container.encode(legacy.schema, legacy.to_batches(), dict(base_id=1, slot_count=1, n_records=1))])
-        with db.engine.begin() as conn:
-            conn.exec_driver_sql(
-                "INSERT INTO ms_containers "
-                "(id, role, path, status, n_shards, n_records, n_active, n_shards_excluded, "
-                "n_rows, n_retired, end, raw_bytes, stored_bytes, scopes, location, error, created_at) "
-                "VALUES (1, 'payload:default', ?, 'ready', 1, 0, 0, 0, 0, 0, ?, 0, ?, '', '', '', CURRENT_TIMESTAMP)",
-                (old_path.relative_to(tmp_path).as_posix(), writer.end, writer.end),
-            )
-            conn.exec_driver_sql(
-                'INSERT INTO ms_payloads (id,volume_id,kind,codec,"offset",length,raw_length,crc32) '
-                "VALUES (1,1,'pdb',?,0,0,0,0)",
-                (CODEC,),
-            )
-        raw = b"new v2 payload" * 100
-        with db.get_session() as session:
-            (new_id,) = db.payloads.put(session, [Payload(raw, "pdb")])
-            session.commit()
-        assert db.payloads.get_many([1, new_id]) == {1: b"old", new_id: raw}
     finally:
         db.disconnect()
 

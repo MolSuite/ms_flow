@@ -57,7 +57,6 @@ READ_WINDOW = 500  # ids read at once by `with_payloads` and `iter_bytes`
 MAGIC = b"MSVOL"
 VERSION = 1
 CODEC_NONE, CODEC_ZLIB, CODEC_ZSTD = 0, 1, 2
-_STRATA_CODEC = -1
 _STRATA_KEY = "strata_payload_storage"
 CODECS = {"none": CODEC_NONE, "zlib": CODEC_ZLIB, "zstd": CODEC_ZSTD}
 DEFAULT_CODEC = "zstd"
@@ -344,7 +343,7 @@ class PayloadStore:
                         continue
                     (end,) = conn.exec_driver_sql(
                         f'SELECT COALESCE(MAX("offset" + {NEEDLE} + length), {HEADER})'
-                        " FROM ms_payloads WHERE volume_id = ? AND codec >= 0",
+                        " FROM ms_payloads WHERE volume_id = ?",
                         (volume_id,),
                     ).fetchone()
                     if os.fstat(fd).st_size > end:
@@ -548,12 +547,14 @@ class PayloadStore:
         if missing:
             raise KeyError(f"unknown payload ids: {missing[:10]}")
         found, needle, raw = {}, None, b""
-        strata = {}
-        for i in sorted(located, key=lambda i: located[i][:2]):
+        strata, in_volumes = {}, []  # strata: container id -> [(id, (shard, row, part_offset, part_length))]
+        for i, location in located.items():
+            if location[8] is None:
+                in_volumes.append(i)
+            else:
+                strata.setdefault(location[8], []).append((i, (*location[9:11], *location[6:8])))
+        for i in sorted(in_volumes, key=lambda i: located[i][:2]):
             location = located[i]
-            if location[4] == _STRATA_CODEC:
-                strata.setdefault(location[0], []).append((i, location))
-                continue
             if location[:2] != needle:  # the parts of a group: one read, one decompression
                 needle, raw = location[:2], self._read(i, location)
             found[i] = _part(raw, location)
@@ -614,7 +615,8 @@ class PayloadStore:
             for start in range(0, len(ids), LOCATE_CHUNK):
                 chunk = ids[start : start + LOCATE_CHUNK]
                 rows = conn.exec_driver_sql(
-                    'SELECT id, volume_id, "offset", length, raw_length, codec, crc32, part_offset, part_length'
+                    'SELECT id, volume_id, "offset", length, raw_length, codec, crc32, part_offset, part_length,'
+                    ' container_id, shard, row'
                     f" FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))})",
                     tuple(chunk),
                 )
@@ -687,16 +689,16 @@ class PayloadStore:
             if self._has_volumes_table(conn):
                 ids = [r[0] for r in conn.exec_driver_sql(
                     "SELECT p.id FROM ms_payloads p JOIN ms_volumes v ON v.id = p.volume_id "
-                    "WHERE p.codec >= 0 AND v.series = ? "
+                    "WHERE v.series = ? "
                     "UNION ALL "
-                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.volume_id "
-                    "WHERE p.codec = -1 AND c.role = ?",
+                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.container_id "
+                    "WHERE c.role = ?",
                     (series, f"payload:{series}"),
                 )]
             else:
                 ids = [r[0] for r in conn.exec_driver_sql(
-                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.volume_id "
-                    "WHERE p.codec = -1 AND c.role = ?",
+                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.container_id "
+                    "WHERE c.role = ?",
                     (f"payload:{series}",),
                 )]
         if len(ids) < 100:
@@ -765,16 +767,16 @@ class PayloadStore:
                 short[volume_id] = on_disk
         with self.engine.connect() as conn:
             for volume_id in report.missing_volumes:
-                for (pid,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE volume_id = ? AND codec >= 0", (volume_id,)):
+                for (pid,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE volume_id = ?", (volume_id,)):
                     report.broken[pid] = f"volume {volume_id} is missing"
             for volume_id, on_disk in short.items():
                 for (pid,) in conn.exec_driver_sql(
-                        f'SELECT id FROM ms_payloads WHERE volume_id = ? AND codec >= 0 AND "offset" + {NEEDLE} + length > ?',
+                        f'SELECT id FROM ms_payloads WHERE volume_id = ? AND "offset" + {NEEDLE} + length > ?',
                         (volume_id, on_disk)):
                     report.broken[pid] = f"past the end of volume {volume_id}"
             if full:
                 rows = conn.exec_driver_sql('SELECT id, volume_id, "offset", length, raw_length, codec, crc32'
-                                            ' FROM ms_payloads WHERE codec>=0 ORDER BY volume_id, "offset"')
+                                            ' FROM ms_payloads WHERE volume_id IS NOT NULL ORDER BY volume_id, "offset"')
                 needle, error = None, None
                 for pid, *location in rows:
                     if tuple(location[:2]) != needle:  # the parts of a group: read once
@@ -867,7 +869,7 @@ class PayloadStore:
         marks = ",".join("?" * len(volume_ids))
         with self.engine.connect() as conn:
             rows = conn.exec_driver_sql('SELECT id, volume_id, "offset", length, raw_length, codec, crc32'
-                                        f' FROM ms_payloads WHERE codec >= 0 AND volume_id IN ({marks}) ORDER BY volume_id, "offset"',
+                                        f' FROM ms_payloads WHERE volume_id IN ({marks}) ORDER BY volume_id, "offset"',
                                         tuple(volume_ids)).fetchall()
             if order_by and rows:
                 rank = {r[0]: i for i, r in enumerate(conn.exec_driver_sql(order_by)) if r[0] is not None}
@@ -996,7 +998,7 @@ class PayloadStore:
             return
         only = "" if volume_ids is None else f" AND id IN ({','.join(str(int(v)) for v in volume_ids) or 'NULL'})"
         conn.exec_driver_sql("UPDATE ms_volumes SET state = 'trash' WHERE state = 'sealed'"
-                             f" AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id = ms_volumes.id AND codec >= 0){only}")
+                             f" AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id = ms_volumes.id){only}")
 
     def _empty_trash(self) -> None:
         """Delete trash volumes: the file, then the row (a crash between leaves a row to retry)."""
@@ -1163,7 +1165,7 @@ def scratch_file(data: bytes, suffix: str = ""):
 
 
 # One row per needle: the parts of a group share theirs, and count once.
-_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE codec >= 0)'
+_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE volume_id IS NOT NULL)'
 
 
 def _part(raw: bytes, location: tuple) -> bytes:

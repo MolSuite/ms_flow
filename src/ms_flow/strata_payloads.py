@@ -1,11 +1,11 @@
 """Arrow IPC storage backend for PayloadStore in Strata mode.
 
 Design invariants:
-- Direct physical pointers in ``ms_payloads`` (``volume_id=container_id``, ``offset=shard_index``,
-  ``length=row_index``, ``raw_length=uncompressed_bytes``, ``codec=-1``, ``crc32=1``,
-  ``part_offset``, ``part_length``) eliminate pre-write SQLite ID allocation and lock contention.
-- Steady-state writes encode, compress (only if not already packed by a worker), append, and
-  ``fdatasync`` outside any SQLite write lock, matching ``PayloadStore``'s volume lease model.
+- Direct physical pointers in ``ms_payloads`` (``container_id``, ``shard``, ``row``,
+  ``raw_length=uncompressed_bytes``, ``part_offset``, ``part_length``; ``volume_id`` stays NULL)
+  eliminate pre-write SQLite ID allocation.
+- Writes encode and compress (only if not already packed by a worker) outside the SQLite write
+  lock; the append and ``fdatasync`` run under it, in the catalog transaction.
 - Worker-packed ``Payload`` and ``PayloadGroup`` frames (including zstd dictionary frames) are
   stored verbatim without parent decompression/recompression and without Arrow IPC double
   compression (``compress=False``).
@@ -23,7 +23,6 @@ import json
 import os
 import threading
 import weakref
-from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
@@ -35,15 +34,12 @@ import pyarrow.compute as pc
 from ms_flow.core.data import catalog, container
 from ms_flow.payloads import (
     CODECS,
-    Payload,
     PayloadCorrupt,
     PayloadGroup,
-    _STRATA_CODEC as CODEC,
     _STRATA_KEY as KEY,
 )
 from ms_flow.strata_layout import _allocate_with_collection, ensure_collection_conn, store_path
 
-_DIRECT_CRC = 1
 _MAX_OPEN_FDS = 64
 _COMPACT_CHUNK = 512
 
@@ -392,7 +388,7 @@ def put(store: Any, session: Any, settings: dict[str, Any], payloads: list) -> l
                     if entry["sizes"] is None:
                         placed.append((
                             entry["out_start"],
-                            (active.id, int(shard_idx), row_idx, entry["raw_length"], CODEC, _DIRECT_CRC,
+                            (active.id, int(shard_idx), row_idx, entry["raw_length"],
                              entry["kind"], None, None),
                         ))
                     else:
@@ -401,7 +397,7 @@ def put(store: Any, session: Any, settings: dict[str, Any], payloads: list) -> l
                         ):
                             placed.append((
                                 entry["out_start"] + part_idx,
-                                (active.id, int(shard_idx), row_idx, part_len, CODEC, _DIRECT_CRC,
+                                (active.id, int(shard_idx), row_idx, part_len,
                                  entry["kind"], start, part_len),
                             ))
 
@@ -411,8 +407,8 @@ def put(store: Any, session: Any, settings: dict[str, Any], payloads: list) -> l
         ids: list[int] = []
         for _, row in placed:
             cursor.execute(
-                'INSERT INTO ms_payloads (volume_id, "offset", length, raw_length, codec, crc32, kind,'
-                " part_offset, part_length) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                'INSERT INTO ms_payloads (container_id, shard, row, raw_length, kind,'
+                " part_offset, part_length) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 row,
             )
             ids.append(int(cursor.lastrowid))
@@ -468,70 +464,30 @@ def _release_read_entry(store: Any, entry: _ReadEntry) -> None:
 
 
 def locations(store: Any, ids: Iterable[int]) -> dict[int, tuple[int, int]]:
-    """Map payload IDs stored in Strata containers to ``(container_id, shard_index)``.
-
-    O(1) SQLite query with zero disk I/O for v2 direct containers; falls back to index
-    bisect only for legacy v1 rows (``crc32 == 0``).
-    """
+    """Map payload IDs stored in Strata containers to ``(container_id, shard)``: SQLite only, no disk I/O."""
     wanted = list(dict.fromkeys(int(i) for i in ids))
-    if not wanted:
-        return {}
     found: dict[int, tuple[int, int]] = {}
-    legacy_by_vol: dict[int, list[int]] = defaultdict(list)
     with store.engine.connect() as conn:
         for start in range(0, len(wanted), 500):
             chunk = wanted[start : start + 500]
-            rows = conn.exec_driver_sql(
-                f'SELECT id, volume_id, "offset", crc32 FROM ms_payloads '
-                f"WHERE codec=? AND id IN ({','.join('?' * len(chunk))})",
-                (CODEC, *chunk),
-            ).all()
-            for row in rows:
-                if int(row.crc32) == _DIRECT_CRC:
-                    found[int(row.id)] = (int(row.volume_id), int(row.offset))
-                else:
-                    legacy_by_vol[int(row.volume_id)].append(int(row.id))
-        if legacy_by_vol:
-            project_base = _project_base(store)
-            for container_id, identifiers in legacy_by_vol.items():
-                record = conn.exec_driver_sql(
-                    "SELECT path, n_shards FROM ms_containers WHERE id=?",
-                    (container_id,),
-                ).first()
-                if record is None:
-                    continue
-                path = _resolve_rel(project_base, record.path)
-                entry = _acquire_read_entry(store, container_id, path)
-                try:
-                    if entry.index.num_rows < record.n_shards:
-                        continue
-                    committed = entry.index.slice(0, record.n_shards)
-                    starts = committed["base_id"].to_pylist()
-                    slots = committed["slot_count"].to_pylist()
-                    for identifier in identifiers:
-                        at = bisect_right(starts, identifier) - 1
-                        if at >= 0 and identifier < starts[at] + slots[at]:
-                            found[identifier] = (container_id, at)
-                finally:
-                    _release_read_entry(store, entry)
+            found.update(
+                (int(pid), (int(cid), int(shard)))
+                for pid, cid, shard in conn.exec_driver_sql(
+                    "SELECT id, container_id, shard FROM ms_payloads "
+                    f"WHERE container_id IS NOT NULL AND id IN ({','.join('?' * len(chunk))})",
+                    tuple(chunk),
+                )
+            )
     return found
 
 
 def read(store: Any, groups: dict[int, list]) -> dict[int, bytes]:
-    """Read payloads grouped by ``container_id``.
-
-    ``groups`` maps ``container_id`` to either ``list[tuple[int, tuple]]`` (from
-    ``PayloadStore.get_many``, carrying the full ``ms_payloads`` location tuple) or
-    ``list[int]`` (payload IDs).
-    """
+    """Read payloads grouped by ``container_id``: ``{container_id: [(id, (shard, row,
+    part_offset, part_length))]}``, as ``PayloadStore.get_many`` builds it."""
     if not groups:
         return {}
     project_base = _project_base(store)
     vol_ids = list(groups.keys())
-
-    # Normalize entries if caller passed raw int IDs instead of (id, location) tuples.
-    raw_ids = [item for items in groups.values() for item in items if isinstance(item, int)]
-    located_fallback = store._locate(raw_ids) if raw_ids else {}
 
     with store.engine.connect() as conn:
         marks = ",".join("?" * len(vol_ids))
@@ -544,100 +500,59 @@ def read(store: Any, groups: dict[int, list]) -> dict[int, bytes]:
         }
 
     found: dict[int, bytes] = {}
-    for volume_id, raw_items in groups.items():
-        items = [
-            (item, located_fallback[item]) if isinstance(item, int) else item
-            for item in raw_items
-        ]
-        rec = records.get(volume_id)
+    for container_id, items in groups.items():
+        rec = records.get(container_id)
         if rec is None:
             raise PayloadCorrupt(items[0][0], "no Arrow container in the catalog")
         rel_path, n_shards = rec
         path = _resolve_rel(project_base, rel_path)
         try:
-            entry = _acquire_read_entry(store, volume_id, path)
+            entry = _acquire_read_entry(store, container_id, path)
         except FileNotFoundError:
             raise PayloadCorrupt(items[0][0], f"Arrow container {rel_path} is missing") from None
         try:
             if entry.index.num_rows < n_shards:
                 raise PayloadCorrupt(items[0][0], "Arrow index is shorter than the catalog")
             committed = entry.index.slice(0, n_shards)
-            encoding = (entry.info.get("app") or {}).get("encoding")
+            # Coalesce all needed shards for this container into ONE read_table call.
+            needed_shards = sorted({int(loc[0]) for _, loc in items})
+            if needed_shards[-1] >= n_shards:
+                bad_pid = next(pid for pid, loc in items if int(loc[0]) >= n_shards)
+                raise PayloadCorrupt(bad_pid, "shard index is past committed Arrow shards")
+            shard_rows = committed.take(needed_shards).to_pylist()
+            table = container.read_table(
+                path, entry.info, shard_rows, ["data", "codec", "raw_length"],
+                head=entry.head, fd=entry.fd,
+            )
+            # Map each shard -> (first row in the concatenated table, its row count).
+            shard_offsets: dict[int, tuple[int, int]] = {}
+            pos = 0
+            for shard_idx, srow in zip(needed_shards, shard_rows):
+                n_rec = int(srow["n_records"])
+                shard_offsets[shard_idx] = (pos, n_rec)
+                pos += n_rec
 
-            if encoding == "direct":
-                # Coalesce all needed shards for this container into ONE read_table call.
-                needed_shards = sorted({int(loc[1]) for _, loc in items})
-                if needed_shards[-1] >= n_shards:
-                    bad_pid = next(pid for pid, loc in items if int(loc[1]) >= n_shards)
-                    raise PayloadCorrupt(bad_pid, "shard index is past committed Arrow shards")
-                shard_rows = committed.take(needed_shards).to_pylist()
-                table = container.read_table(
-                    path, entry.info, shard_rows, ["data", "codec", "raw_length"],
-                    head=entry.head, fd=entry.fd,
-                )
-                # Map each shard_idx -> starting row offset in concatenated table.
-                shard_offsets: dict[int, tuple[int, int]] = {}
-                pos = 0
-                for shard_idx, srow in zip(needed_shards, shard_rows):
-                    n_rec = int(srow["n_records"])
-                    shard_offsets[shard_idx] = (pos, n_rec)
-                    pos += n_rec
+            data_col = table["data"]
+            codec_col = table["codec"]
+            raw_len_col = table["raw_length"]
+            decoded_cache: dict[tuple[int, int], bytes] = {}
 
-                data_col = table["data"]
-                codec_col = table["codec"]
-                raw_len_col = table["raw_length"]
-                decoded_cache: dict[tuple[int, int], bytes] = {}
-
-                for pid, loc in items:
-                    shard_idx = int(loc[1])
-                    row_idx = int(loc[2])
-                    start_pos, n_rec = shard_offsets[shard_idx]
-                    if row_idx < 0 or row_idx >= n_rec:
-                        raise PayloadCorrupt(pid, "row index is past committed Arrow shard")
-                    cache_key = (shard_idx, row_idx)
-                    raw = decoded_cache.get(cache_key)
-                    if raw is None:
-                        abs_row = start_pos + row_idx
-                        raw = store._decode(
-                            pid,
-                            data_col[abs_row].as_py(),
-                            int(codec_col[abs_row].as_py()),
-                            int(raw_len_col[abs_row].as_py()),
-                        )
-                        decoded_cache[cache_key] = raw
-                    part_offset, part_length = loc[6], loc[7]
-                    found[pid] = raw if part_offset is None else raw[part_offset : part_offset + part_length]
-            else:
-                # Legacy v1 container fallback (packed or raw with explicit 'id' column).
-                packed = encoding == "packed"
-                starts = committed["base_id"].to_pylist()
-                needed_shards_set: set[int] = set()
-                wanted_ids: set[int] = set()
-                for pid, _ in items:
-                    at = bisect_right(starts, pid) - 1
-                    if at < 0:
-                        raise PayloadCorrupt(pid, "not in the Arrow index")
-                    needed_shards_set.add(at)
-                    wanted_ids.add(pid)
-                shard_rows = committed.take(sorted(needed_shards_set)).to_pylist()
-                columns = ["id", "data", "codec", "raw_length"] if packed else ["id", "data"]
-                table = container.read_table(
-                    path, entry.info, shard_rows, columns, head=entry.head, fd=entry.fd
-                )
-                id_list = table["id"].to_pylist()
-                data_col = table["data"]
-                codec_col = table["codec"] if packed else None
-                raw_len_col = table["raw_length"] if packed else None
-                for i, payload_id in enumerate(id_list):
-                    if payload_id in wanted_ids:
-                        val = data_col[i].as_py()
-                        found[payload_id] = (
-                            store._decode(payload_id, val, int(codec_col[i].as_py()), int(raw_len_col[i].as_py()))
-                            if packed
-                            else val
-                        )
-                if missing := wanted_ids - found.keys():
-                    raise PayloadCorrupt(min(missing), "not in the indexed Arrow shard")
+            for pid, (shard_idx, row_idx, part_offset, part_length) in items:
+                start_pos, n_rec = shard_offsets[shard_idx]
+                if row_idx < 0 or row_idx >= n_rec:
+                    raise PayloadCorrupt(pid, "row index is past committed Arrow shard")
+                cache_key = (shard_idx, row_idx)
+                raw = decoded_cache.get(cache_key)
+                if raw is None:
+                    abs_row = start_pos + row_idx
+                    raw = store._decode(
+                        pid,
+                        data_col[abs_row].as_py(),
+                        int(codec_col[abs_row].as_py()),
+                        int(raw_len_col[abs_row].as_py()),
+                    )
+                    decoded_cache[cache_key] = raw
+                found[pid] = raw if part_offset is None else raw[part_offset : part_offset + part_length]
         finally:
             _release_read_entry(store, entry)
     return found
@@ -659,7 +574,7 @@ def files(store: Any, conn):
 def _dead_ratio(conn, row, index: pa.Table) -> tuple[float, int]:
     """Return ``(dead_fraction, live_count)`` using true byte ratio when ``raw_bytes`` is tracked."""
     live_count, live_bytes = conn.exec_driver_sql(
-        "SELECT count(*), coalesce(sum(raw_length), 0) FROM ms_payloads WHERE volume_id=? AND codec=-1",
+        "SELECT count(*), coalesce(sum(raw_length), 0) FROM ms_payloads WHERE container_id=?",
         (row.id,),
     ).one()
     live_count = int(live_count)
@@ -713,36 +628,31 @@ def check(store: Any, report, *, full: bool) -> None:
                     report.dead[row.id] = round(dead, 4)
                 if full:
                     committed = index.slice(0, row.n_shards).to_pylist()
-                    encoding = (info.get("app") or {}).get("encoding")
-                    if encoding == "direct":
-                        # Verify Arrow stream integrity + decode every live row's codec/dictionary.
-                        live_rows = conn.exec_driver_sql(
-                            'SELECT id, "offset", length FROM ms_payloads WHERE volume_id=? AND codec=-1 ORDER BY "offset", length',
-                            (row.id,),
-                        ).all()
-                        by_shard: dict[int, list[tuple[int, int]]] = defaultdict(list)
-                        for pid, s_idx, r_idx in live_rows:
-                            by_shard[int(s_idx)].append((int(pid), int(r_idx)))
-                        for shard_idx, tbl in enumerate(container.iter_tables(path, info, committed)):
-                            checks = by_shard.get(shard_idx)
-                            if not checks:
+                    # Verify Arrow stream integrity + decode every live row's codec/dictionary.
+                    live_rows = conn.exec_driver_sql(
+                        "SELECT id, shard, row FROM ms_payloads WHERE container_id=? ORDER BY shard, row",
+                        (row.id,),
+                    ).all()
+                    by_shard: dict[int, list[tuple[int, int]]] = defaultdict(list)
+                    for pid, s_idx, r_idx in live_rows:
+                        by_shard[int(s_idx)].append((int(pid), int(r_idx)))
+                    for shard_idx, tbl in enumerate(container.iter_tables(path, info, committed)):
+                        checks = by_shard.get(shard_idx)
+                        if not checks:
+                            continue
+                        seen_rows: set[int] = set()
+                        data_col, codec_col, raw_col = tbl["data"], tbl["codec"], tbl["raw_length"]
+                        for pid, r_idx in checks:
+                            if r_idx in seen_rows:
                                 continue
-                            seen_rows: set[int] = set()
-                            data_col, codec_col, raw_col = tbl["data"], tbl["codec"], tbl["raw_length"]
-                            for pid, r_idx in checks:
-                                if r_idx in seen_rows:
-                                    continue
-                                seen_rows.add(r_idx)
-                                try:
-                                    store._decode(pid, data_col[r_idx].as_py(),
-                                                  int(codec_col[r_idx].as_py()), int(raw_col[r_idx].as_py()))
-                                except Exception as err:
-                                    report.broken[pid] = str(err)
-                    else:
-                        for _ in container.iter_tables(path, info, committed):
-                            pass
+                            seen_rows.add(r_idx)
+                            try:
+                                store._decode(pid, data_col[r_idx].as_py(),
+                                              int(codec_col[r_idx].as_py()), int(raw_col[r_idx].as_py()))
+                            except Exception as err:
+                                report.broken[pid] = str(err)
             except (OSError, ValueError) as error:
-                for (payload_id,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE volume_id=? AND codec=-1", (row.id,)):
+                for (payload_id,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE container_id=?", (row.id,)):
                     report.broken[payload_id] = str(error)
         report.empty.extend(
             row[0] for row in conn.exec_driver_sql("SELECT id FROM ms_containers WHERE role LIKE 'payload:%' AND status='trash'")
@@ -792,7 +702,7 @@ def purge(store: Any) -> None:
         conn.exec_driver_sql(
             "UPDATE ms_containers SET status='trash' "
             "WHERE role LIKE 'payload:%' AND status IN ('ready','sealed') "
-            "AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id=ms_containers.id AND codec=-1)"
+            "AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE container_id=ms_containers.id)"
         )
         trash_rows = conn.exec_driver_sql(
             "SELECT id, path FROM ms_containers WHERE role LIKE 'payload:%' AND status='trash'"
@@ -857,8 +767,8 @@ def compact(store: Any, min_dead: float, stats: dict) -> None:
             if series is None:
                 continue
             live_rows = conn.exec_driver_sql(
-                'SELECT id, "offset", length, raw_length, kind, crc32, part_offset, part_length '
-                'FROM ms_payloads WHERE volume_id=? AND codec=-1 ORDER BY "offset", length, id',
+                "SELECT id, shard, row, raw_length, kind, part_offset, part_length "
+                "FROM ms_payloads WHERE container_id=? ORDER BY shard, row, id",
                 (cid,),
             ).all()
 
@@ -868,80 +778,66 @@ def compact(store: Any, min_dead: float, stats: dict) -> None:
         # Step 2: Copy live rows into new target container(s) OUTSIDE any SQLite write lock.
         spec = _spec(settings, series)
         root = _series_root(project_base, settings, series)
-        encoding = (src_info.get("app") or {}).get("encoding")
         entries: list[dict] = []
 
-        if encoding == "direct":
-            # Direct copy of already-compressed (data, codec, raw_length) — ZERO decompression/recompression!
-            grouped_rows: OrderedDict[tuple[int, int], list] = OrderedDict()
-            for r in live_rows:
-                grouped_rows.setdefault((int(r.offset), int(r.length)), []).append(r)
+        # Direct copy of already-compressed (data, codec, raw_length) — ZERO decompression/recompression!
+        grouped_rows: OrderedDict[tuple[int, int], list] = OrderedDict()
+        for r in live_rows:
+            grouped_rows.setdefault((int(r.shard), int(r.row)), []).append(r)
 
-            needed_shards = sorted({s_idx for s_idx, _ in grouped_rows})
-            committed = src_index.slice(0, int(cand.n_shards))
-            shard_rows = committed.take(needed_shards).to_pylist()
-            read_entry = _acquire_read_entry(store, cid, src_path)
-            try:
-                tbl = container.read_table(
-                    src_path, read_entry.info, shard_rows, ["data", "codec", "raw_length"],
-                    head=read_entry.head, fd=read_entry.fd,
-                )
-            finally:
-                _release_read_entry(store, read_entry)
+        needed_shards = sorted({s_idx for s_idx, _ in grouped_rows})
+        committed = src_index.slice(0, int(cand.n_shards))
+        shard_rows = committed.take(needed_shards).to_pylist()
+        read_entry = _acquire_read_entry(store, cid, src_path)
+        try:
+            tbl = container.read_table(
+                src_path, read_entry.info, shard_rows, ["data", "codec", "raw_length"],
+                head=read_entry.head, fd=read_entry.fd,
+            )
+        finally:
+            _release_read_entry(store, read_entry)
 
-            shard_offsets: dict[int, int] = {}
-            pos = 0
-            for s_idx, srow in zip(needed_shards, shard_rows):
-                shard_offsets[s_idx] = pos
-                pos += int(srow["n_records"])
+        shard_offsets: dict[int, int] = {}
+        pos = 0
+        for s_idx, srow in zip(needed_shards, shard_rows):
+            shard_offsets[s_idx] = pos
+            pos += int(srow["n_records"])
 
-            data_col, codec_col, raw_col = tbl["data"], tbl["codec"], tbl["raw_length"]
-            for (s_idx, r_idx), members in grouped_rows.items():
-                abs_row = shard_offsets[s_idx] + r_idx
-                stored_data = data_col[abs_row].as_py()
-                stored_codec = int(codec_col[abs_row].as_py())
-                stored_raw_len = int(raw_col[abs_row].as_py())
-                live_raw = sum(int(m.raw_length) for m in members)
-                if members[0].part_offset is not None and live_raw < stored_raw_len:
-                    # Partial PayloadGroup survived: re-slice only live parts to reclaim dead bytes.
-                    full_raw = store._decode(int(members[0].id), stored_data, stored_codec, stored_raw_len)
-                    repacked = PayloadGroup(kind=members[0].kind, series=series)
-                    for m in members:
-                        repacked.add(full_raw[m.part_offset : m.part_offset + m.part_length])
-                    packed_p, sizes = repacked.packed()
-                    new_offsets = list(accumulate(sizes, initial=0))
-                    entries.append({
-                        "data": packed_p.data,
-                        "codec": CODECS[packed_p.codec],
-                        "raw_length": int(packed_p.raw_length),
-                        "sizes": sizes,
-                        "members": [
-                            (int(m.id), int(m.raw_length), start, plen)
-                            for m, start, plen in zip(members, new_offsets, sizes)
-                        ],
-                    })
-                else:
-                    entries.append({
-                        "data": stored_data,
-                        "codec": stored_codec,
-                        "raw_length": stored_raw_len,
-                        "sizes": [int(m.raw_length) for m in members] if members[0].part_offset is not None else None,
-                        "members": [
-                            (int(m.id), int(m.raw_length), m.part_offset, m.part_length)
-                            for m in members
-                        ],
-                    })
-        else:
-            # Legacy v1 source: decode and repack into direct v2 format.
-            raw_map = store.get_many(int(r.id) for r in live_rows)
-            for r in live_rows:
-                packed = Payload(raw_map[int(r.id)], r.kind, series).packed()
+        data_col, codec_col, raw_col = tbl["data"], tbl["codec"], tbl["raw_length"]
+        for (s_idx, r_idx), members in grouped_rows.items():
+            abs_row = shard_offsets[s_idx] + r_idx
+            stored_data = data_col[abs_row].as_py()
+            stored_codec = int(codec_col[abs_row].as_py())
+            stored_raw_len = int(raw_col[abs_row].as_py())
+            live_raw = sum(int(m.raw_length) for m in members)
+            if members[0].part_offset is not None and live_raw < stored_raw_len:
+                # Partial PayloadGroup survived: re-slice only live parts to reclaim dead bytes.
+                full_raw = store._decode(int(members[0].id), stored_data, stored_codec, stored_raw_len)
+                repacked = PayloadGroup(kind=members[0].kind, series=series)
+                for m in members:
+                    repacked.add(full_raw[m.part_offset : m.part_offset + m.part_length])
+                packed_p, sizes = repacked.packed()
+                new_offsets = list(accumulate(sizes, initial=0))
                 entries.append({
-                    "data": packed.data,
-                    "codec": CODECS[packed.codec],
-                    "raw_length": int(packed.raw_length),
-                    "sizes": None,
-                    "members": [(int(r.id), int(packed.raw_length), None, None)],
+                    "data": packed_p.data,
+                    "codec": CODECS[packed_p.codec],
+                    "raw_length": int(packed_p.raw_length),
+                    "sizes": sizes,
+                    "members": [
+                        (int(m.id), int(m.raw_length), start, plen)
+                        for m, start, plen in zip(members, new_offsets, sizes)
+                    ],
+                })
+            else:
+                entries.append({
+                    "data": stored_data,
+                    "codec": stored_codec,
+                    "raw_length": stored_raw_len,
+                    "sizes": [int(m.raw_length) for m in members] if members[0].part_offset is not None else None,
+                    "members": [
+                        (int(m.id), int(m.raw_length), m.part_offset, m.part_length)
+                        for m in members
+                    ],
                 })
 
         shard_groups = _chunk_entries(entries, spec["max_records"], spec["max_bytes"])
@@ -995,12 +891,12 @@ def compact(store: Any, min_dead: float, stats: dict) -> None:
                 )
             if moved_updates:
                 conn.exec_driver_sql(
-                    'UPDATE ms_payloads SET volume_id=?, "offset"=?, length=?, raw_length=?, codec=-1, crc32=1, '
-                    "part_offset=?, part_length=? WHERE id=? AND volume_id=? AND codec=-1",
+                    "UPDATE ms_payloads SET container_id=?, shard=?, row=?, raw_length=?, "
+                    "part_offset=?, part_length=? WHERE id=? AND container_id=?",
                     moved_updates,
                 )
             remaining = conn.exec_driver_sql(
-                "SELECT 1 FROM ms_payloads WHERE volume_id=? AND codec=-1 LIMIT 1", (cid,)
+                "SELECT 1 FROM ms_payloads WHERE container_id=? LIMIT 1", (cid,)
             ).first()
             if remaining is None:
                 conn.exec_driver_sql("UPDATE ms_containers SET status='trash' WHERE id=?", (cid,))
@@ -1013,4 +909,4 @@ def compact(store: Any, min_dead: float, stats: dict) -> None:
     purge(store)
 
 
-__all__ = ["CODEC", "KEY", "check", "close", "compact", "configure", "files", "locations", "profile", "purge", "put", "read", "repair"]
+__all__ = ["KEY", "check", "close", "compact", "configure", "files", "locations", "profile", "purge", "put", "read", "repair"]
