@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from types import UnionType
 from typing import Annotated, Union, get_args, get_origin
 
-import sqlalchemy as sa
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +65,8 @@ def arrow_schema(columns: tuple[Column, ...]):
 
 
 def sql_table(name, columns: tuple[Column, ...], key=()):
+    import sqlalchemy as sa
+
     types = dict(int32=sa.Integer, uint32=sa.Integer, int64=sa.BigInteger, string=sa.Text,
                  binary=sa.LargeBinary, float64=sa.Float, bool=sa.Boolean)
     names = {c.name: c for c in columns}

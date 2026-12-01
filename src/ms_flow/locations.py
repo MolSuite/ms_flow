@@ -154,8 +154,10 @@ def register_there(project, location: str, rows) -> list[int]:
             from sqlmodel import select
 
             from ms_flow.core.database.project_models import CatalogFile
+            from ms_flow.strata_layout import store_path
 
-            brought = session.exec(select(CatalogFile.id).where(CatalogFile.path == here)).first()
+            candidates = list({here, store_path(project, here)})
+            brought = session.exec(select(CatalogFile.id).where(CatalogFile.path.in_(candidates))).first()
         if brought is not None:
             file_id = int(brought)
         else:
@@ -219,7 +221,13 @@ def bring(project, remote, file_ids, *, location: str, piece: int = 64 << 20) ->
             row = session.get(CatalogFile, int(file_id))
         if row is None:
             continue
-        there = row.path if row.location == location else _there_of(project, location, row.path) if not row.location else None
+        from ms_flow.strata_layout import resolve_path
+
+        there = (
+            row.path if row.location == location
+            else _there_of(project, location, resolve_path(project, row.path)) if not row.location
+            else None
+        )
         if there is None:
             continue
         here = mirror(project, location, there)
@@ -272,13 +280,17 @@ def copies(project) -> dict[str, dict[str, int]]:
 
     with project.get_session() as session:
         rows = session.exec(select(CatalogFile.path, CatalogFile.location)).all()
+    from ms_flow.strata_layout import resolve_path
+
     hosts, said = Path(project.project_dir) / "hosts", {}
     for path, location in rows:
         if location:
             said.setdefault(location, {"there": 0, "here_too": 0})["there"] += 1
-        elif str(path).startswith(f"{hosts}/"):
-            name = Path(path).relative_to(hosts).parts[0]
-            said.setdefault(name, {"there": 0, "here_too": 0})["here_too"] += 1
+        else:
+            local_path = resolve_path(project, path)
+            if str(local_path).startswith(f"{hosts}/"):
+                name = Path(local_path).relative_to(hosts).parts[0]
+                said.setdefault(name, {"there": 0, "here_too": 0})["here_too"] += 1
     return said
 
 
@@ -296,13 +308,16 @@ def cleanup(project, remote, *, location: str, files=None, confirm: bool = False
     with project.get_session() as session:
         rows = session.exec(select(CatalogFile)).all()
     candidates = []
+    from ms_flow.strata_layout import resolve_path
+
     for row in rows:
         if wanted is not None and int(row.id) not in wanted:
             continue
         if row.location == location:
             candidates.append((row, row.path, False))
         elif not row.location:
-            there = _there_of(project, location, row.path)
+            local_path = resolve_path(project, row.path)
+            there = _there_of(project, location, local_path)
             if there is not None and there in known(project, host):
                 candidates.append((row, there, True))
     said = []
@@ -311,7 +326,7 @@ def cleanup(project, remote, *, location: str, files=None, confirm: bool = False
         if here_too:
             try:
                 _, theirs = container.parse_index(remote.remote.run(f"cat {shlex.quote(there + '.index')}"), there)
-                verified = _same(container.read_index(row.path)[1], theirs.to_pylist())
+                verified = _same(container.read_index(resolve_path(project, row.path))[1], theirs.to_pylist())
             except (OSError, ValueError):
                 verified = False
         removed = (verified or confirm) and not dry

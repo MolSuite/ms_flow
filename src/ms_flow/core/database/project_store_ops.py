@@ -120,7 +120,7 @@ def _fill_column_defaults(rows: list[dict[str, Any]], defaults: dict[str, Any]) 
 
 
 class _ProjectStoreSqliteOps:
-    _OUTPUT_COMMIT_TABLE = "molsuite_output_commits"
+    _OUTPUT_COMMIT_TABLE = "ms_commits"
 
     def __init__(self, db: SessionProvider):
         self._db = db

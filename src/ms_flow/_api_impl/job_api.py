@@ -253,6 +253,12 @@ class WorkspaceJobApiMixin:
         self._project_flow()
 
     def _engine_gone(self, proxy) -> None:
+        if not proxy.closed:
+            # EOF can arrive before the exiting process releases the engine's file lock.
+            proxy.process.join(5)
+            if proxy.process.is_alive():
+                proxy.process.kill()
+                proxy.process.join()
         if self._engine is proxy:
             self._engine = self._flow = None  # the next use starts another
         if proxy.closed:

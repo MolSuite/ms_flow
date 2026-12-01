@@ -177,9 +177,32 @@ def read_index(path) -> tuple[dict, list[dict]]:
     return info, table.to_pylist()
 
 
+_INDEX_CACHE_LOCK = __import__("threading").Lock()
+_INDEX_CACHE = __import__("collections").OrderedDict()
+_INDEX_CACHE_MAX = 64
+
+
 def read_index_table(path) -> tuple[dict, pa.Table]:
-    """The index as it is stored: an Arrow table, never Python rows."""
-    return parse_index(index_path(path).read_bytes(), path)
+    """The index as it is stored: an Arrow table, never Python rows.
+
+    Uses a bounded stat-validated cache keyed by ``(path, st_ino, st_mtime_ns, st_size)``
+    so repeated reads on the same container avoid re-reading and decompressing ``.arrows.index``.
+    """
+    idx = index_path(path)
+    st = idx.stat()
+    key = (os.fspath(idx), st.st_ino, st.st_mtime_ns, st.st_size)
+    with _INDEX_CACHE_LOCK:
+        hit = _INDEX_CACHE.get(key)
+        if hit is not None:
+            _INDEX_CACHE.move_to_end(key)
+            return dict(hit[0]), hit[1]
+    info, table = parse_index(idx.read_bytes(), path)
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE[key] = (info, table)
+        _INDEX_CACHE.move_to_end(key)
+        while len(_INDEX_CACHE) > _INDEX_CACHE_MAX:
+            _INDEX_CACHE.popitem(last=False)
+    return dict(info), table
 
 
 def parse_index(data: bytes, path="an index") -> tuple[dict, pa.Table]:
@@ -228,10 +251,21 @@ def _fields(head, path, columns):
     return fields
 
 
-def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20):
+def _fill_fd(fd: int, path, offset: int, view) -> None:
+    got = 0
+    while got < len(view):
+        chunk = os.pread(fd, len(view) - got, offset + got)
+        if not chunk:
+            raise Damaged(f"{path}: committed data is missing at {offset + got}")
+        view[got:got + len(chunk)] = chunk
+        got += len(chunk)
+
+
+def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20, *, head=None, fd: int | None = None):
     """These shards, in the order given, as tables of contiguous segments of at most `max_bytes`
     of stored bytes (a shard over it goes alone). Memory stays near one segment."""
-    head = read_head(path, info)
+    if head is None:
+        head = read_head(path, info)
     fields = _fields(head, path, columns)
     rows, at = list(rows), 0
     while at < len(rows):
@@ -242,18 +276,31 @@ def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20):
         body, put = bytearray(len(head) + size), len(head)
         body[:put] = head
         view = memoryview(body)
-        with open(path, "rb", buffering=0) as file:
+        if fd is not None:
             run = at
-            while run < end:  # shards next to each other on disk: one read (a seek costs on NFS/Lustre)
+            while run < end:
                 stop = run + 1
                 while stop < end and rows[stop]["offset"] == rows[stop - 1]["offset"] + rows[stop - 1]["length"]:
                     stop += 1
-                _fill(file, path, rows[run]["offset"], view[put:put + sum(row["length"] for row in rows[run:stop])])
+                _fill_fd(fd, path, rows[run]["offset"], view[put:put + sum(row["length"] for row in rows[run:stop])])
                 for row in rows[run:stop]:
                     if zlib.crc32(view[put:put + row["length"]]) != row["crc"]:
                         raise Damaged(f"{path}: shard {row['shard']} fails its checksum")
                     put += row["length"]
                 run = stop
+        else:
+            with open(path, "rb", buffering=0) as file:
+                run = at
+                while run < end:  # shards next to each other on disk: one read (a seek costs on NFS/Lustre)
+                    stop = run + 1
+                    while stop < end and rows[stop]["offset"] == rows[stop - 1]["offset"] + rows[stop - 1]["length"]:
+                        stop += 1
+                    _fill(file, path, rows[run]["offset"], view[put:put + sum(row["length"] for row in rows[run:stop])])
+                    for row in rows[run:stop]:
+                        if zlib.crc32(view[put:put + row["length"]]) != row["crc"]:
+                            raise Damaged(f"{path}: shard {row['shard']} fails its checksum")
+                        put += row["length"]
+                    run = stop
         table = ipc.open_stream(view, options=_read_options(fields)).read_all()
         if table.num_rows != sum(row["n_records"] + row["n_dropped"] for row in rows[at:end]):
             raise Damaged(f"{path}: not the rows the index says")
@@ -261,12 +308,13 @@ def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20):
         at = end
 
 
-def read_table(path, info, rows, columns=None) -> pa.Table:
+def read_table(path, info, rows, columns=None, *, head=None, fd: int | None = None) -> pa.Table:
     """These shards as one table, in the order given."""
-    tables = list(iter_tables(path, info, rows, columns))
+    tables = list(iter_tables(path, info, rows, columns, head=head, fd=fd))
     if tables:
         return pa.concat_tables(tables)
-    head = read_head(path, info)
+    if head is None:
+        head = read_head(path, info)
     table = ipc.open_stream(head, options=_read_options(_fields(head, path, columns))).read_all()
     return table if columns is None else table.select(columns)
 
@@ -460,3 +508,22 @@ def rebuild_index(path, app: dict | None = None, *, cut_tail: bool = False) -> i
     _save_index(path, {"format": FORMAT, "head_length": head_length, "head_crc": zlib.crc32(head),
                        "app": app or {}}, rows)
     return len(rows)
+
+
+def pack_table(table: pa.Table) -> bytes:
+    """Encode a PyArrow table into an in-memory Arrow IPC stream."""
+    buffer = pa.BufferOutputStream()
+    with ipc.new_stream(buffer, table.schema) as writer:
+        writer.write_table(table)
+    return buffer.getvalue().to_pybytes()
+
+
+def unpack_table(data: bytes | bytearray | memoryview) -> pa.Table:
+    """Decode an in-memory Arrow IPC stream into a PyArrow table."""
+    with ipc.open_stream(data) as reader:
+        return reader.read_all()
+
+
+def read_schema(path, info: dict) -> pa.Schema:
+    """Read the Arrow schema recorded in a container header."""
+    return ipc.open_stream(read_head(path, info)).schema

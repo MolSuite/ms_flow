@@ -211,6 +211,7 @@ def test_the_bytes_are_synced_before_their_rows_commit(project, monkeypatch):  #
 
     from ms_flow import payloads
 
+    _ = project.payloads  # initialize optional storage tables before tracing data commits
     log = []
     sync, sync_dir = payloads._datasync, payloads._fsync_dir
     monkeypatch.setattr(payloads, "_datasync", lambda fd: (log.append("sync"), sync(fd)))

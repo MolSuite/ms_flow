@@ -1,7 +1,7 @@
 """Records left out of a sharded dataset without rewriting it.
 
 A shard is never rewritten for a cut (its bytes are checksummed), so a cut is a sidecar: the ids it
-removes, one file per cut, registered as a `project_artifacts` row. What is out is the union of
+removes, one file per cut, registered as a `ms_artifacts` row. What is out is the union of
 the active cuts; undoing one flips its status. The idea of Iceberg v2 position deletes and Delta
 deletion vectors, without the dependency.
 
@@ -35,6 +35,24 @@ def _registry(project_db):
     return ArtifactRegistry(project_db)
 
 
+def _write_ipc(path, table) -> None:
+    import pyarrow as pa
+
+    from ms_flow.core.data.container import _sync, _sync_dir, _write_options
+
+    tmp = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as sink:
+            with pa.ipc.new_file(sink, table.schema, options=_write_options()) as writer:
+                writer.write_table(table)
+            _sync(sink)
+        os.replace(tmp, path)
+        _sync_dir(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+
 def exclude(
     project_db,
     keys: Mapping[int, Iterable[int]],
@@ -59,22 +77,15 @@ def exclude(
     extension = "arrow" if ipc_sidecar else "parquet"
     rel = Path(FOLDER) / f"{uuid4().hex}.{extension}"
     (root / FOLDER).mkdir(parents=True, exist_ok=True)
-    tmp = root / rel.with_suffix(".tmp")
     table = pa.table({"scope": np.concatenate(scopes), "id": np.concatenate(ids)})
     if ipc_sidecar:
-        from ms_flow.core.data.container import _sync, _sync_dir, _write_options
-
-        with tmp.open("wb") as sink:
-            with pa.ipc.new_file(sink, table.schema, options=_write_options()) as writer:
-                writer.write_table(table)
-            _sync(sink)
+        _write_ipc(root / rel, table)
     else:
         import pyarrow.parquet as pq
 
+        tmp = root / rel.with_suffix(".tmp")
         pq.write_table(table, tmp)
-    os.replace(tmp, root / rel)
-    if ipc_sidecar:
-        _sync_dir(root / rel.parent)
+        os.replace(tmp, root / rel)
     row = _registry(project_db).register(
         entity_kind=KIND, artifact_kind=KIND, path=str(rel), format=extension, status=ACTIVE,
         producer_job_id=producer_job_id, metadata={"reason": reason, "n": n, "scopes": len(keys)},

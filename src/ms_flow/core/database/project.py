@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence, TypeVar
 from collections import OrderedDict
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 import threading
 
 from sqlalchemy import column as sql_column, text as sql_text
-from sqlmodel import SQLModel, func, select as sql_select
+from sqlmodel import Session, SQLModel, func, select as sql_select
 
 from ms_flow.core.database.base import BaseSQLiteDB, ProjectTablesDB
 from ms_flow.core.database.project_records import (
@@ -28,6 +30,25 @@ _PROJECT_STORE_CACHE_LOCK = threading.Lock()
 _PROJECT_STORE_CACHE_MAX = 8
 _PAYLOADS_LOCK = threading.Lock()
 ModelT = TypeVar("ModelT", bound=SQLModel)
+_PUBLICATION = ContextVar("project_publication", default=None)
+
+
+class _Publication:
+    """Connection used by the catalog helpers during one atomic publication."""
+
+    def __init__(self, owner, connection):
+        self.owner, self.connection = owner, connection
+        self.created: list[Path] = []
+        self.retired: list[Path] = []
+
+    @contextmanager
+    def connect(self):
+        yield self.connection
+
+    @contextmanager
+    def begin(self):
+        with self.connection.begin_nested():
+            yield self.connection
 
 
 def subquery_clause(spec: Any, *, null_safe: bool):
@@ -60,23 +81,36 @@ class ProjectStore:
     optimized project write/read operations.
     """
 
-    _OUTPUT_COMMIT_TABLE = "molsuite_output_commits"
+    _OUTPUT_COMMIT_TABLE = "ms_commits"
 
-    def __init__(self, db_path: Path | str | "ProjectStore" | None = None, *, auto_setup: bool = False):
+    def __init__(
+        self,
+        db_path: Path | str | "ProjectStore" | None = None,
+        *,
+        auto_setup: bool = False,
+        tables=None,
+        storage_mode: str | None = None,
+    ):
         if isinstance(db_path, ProjectStore):
             self.__dict__ = db_path.__dict__
             return
         self.project_dir: Path | None = None
-        self._sqlite = _ProjectSQLiteHandle(db_path=None, auto_setup=False)
+        self._sqlite = _ProjectSQLiteHandle(db_path=None, auto_setup=False, tables=tables, storage_mode=storage_mode)
         self._ops = _ProjectStoreSqliteOps(self)
         if db_path is not None:
             self.set_db_path(db_path)
             if auto_setup:
                 self.setup()
 
+    def ensure_tables(self, *models_or_tables) -> None:
+        """Create any missing SQLModel/Table definitions on demand."""
+        from ms_flow.core.database.base import ensure_project_tables
+
+        ensure_project_tables(self.engine, *models_or_tables)
+
     @classmethod
-    def open_at(cls, db_path: Path | str) -> "ProjectStore":
-        store = cls(db_path)
+    def open_at(cls, db_path: Path | str, *, tables=None, storage_mode: str | None = None) -> "ProjectStore":
+        store = cls(db_path, tables=tables, storage_mode=storage_mode)
         store.setup()
         return store
 
@@ -260,7 +294,54 @@ class ProjectStore:
 
     @property
     def engine(self) -> Any:
-        return self._sqlite.engine
+        return self.publication or self._sqlite.engine
+
+    @property
+    def publication(self):
+        active = _PUBLICATION.get()
+        return active if active is not None and active.owner is self._sqlite else None
+
+    @contextmanager
+    def publish(self):
+        """Commit catalog writes together. New container files become visible at commit."""
+        if self.publication is not None:
+            yield
+            return
+        with self._sqlite.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            active = _Publication(self._sqlite, conn)
+            token = _PUBLICATION.set(active)
+            try:
+                yield
+            except BaseException:
+                for path in active.created:
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+            finally:
+                _PUBLICATION.reset(token)
+        for path in active.retired:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+
+    def publish_results(self, sink_key: str, pairs: Sequence, write) -> None:
+        """Publish a batch and its per-chunk receipts in the same catalog transaction."""
+        from ms_flow.engine.engine import content_key
+
+        results = {content_key(key).hex(): result for key, result in pairs}
+        if not results:
+            return
+        with self.publish():
+            committed = self.output_commits_exist(sink_key, tuple(results))
+            pending = {key: result for key, result in results.items() if key not in committed}
+            if pending:
+                write(list(pending.values()))
+                self.record_commit_receipts([
+                    ProjectCommitReceipt(sink_key, key, "strata") for key in pending
+                ])
 
     @property
     def db_path(self) -> Path | None:
@@ -290,11 +371,11 @@ class ProjectStore:
         """
         with _PAYLOADS_LOCK:
             store = self.__dict__.get("_payloads")
-            if store is None or store.engine is not self.engine:  # first use, or the engine was remade
+            if store is None or store.engine is not self._sqlite.engine:
                 from ms_flow.payloads import PayloadStore
 
                 self._close_payloads()
-                store = self._payloads = PayloadStore(self)
+                store = self._payloads = PayloadStore(self, engine=self._sqlite.engine)
             return store
 
     def _close_payloads(self):
@@ -309,6 +390,8 @@ class ProjectStore:
         self.project_dir = None
 
     def get_session(self):
+        if active := self.publication:
+            return Session(bind=active.connection, autoflush=False, join_transaction_mode="create_savepoint")
         return self._sqlite.get_session()
 
     def reconnect(self):

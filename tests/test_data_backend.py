@@ -436,7 +436,7 @@ def test_sqlite_backend_project_writes_delegate_to_project_store(tmp_path):
     try:
         rows = conn.execute("SELECT id FROM results").fetchall()
         commits = conn.execute(
-            "SELECT commit_key FROM molsuite_output_commits WHERE sink_key = ?",
+            "SELECT commit_key FROM ms_commits WHERE sink_key = ?",
             ("sink",),
         ).fetchall()
     finally:

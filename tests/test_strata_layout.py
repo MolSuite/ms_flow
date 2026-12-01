@@ -80,7 +80,13 @@ def test_orphans_are_recovered_and_their_names_stay_taken(project, tmp_path):
     assert path.name == "c000002.arrows"
     # Crash after the catalogue write and before pending-allocation cleanup.
     with project.engine.begin() as conn:
-        conn.exec_driver_sql("INSERT INTO ms_strata_pending_containers VALUES (?, 'source', NULL)", (str(path),))
+        conn.exec_driver_sql(
+            "INSERT INTO ms_containers "
+            "(role, path, status, n_shards, n_records, n_active, n_shards_excluded, "
+            "n_rows, n_retired, end, raw_bytes, stored_bytes, scopes, location, error, created_at) "
+            "VALUES ('source', ?, 'pending', 0, 0, 0, 0, 0, 0, 0, 0, 0, '', '', '', CURRENT_TIMESTAMP)",
+            (str(path),),
+        )
     with catalog.ContainerWriter(project, tmp_path / "parts", generation_id=None) as writer:
         assert writer.commit_parts([part])[0]["shards"]
     assert path.exists()

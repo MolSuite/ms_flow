@@ -1,7 +1,7 @@
 """The catalog of a sharded dataset: which files there are, and the shards inside them.
 
 The app writes records and says who is in or out; ms_flow keeps where they are. A row of
-`ms_shard_files` is one *file*, never one shard: 1M records are four rows, not four thousand. The
+`ms_containers` is one *file*, never one shard: 1M records are four rows, not four thousand. The
 shards of a file are listed in its own index (`shard.file_groups`), so the
 database grows with the number of files while a read still hands out one row per shard,
 ``(path, [base_id, base_id + slot_count))``, pinned to the active generation and narrowed by the
@@ -32,12 +32,13 @@ from typing import Any, Iterable, Iterator
 
 from ms_flow.query import QuerySpec, db_pages
 
-TABLE = "ms_shard_files"
-FIELDS = ("id", "generation_id", "role", "path", "status", "n_shards", "n_records", "n_active",
-          "scopes", "location", "n_rows", "n_retired", "end")
+TABLE = "ms_containers"
+FIELDS = ("id", "collection_id", "generation_id", "role", "path", "status", "n_shards", "n_records", "n_active",
+          "scopes", "role_mask", "location", "n_rows", "n_retired", "end")
 SOURCE = "source"  # the dataset itself; a step's outputs carry roles of their own
-WRITING, READY, SEALED = "writing", "ready", "sealed"
+PENDING, WRITING, READY, SEALED, TRASH = "pending", "writing", "ready", "sealed", "trash"
 READABLE = (READY, SEALED)  # a read takes these; an append only READY
+LIVE = (WRITING, READY, SEALED)
 GROUP_BITS = 20  # groups of a file: MAX_RECORDS (1 << 20) ids hold at most that many shards
 # Filters that name a shard, not a file: applied to the groups a file lists.
 _SHARD_FILTERS = ("scope", "shard_id")
@@ -65,66 +66,193 @@ def shard_spec(**filters: Any) -> QuerySpec:
     return QuerySpec(table=TABLE, fields=FIELDS, filters=dict(filters), order=("id",))
 
 
-def active_generation_id(project_db) -> int | None:
-    """Which rewrite of the dataset is the current one. None before the first one."""
+def ensure_collection(
+    project_db,
+    name: str,
+    *,
+    domain: str = "dataset",
+    mode: str = "strata",
+    directory: str = "",
+    spec_json: str = "{}",
+    schema_version: int = 1,
+    policy_json: str = "{}",
+    parent_collection_id: int | None = None,
+    immutable: bool = False,
+) -> int:
+    """Register or look up a collection in ``ms_collections`` and return its id."""
+    from ms_flow.strata_layout import ensure_collection_conn
+
+    with project_db.engine.begin() as conn:
+        return ensure_collection_conn(
+            conn,
+            name,
+            domain=domain,
+            mode=mode,
+            directory=directory,
+            spec_json=spec_json,
+            schema_version=schema_version,
+            policy_json=policy_json,
+            parent_collection_id=parent_collection_id,
+            immutable=immutable,
+        )
+
+
+def get_collection(project_db, name_or_id: str | int) -> dict[str, Any] | None:
+    """Look up a collection row in ``ms_collections`` by name or numeric id."""
     from sqlmodel import select
 
-    from ms_flow.core.database.project_models import ShardGeneration
+    from ms_flow.core.database.project_models import StrataCollection
 
     with project_db.get_session() as session:
+        if isinstance(name_or_id, int):
+            row = session.get(StrataCollection, int(name_or_id))
+        else:
+            row = session.exec(select(StrataCollection).where(StrataCollection.name == str(name_or_id))).first()
+        if row is None:
+            return None
+        return {
+            "id": int(row.id),
+            "name": row.name,
+            "domain": row.domain,
+            "mode": row.mode,
+            "directory": row.directory,
+            "spec_json": row.spec_json,
+            "schema_version": row.schema_version,
+            "policy_json": row.policy_json,
+            "parent_collection_id": row.parent_collection_id,
+            "immutable": bool(row.immutable),
+            "next_seq": int(row.next_seq),
+            "created_at": row.created_at,
+        }
+
+
+def list_collections(project_db, *, domain: str | None = None) -> list[dict[str, Any]]:
+    """List collections registered in ``ms_collections``."""
+    from sqlmodel import select
+
+    from ms_flow.core.database.project_models import StrataCollection
+
+    with project_db.get_session() as session:
+        stmt = select(StrataCollection).order_by(StrataCollection.id)
+        if domain is not None:
+            stmt = stmt.where(StrataCollection.domain == str(domain))
+        rows = session.exec(stmt).all()
+        return [
+            {
+                "id": int(row.id),
+                "name": row.name,
+                "domain": row.domain,
+                "mode": row.mode,
+                "directory": row.directory,
+                "spec_json": row.spec_json,
+                "schema_version": row.schema_version,
+                "policy_json": row.policy_json,
+                "parent_collection_id": row.parent_collection_id,
+                "immutable": bool(row.immutable),
+                "next_seq": int(row.next_seq),
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ]
+
+
+def _resolve_collection_id(session, collection: str | int) -> int | None:
+    from sqlmodel import select
+
+    from ms_flow.core.database.project_models import StrataCollection
+
+    if isinstance(collection, int):
+        return int(collection)
+    found = session.exec(select(StrataCollection.id).where(StrataCollection.name == str(collection))).first()
+    return int(found) if found is not None else None
+
+
+def active_version_id(project_db, collection: str | int = SOURCE) -> int | None:
+    """Active version id of ``collection`` (defaults to ``SOURCE``). None before first activation."""
+    from sqlmodel import select
+
+    from ms_flow.core.database.project_models import CollectionVersion
+
+    with project_db.get_session() as session:
+        col_id = _resolve_collection_id(session, collection)
+        if col_id is None:
+            return None
         row = session.exec(
-            select(ShardGeneration.id)
-            .where(ShardGeneration.is_active == True)  # noqa: E712 - SQL, not Python truthiness
-            .order_by(ShardGeneration.id.desc())
+            select(CollectionVersion.id)
+            .where(CollectionVersion.collection_id == col_id, CollectionVersion.is_active == True)  # noqa: E712
+            .order_by(CollectionVersion.id.desc())
         ).first()
         return int(row) if row is not None else None
 
 
-def create_generation(project_db, *, step: str, folder: str | Path = "", job_id: str = "",
-                      kept: bool = False) -> int:
-    """Open a generation parented to the active one. Not active: nothing reads it yet. ``kept``:
-    no activation deletes it (D4)."""
-    from ms_flow.core.database.project_models import ShardGeneration
+def active_generation_id(project_db, collection: str | int = SOURCE) -> int | None:
+    """Alias for :func:`active_version_id`."""
+    return active_version_id(project_db, collection=collection)
 
-    parent_id = active_generation_id(project_db)
+
+def create_version(
+    project_db,
+    *,
+    collection: str | int = SOURCE,
+    step: str = "",
+    folder: str | Path = "",
+    job_id: str = "",
+    kept: bool = False,
+) -> int:
+    """Open a new inactive version of ``collection``, parented to its active version."""
+    from ms_flow.core.database.project_models import CollectionVersion
+
+    col_id = int(collection) if isinstance(collection, int) else ensure_collection(project_db, str(collection))
+    parent_id = active_version_id(project_db, col_id)
     with project_db.get_session() as session:
-        row = ShardGeneration(parent_id=parent_id, step=str(step or ""), folder=str(folder or ""),
-                              job_id=str(job_id or ""), kept=bool(kept))
+        row = CollectionVersion(
+            collection_id=col_id,
+            parent_id=parent_id,
+            step=str(step or ""),
+            folder=str(folder or ""),
+            job_id=str(job_id or ""),
+            kept=bool(kept),
+        )
         session.add(row)
         session.commit()
         session.refresh(row)
         return int(row.id)
 
 
-def activate_generation(project_db, generation_id: int, *, on_drop=None, keep_previous: bool = False,
-                        drop: bool = True) -> None:
-    """Make one generation the dataset and forget the ones outside the window, rows and files.
+def create_generation(project_db, *, step: str, folder: str | Path = "", job_id: str = "",
+                      kept: bool = False, collection: str | int = SOURCE) -> int:
+    """Alias for :func:`create_version`."""
+    return create_version(project_db, collection=collection, step=step, folder=folder, job_id=job_id, kept=kept)
 
-    ``keep_previous``: the one active until now is `kept`, in the same transaction (a repack, D4).
-    ``drop=False``: nothing is forgotten (going back to a kept one deletes nothing).
 
-    ``on_drop(session, files)``: the app's turn to clear what it keeps per file before a
-    generation goes, in the same transaction; it returns the paths of files of its own to delete
-    with the generation's. A generation the app still references through a foreign key (receipts
-    of a step...) is kept as it is: what was computed on it stays readable, and the next
-    activation tries again once that reference is gone.
+def activate_version(project_db, generation_id: int, *, on_drop=None, keep_previous: bool = False,
+                     drop: bool = True) -> None:
+    """Activate one version of its collection and prune old versions of that same collection.
+
+    Other collections' versions are untouched. ``keep_previous`` marks the previously active
+    version of the same collection as ``kept``. ``drop=False`` keeps every version.
     """
     from sqlalchemy.exc import IntegrityError
     from sqlmodel import select
 
     from ms_flow.core.data.states import INACTIVE, progress
-    from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
-    from ms_flow.strata_layout import for_project
+    from ms_flow.core.database.project_models import CollectionVersion, StrataContainer
+    from ms_flow.strata_layout import for_project, resolve_path
 
     named = {int(row["generation_id"]) for row in progress(project_db)
              if row["status"] != INACTIVE and row["generation_id"] is not None}
     paths: set[str] = set()
     layout = for_project(project_db)
     with project_db.get_session() as session:
-        generations = {int(row.id): row for row in session.exec(select(ShardGeneration)).all()}
-        target = generations.get(int(generation_id))
+        target = session.get(CollectionVersion, int(generation_id))
         if target is None:
             raise ValueError(f"No shard generation {generation_id} to activate.")
+        stmt = select(CollectionVersion)
+        if target.collection_id is not None:
+            stmt = stmt.where(CollectionVersion.collection_id == target.collection_id)
+        else:
+            stmt = stmt.where(CollectionVersion.collection_id.is_(None))
+        generations = {int(row.id): row for row in session.exec(stmt).all()}
         for row in generations.values():
             if keep_previous and row.is_active and row.id != target.id:
                 row.kept = True
@@ -134,37 +262,55 @@ def activate_generation(project_db, generation_id: int, *, on_drop=None, keep_pr
         keep |= {gen_id for gen_id, row in generations.items() if row.kept}
         doomed = [gen_id for gen_id in generations if gen_id not in keep | named]
         for row in generations.values():
-            # Its parent may go: cut the link first, or that delete trips the foreign key.
             if row.parent_id is not None and int(row.parent_id) in doomed:
                 row.parent_id = None
                 session.add(row)
         session.flush()
         dropped: set[str] = set()
         for gen_id in doomed:
-            files = list(session.exec(select(CatalogFile).where(CatalogFile.generation_id == gen_id)).all())
+            files = list(session.exec(select(StrataContainer).where(StrataContainer.generation_id == gen_id)).all())
             savepoint = session.begin_nested()
             try:
                 extra = list(on_drop(session, files) or ()) if on_drop is not None and files else []
                 for row in files:
                     session.delete(row)
+                session.flush()
                 session.delete(generations[gen_id])
                 session.flush()
             except IntegrityError:
                 savepoint.rollback()  # still referenced: kept, retried at the next activation
                 continue
             savepoint.commit()
-            dropped |= {str(row.path or "") for row in files} | {str(path) for path in extra}
-            # Their writers' lock files too: no writer appends to a generation that went.
-            dropped |= {str(_lock_path(layout.folder_for(row.path, row.role) if layout else Path(row.path).parent,
-                                       row.role, gen_id)) for row in files if row.path}
-        # A file may be listed twice (a step that kept it): it goes only when no row points at it.
-        paths = dropped - set(session.exec(select(CatalogFile.path)).all())
+            dropped |= {resolve_path(project_db, row.path) for row in files if row.path} | {
+                resolve_path(project_db, path) for path in extra if path
+            }
+            dropped |= {
+                str(_lock_path(
+                    layout.folder_for(row.path, row.role) if layout else Path(resolve_path(project_db, row.path)).parent,
+                    row.role,
+                    gen_id,
+                ))
+                for row in files
+                if row.path
+            }
+        still = {
+            resolve_path(project_db, p)
+            for p in session.exec(select(StrataContainer.path).where(StrataContainer.status.in_(LIVE))).all()
+            if p
+        }
+        paths = dropped - still
         session.commit()
-    # Files last: a row that survives a missing file is a bug you can see, a file that survives
-    # its row is an orphan nothing will ever look at again.
-    for text in paths:
-        if text:
-            _unlink(text)
+    if active := getattr(project_db, "publication", None):
+        from ms_flow.core.data.companions import whole
+
+        active.retired.extend(Path(name) for text in paths if text for name in whole(text))
+    else:
+        for text in paths:
+            if text:
+                _unlink(text)
+
+
+activate_generation = activate_version
 
 
 def _unlink(path: str | Path) -> None:
@@ -212,12 +358,13 @@ def sweep(project_db, folder: str | Path) -> int:
 
     from ms_flow.core.data.companions import whole
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     folder = Path(folder)
     if not folder.is_dir():
         return 0
     with project_db.get_session() as session:
-        known = {os.path.abspath(str(p)) for p in session.exec(select(CatalogFile.path)).all() if p}
+        known = {os.path.abspath(resolve_path(project_db, p)) for p in session.exec(select(CatalogFile.path).where(CatalogFile.status.in_(LIVE))).all() if p}
     gone = 0
     for path in folder.iterdir():
         if not path.is_file():
@@ -239,6 +386,7 @@ def add_file(
     status: str = READY,
     location: str = "",
     counts: dict[str, Any] | None = None,
+    role_mask: int = 0,
     once: bool = False,
 ) -> int:
     """Register a file; its id. ``ready``: it is on disk and closed, and its counts are read from
@@ -250,18 +398,50 @@ def add_file(
     # ``once``: the id of the row this path already has, if it has one (a file made where it was
     # left: whoever found it registers the same thing).
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path, store_path
 
-    counts = dict(counts) if counts is not None else (_counts(project_db, path) if status == READY else {})
+    stored = str(path) if location else store_path(project_db, path)
+    local_path = str(path) if location else resolve_path(project_db, path)
+    counts = dict(counts) if counts is not None else (_counts(project_db, local_path) if status == READY else {})
     counts = {name: value for name, value in counts.items() if name in _COUNTS}
-    with project_db.get_session() as session:
-        if once:
-            from sqlmodel import select
+    from sqlmodel import select
 
-            found = session.exec(select(CatalogFile.id).where(CatalogFile.path == str(path))).first()
+    from ms_flow.strata_layout import ensure_collection_conn
+
+    with project_db.get_session() as session:
+        col_id = ensure_collection_conn(session.connection(), str(role))
+        candidates = list({stored, str(path)})
+        if once:
+            found = session.exec(
+                select(CatalogFile.id).where(CatalogFile.path.in_(candidates), CatalogFile.status.in_(LIVE))
+            ).first()
             if found is not None:
                 return int(found)
-        row = CatalogFile(generation_id=generation_id, role=str(role), path=str(path), status=status,
-                          location=str(location), **counts)
+        pending_row = None
+        if not location:
+            pending_row = session.exec(
+                select(CatalogFile).where(
+                    CatalogFile.path.in_(candidates),
+                    CatalogFile.role == str(role),
+                    CatalogFile.status == PENDING,
+                )
+            ).first()
+        if pending_row is not None:
+            pending_row.collection_id = col_id
+            pending_row.generation_id = generation_id
+            pending_row.path = stored
+            pending_row.status = status
+            pending_row.location = str(location)
+            if role_mask:
+                pending_row.role_mask = int(pending_row.role_mask or 0) | int(role_mask)
+            for key, value in counts.items():
+                setattr(pending_row, key, value)
+            session.add(pending_row)
+            session.commit()
+            session.refresh(pending_row)
+            return int(pending_row.id)
+        row = CatalogFile(collection_id=col_id, generation_id=generation_id, role=str(role), path=stored,
+                          status=status, role_mask=int(role_mask), location=str(location), **counts)
         session.add(row)
         session.commit()
         session.refresh(row)
@@ -279,27 +459,48 @@ def add_remote(project_db, path: str | Path, *, location: str, role: str, counts
 def update_file(project_db, file_id: int, **values: Any) -> None:
     """Move the columns of one file row (a writer's counts while it fills)."""
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import store_path
 
     with project_db.get_session() as session:
         row = session.get(CatalogFile, int(file_id))
         if row is None:
             return
+        location = values.get("location", row.location)
+        if "path" in values and not location:
+            values["path"] = store_path(project_db, values["path"])
         for key, value in values.items():
             setattr(row, key, value)
         session.add(row)
         session.commit()
 
 
+def or_container_role_mask(project_db, container_ids: Iterable[int], mask: int) -> int:
+    """Atomically OR mask into ms_containers.role_mask for each container id."""
+    bits = int(mask)
+    ids = sorted({int(cid) for cid in container_ids if int(cid) > 0})
+    if not bits or not ids:
+        return 0
+    placeholders = ",".join("?" for _ in ids)
+    with project_db.engine.begin() as conn:
+        result = conn.exec_driver_sql(
+            f"UPDATE ms_containers SET role_mask = COALESCE(role_mask, 0) | ? WHERE id IN ({placeholders})",
+            (bits, *ids),
+        )
+        return int(result.rowcount or 0)
+
+
 def finish_file(project_db, file_id: int, path: str | Path | None = None) -> None:
     """The writer closed it: ``ready``, with the counts its header says."""
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path, store_path
 
     with project_db.get_session() as session:
         row = session.get(CatalogFile, int(file_id))
         if row is None:
             return
-        path = str(path or row.path)
-    update_file(project_db, file_id, path=path, status=READY, **_counts(project_db, path))
+        local_path = resolve_path(project_db, path or row.path)
+    update_file(project_db, file_id, path=store_path(project_db, local_path), status=READY,
+                **_counts(project_db, local_path))
 
 
 def _counts(project_db, path: str | Path, exclusions=None, index=None) -> dict[str, Any]:
@@ -308,7 +509,9 @@ def _counts(project_db, path: str | Path, exclusions=None, index=None) -> dict[s
 
     from ms_flow.core.data import container
     from ms_flow.core.data.shard import SUFFIX
+    from ms_flow.strata_layout import resolve_path
 
+    path = resolve_path(project_db, path)
     if not str(path).endswith(SUFFIX):  # a table file: any Parquet, rows of its own schema, no shards
         import pyarrow.parquet as pq
 
@@ -340,21 +543,27 @@ def _check(row, now: dict[str, int]) -> None:
         raise StaleIndex(f"{row.path}: its index is below the catalog ({', '.join(low)}); refused, nothing cut")
 
 
-def recount(project_db, file_id: int) -> dict[str, Any]:
+def recount(project_db, file_id: int, *, index_summary=None) -> dict[str, Any]:
     """A container's counts again, from its index (I5): what is committed, never lowered (I6)."""
     from ms_flow.core.data import container
     from ms_flow.core.data.shard import SUFFIX
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     with project_db.get_session() as session:
         row = session.get(CatalogFile, int(file_id))
         if row is None:
             raise ValueError(f"No catalog file {file_id}.")
+        local_path = resolve_path(project_db, row.path)
         index = None
-        if str(row.path).endswith(SUFFIX):
-            index = container.read_index_table(row.path)
+        if str(local_path).endswith(SUFFIX):
+            index = container.read_index_table(local_path)
             _check(row, _committed(*index))
-        counts = _counts(project_db, row.path, index=index)
+        counts = _counts(project_db, local_path, index=index)
+        if index_summary is not None and index is not None:
+            row.summary_json = index_summary(index[1])
+        elif index is not None and any(counts[key] != getattr(row, key) for key in _COMMITTED):
+            row.summary_json = ""
         for name, value in counts.items():
             setattr(row, name, value)
         session.add(row)
@@ -367,6 +576,7 @@ def appender(project_db, file_id: int):
     is refused before the appender's open cuts anything. Its caller holds the locks (I1)."""
     from ms_flow.core.data import container
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     with project_db.get_session() as session:
         row = session.get(CatalogFile, int(file_id))
@@ -374,8 +584,9 @@ def appender(project_db, file_id: int):
             raise ValueError(f"No catalog file {file_id}.")
         if row.status != READY or row.location:
             raise ValueError(f"{row.path}: {row.status}{' on ' + row.location if row.location else ''}, not appended to (I19)")
-        _check(row, _committed(*container.read_index_table(row.path)))
-        return container.Appender(row.path)
+        local_path = resolve_path(project_db, row.path)
+        _check(row, _committed(*container.read_index_table(local_path)))
+        return container.Appender(local_path)
 
 
 def seal(project_db, file_id: int) -> None:
@@ -398,15 +609,17 @@ def _seal_shipped(project_db, path: str | Path) -> None:
 
     from ms_flow.core.database.project_models import CatalogFile
     from ms_flow.engine.journal import Busy, own
-    from ms_flow.strata_layout import for_project
+    from ms_flow.strata_layout import for_project, resolve_path, store_path
 
+    candidates = list({str(path), store_path(project_db, path)})
+    local_path = Path(resolve_path(project_db, path))
     with project_db.get_session() as session:
-        rows = session.exec(select(CatalogFile).where(CatalogFile.path == str(path), CatalogFile.location == "",
+        rows = session.exec(select(CatalogFile).where(CatalogFile.path.in_(candidates), CatalogFile.location == "",
                                                       CatalogFile.status == READY)).all()
     layout = for_project(project_db)
     for row in rows:
         try:
-            folder = layout.folder_for(path, row.role) if layout else Path(path).parent
+            folder = layout.folder_for(local_path, row.role) if layout else local_path.parent
             lock = own(_lock_path(folder, row.role, row.generation_id))
         except Busy as error:
             raise RuntimeError(f"{path} is still being written ({error}): send it once that ends") from None
@@ -438,19 +651,21 @@ class ContainerWriter:
     shards are copied as bytes, never decoded (I12). ``prefix``: the part ids of this submission,
     the only ones loaded from the indexes. ``on_commit(receipts)``: the caller's states, for every
     receipt of a group, the ones committed before included; it must be idempotent.
+    ``index_summary(table)`` optionally returns derived catalog metadata from the committed index.
 
     The lock file is taken at the first commit and kept until `close` (I1), so what this writer read
     of the indexes stays true between commits. Two roles written as one: `PairWriter`.
     """
 
     def __init__(self, project_db, folder: str | Path, *, generation_id: int | None, role: str = SOURCE,
-                 prefix: str = "", on_commit=None):
+                 prefix: str = "", on_commit=None, index_summary=None):
         import re
 
         # None: files of no generation (an app's own, outside any import)
         self.db, self.folder = project_db, Path(folder)
         self.generation_id = None if generation_id is None else int(generation_id)
         self.role, self.prefix, self.on_commit = str(role), str(prefix), on_commit
+        self._index_summary = index_summary
         self._name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.role)
         self._lock = self._appender = self._file_id = self._head = self._app = None
         self._done: dict[str, list[int]] = {}
@@ -483,7 +698,7 @@ class ContainerWriter:
         from ms_flow.core.data.shard import SUFFIX
         from ms_flow.core.database.project_models import CatalogFile
         from ms_flow.engine.journal import own
-        from ms_flow.strata_layout import for_project
+        from ms_flow.strata_layout import for_project, resolve_path
 
         layout = for_project(self.db)
         series = layout.root(self.role) if layout else None
@@ -492,6 +707,9 @@ class ContainerWriter:
         folder.mkdir(parents=True, exist_ok=True)
         self._lock = own(_lock_path(folder, self.role, self.generation_id))  # Busy names the holder
         try:
+            if getattr(self.db, "publication", None) is not None:
+                # Readers can still see old catalog rows and their indexes until this commit.
+                return
             if self._layout:
                 self._layout.recover(self.db, self.role, self.generation_id)
             self._done.clear()
@@ -500,14 +718,14 @@ class ContainerWriter:
             with self.db.get_session() as session:
                 rows = session.exec(
                     select(CatalogFile.id, CatalogFile.path, CatalogFile.status, CatalogFile.location)
-                    .where(CatalogFile.generation_id == self.generation_id, CatalogFile.role == self.role)
+                    .where(CatalogFile.generation_id == self.generation_id, CatalogFile.role == self.role, CatalogFile.status.in_(LIVE))
                     .order_by(CatalogFile.id)
                 ).all()
             rows = [row for row in rows if str(row.path).endswith(SUFFIX)]
             for file_id, path, _status, location in rows:
                 if location:  # ponytail: parts committed on a remote copy are seen when it comes back (M10)
                     continue
-                for row in container.read_index(path)[1]:
+                for row in container.read_index(resolve_path(self.db, path))[1]:
                     if row["part"] and row["part"].startswith(self.prefix):
                         self._done.setdefault(row["part"], []).append(shard_id(file_id, row["shard"]))
             if (rows and rows[-1].status == READY and not rows[-1].location
@@ -533,6 +751,8 @@ class ContainerWriter:
 
         path = (self._layout.allocate(self.db, self.role, self.generation_id, SUFFIX) if self._layout
                 else self.folder / f"{self._name}.{uuid.uuid4().hex[:16]}{SUFFIX}")
+        if active := getattr(self.db, "publication", None):
+            active.created.extend((path, container.index_path(path)))
         self._appender = container.Appender.create(path, ipc.read_schema(ipc.read_message(head)), app)
         _step(5.5)
         self._file_id = add_file(self.db, path, generation_id=self.generation_id, role=self.role)
@@ -633,7 +853,7 @@ class ContainerWriter:
                 receipt["error"] = f"{receipt['path']}: not committed, another receipt of its part failed"
         _step(7)
         for file_id in sorted({split_shard_id(s)[0] for receipt in accepted for s in receipt["shards"]}):
-            recount(self.db, file_id)  # idempotent: what the index says
+            recount(self.db, file_id, index_summary=self._index_summary)  # idempotent: what the index says
         if self.on_commit is not None:
             self.on_commit(accepted)
         _step(8)
@@ -809,15 +1029,17 @@ def refresh_active(project_db) -> None:
     from ms_flow.core.data.exclusions import active_exclusions
     from ms_flow.core.data.shard import file_groups
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     exclusions = active_exclusions(project_db)
     with project_db.get_session() as session:
-        for row in session.exec(select(CatalogFile).where(CatalogFile.status.in_(READABLE))).all():
+        for row in session.exec(select(CatalogFile).where(CatalogFile.status.in_(READABLE), ~CatalogFile.role.startswith("payload:"))).all():
+            local_path = resolve_path(project_db, row.path)
             try:
-                groups = [g for g in file_groups(row.path) if not g.retired]
+                groups = [g for g in file_groups(local_path) if not g.retired]
             except (OSError, ValueError):
                 continue  # a file gone missing is the reader's error to raise, not this one's
-            cut, row.n_shards_excluded = _excluded(row.path, groups, exclusions, project_db)
+            cut, row.n_shards_excluded = _excluded(local_path, groups, exclusions, project_db)
             row.n_active = int(row.n_records) - cut
             session.add(row)
         session.commit()
@@ -834,14 +1056,16 @@ def referenced_shards(project_db):
 
     from ms_flow.core.data import container, states
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     with project_db.get_session() as session:
-        paths = session.exec(select(CatalogFile.path).where(CatalogFile.location == "")).all()
+        paths = session.exec(select(CatalogFile.path).where(CatalogFile.location == "", CatalogFile.status.in_(READABLE), ~CatalogFile.role.startswith("payload:"))).all()
     found = []
     for path in paths:
-        if not Path(str(path)).is_file():
+        local_path = resolve_path(project_db, path)
+        if not Path(local_path).is_file():
             continue
-        _info, table = container.read_index_table(path)
+        _info, table = container.read_index_table(local_path)
         origins = table["origin"].drop_null().to_numpy()
         found.append(origins.astype(np.int64))
         for meta in table["meta"].drop_null().to_pylist():  # ponytail: only the rows that have one
@@ -875,7 +1099,7 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
     from ms_flow.core.data.shard import SUFFIX
     from ms_flow.core.database.project_models import CatalogFile, RemoteLocation
     from ms_flow.engine.journal import Busy, own
-    from ms_flow.strata_layout import for_project
+    from ms_flow.strata_layout import for_project, resolve_path, store_path
 
     layout = for_project(project_db)
     series = layout.root(role) if layout else None
@@ -889,7 +1113,7 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
     refs = referenced_shards(project_db)
     by_folder: dict[str, list] = {}
     for row in rows:
-        path = Path(str(row.path))
+        path = Path(resolve_path(project_db, row.path))
         if not path.is_file() or str(path).startswith(f"{hosts}/"):
             continue
         try:
@@ -917,8 +1141,10 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
                     CatalogFile.status.in_(READABLE), CatalogFile.location == "").order_by(CatalogFile.id)).all())
             members = []
             for row in current:
-                path = Path(row.path)
+                path = Path(resolve_path(project_db, row.path))
                 info, index = container.read_index(path)
+                if (info.get("app") or {}).get("immutable"):
+                    continue  # physical entity ids depend on container_id + shard_index staying fixed
                 ids = np.asarray([shard_id(int(row.id), r["shard"]) for r in index], dtype=np.int64)
                 if ids.size and np.isin(ids, refs).any():
                     continue
@@ -949,22 +1175,46 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
                     made.append(dest)
                     old += [member[0] for member in members_bin]
             _step("merge:written")
+            from ms_flow.strata_layout import ensure_collection_conn
+
             with project_db.get_session() as session:
+                col_id = ensure_collection_conn(session.connection(), str(role))
                 for dest in made:
+                    stored_dest = store_path(project_db, dest)
                     counts = {k: v for k, v in _counts(project_db, dest).items() if k in _COUNTS}
-                    session.add(CatalogFile(generation_id=generation_id, role=str(role), path=str(dest),
-                                            status=READY, location="", **counts))
+                    pending_row = session.exec(
+                        select(CatalogFile).where(
+                            CatalogFile.path == stored_dest,
+                            CatalogFile.role == str(role),
+                            CatalogFile.status == PENDING,
+                        )
+                    ).first()
+                    if pending_row is not None:
+                        pending_row.collection_id = col_id
+                        pending_row.generation_id = generation_id
+                        pending_row.status = READY
+                        pending_row.location = ""
+                        for k, v in counts.items():
+                            setattr(pending_row, k, v)
+                        session.add(pending_row)
+                    else:
+                        session.add(CatalogFile(collection_id=col_id, generation_id=generation_id, role=str(role),
+                                                path=stored_dest, status=READY, location="", **counts))
                 for row in old:
-                    session.delete(session.get(CatalogFile, int(row.id)))
+                    existing = session.get(CatalogFile, int(row.id))
+                    if existing is not None:
+                        session.delete(existing)
                 if bucketed:
-                    layout.record_removals(session.connection(), role, generation_id, (row.path for row in old))
+                    layout.record_removals(
+                        session.connection(), role, generation_id, (row.path for row in old), project_db=project_db
+                    )
                 session.commit()  # the swap: either every old row or every new one
             _step("merge:swapped")
             if bucketed:
                 layout.recover(project_db, role, generation_id)
             else:
                 for row in old:
-                    _unlink(row.path)
+                    _unlink(resolve_path(project_db, row.path))
             went += len(old)
         finally:
             lock.close()
@@ -980,7 +1230,11 @@ def roles(project_db, *, generation_id: int | None = None) -> list[str]:
     if generation_id is None:
         generation_id = active_generation_id(project_db)
     with project_db.get_session() as session:
-        query = select(CatalogFile.role).distinct()
+        query = (
+            select(CatalogFile.role)
+            .where(CatalogFile.status.in_(LIVE), ~CatalogFile.role.startswith("payload:"))
+            .distinct()
+        )
         if generation_id is not None:
             query = query.where(CatalogFile.generation_id == int(generation_id))
         found = sorted({str(role) for role in session.exec(query).all() if role})
@@ -994,11 +1248,13 @@ def adopt(project_db, file_id: int, path: str | Path, *, checksum: str = "") -> 
     ponytail: ``checksum`` covers the file, not its companions; a sealed index (I15) is read whole
     with its own crc on the first open."""
     from ms_flow.core.data.companions import companions
+    from ms_flow.strata_layout import resolve_path, store_path
 
-    if checksum and _sha256(path) != str(checksum) or not all(Path(c).is_file() for c in companions(path)):
+    local_path = resolve_path(project_db, path)
+    if checksum and _sha256(local_path) != str(checksum) or not all(Path(c).is_file() for c in companions(local_path)):
         return False
-    update_file(project_db, int(file_id), path=str(path), location="", status=READY,
-                **_counts(project_db, path))
+    update_file(project_db, int(file_id), path=store_path(project_db, local_path), location="", status=READY,
+                **_counts(project_db, local_path))
     return True
 
 
@@ -1017,30 +1273,32 @@ def remove(project_db, role: str) -> int:
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     with project_db.get_session() as session:
         rows = list(session.exec(select(CatalogFile).where(CatalogFile.role == str(role))).all())
-        paths = [str(row.path or "") for row in rows]
+        paths = [resolve_path(project_db, row.path) for row in rows if row.path and not row.location]
         for row in rows:
             session.delete(row)
         session.commit()
-        still = set(session.exec(select(CatalogFile.path)).all())
+        still = {resolve_path(project_db, p) for p in session.exec(select(CatalogFile.path).where(CatalogFile.status.in_(LIVE))).all() if p}
     for path in paths:
         if path and path not in still:
             _unlink(path)
     return len(rows)
 
 def _pinned(project_db, spec: QuerySpec | None) -> QuerySpec:
-    """Any read, on the active generation and on the source files. A spec that names a generation is
-    left alone: that is how a redo reads its parent, and how a step counts what it has written
-    so far. One that names a role reads that role."""
+    """Pin reads to a collection's active version (falling back to ``SOURCE``'s active version
+    when a derived role has no independent version yet). An explicit ``generation_id`` is kept."""
     spec = spec or shard_spec()
     filters = dict(spec.filters)
-    filters.setdefault("role", SOURCE)
+    role = filters.setdefault("role", SOURCE)
     if "generation_id" not in filters:
-        generation_id = active_generation_id(project_db)
-        if generation_id is not None:
-            filters["generation_id"] = generation_id
+        ver_id = active_version_id(project_db, role) if isinstance(role, str) else None
+        if ver_id is None and role != SOURCE:
+            ver_id = active_version_id(project_db, SOURCE)
+        if ver_id is not None:
+            filters["generation_id"] = ver_id
     return replace(spec, filters=filters)
 
 
@@ -1050,13 +1308,33 @@ def _file_query(spec: QuerySpec, *, ready: bool = True) -> tuple[QuerySpec, dict
     if ready:  # read: what is closed and here (a file left on another host is listed, never opened)
         file_filters["status__in"] = list(READABLE)
         file_filters.setdefault("location", "")
+    else:
+        file_filters.setdefault("status__in", list(LIVE))
     return replace(spec, filters=file_filters), {k: v for k, v in spec.filters.items() if k in _SHARD_FILTERS}
 
 
-def files(project_db, spec: QuerySpec | None = None, *, page_size: int = 1000) -> Iterator[dict[str, Any]]:
-    """File rows, those still being written too: what a view lists."""
+def files(
+    project_db,
+    spec: QuerySpec | None = None,
+    *,
+    page_size: int = 1000,
+    role_mask_any: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """File rows, those still being written too: what a view lists.
+
+    When role_mask_any is given, only containers with (role_mask & role_mask_any) != 0
+    are yielded (O(1) container-level role pruning without opening data files).
+    """
+    from ms_flow.strata_layout import resolve_path
+
+    mask = int(role_mask_any) if role_mask_any is not None else None
     query, _shard_filters = _file_query(_pinned(project_db, spec), ready=False)
-    yield from db_pages(project_db, query, page_size=max(1, int(page_size)))
+    for row in db_pages(project_db, query, page_size=max(1, int(page_size))):
+        if mask is not None and not (int(row.get("role_mask") or 0) & mask):
+            continue
+        if row.get("path") and not row.get("location"):
+            row = {**row, "path": resolve_path(project_db, row["path"])}
+        yield row
 
 
 def _matches(value: Any, wanted: Any) -> bool:
@@ -1067,11 +1345,14 @@ def _matches(value: Any, wanted: Any) -> bool:
 
 def _iter_shards(project_db, spec: QuerySpec | None, page_size: int) -> Iterator[dict[str, Any]]:
     from ms_flow.core.data.shard import file_groups
+    from ms_flow.strata_layout import resolve_path
 
     query, wanted = _file_query(_pinned(project_db, spec))
     for row in db_pages(project_db, query, page_size=max(1, int(page_size))):
         if not row["n_shards"]:
             continue  # a table file: rows, no shards
+        if row.get("path") and not row.get("location"):
+            row = {**row, "path": resolve_path(project_db, row["path"])}
         for group in file_groups(row["path"]):
             if group.retired:
                 continue  # out of every read; its number stays taken
@@ -1096,13 +1377,15 @@ def get_shard(project_db, value: int) -> dict[str, Any] | None:
     when its file is gone."""
     from ms_flow.core.data.shard import file_groups
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import resolve_path
 
     file_id, index = split_shard_id(value)
     with project_db.get_session() as session:
         row = session.get(CatalogFile, file_id)
         if row is None:
             return None
-        row = {"id": int(row.id), "generation_id": row.generation_id, "role": row.role, "path": row.path}
+        path = row.path if row.location else resolve_path(project_db, row.path)
+        row = {"id": int(row.id), "generation_id": row.generation_id, "role": row.role, "path": path}
     try:
         group = file_groups(row["path"])[index]
     except (OSError, IndexError, ValueError):
@@ -1239,9 +1522,9 @@ def has_files(project_db, spec: QuerySpec | None = None) -> bool:
 
 
 __all__ = [
-    "ContainerWriter", "FIELDS", "GROUP_BITS", "MAX_BYTES", "MAX_SHARDS", "READABLE", "READY", "SEALED", "SOURCE", "StaleIndex", "TABLE", "WRITING", "activate_generation", "appender", "active_generation_id", "add_file", "add_remote", "adopt",
-    "count", "create_generation", "derived", "file_row", "files", "finish_file", "get_shard", "has_files",
-    "merge", "referenced_shards",
+    "ContainerWriter", "FIELDS", "GROUP_BITS", "LIVE", "MAX_BYTES", "MAX_SHARDS", "PENDING", "READABLE", "READY", "SEALED", "SOURCE", "StaleIndex", "TABLE", "TRASH", "WRITING", "activate_generation", "activate_version", "appender", "active_generation_id", "active_version_id", "add_file", "add_remote", "adopt", "ensure_collection", "get_collection", "list_collections",
+    "count", "create_generation", "create_version", "derived", "file_row", "files", "finish_file", "get_shard", "has_files",
+    "merge", "or_container_role_mask", "referenced_shards",
     "progress", "recount", "record_count", "refresh_active", "remove", "seal", "roles", "shard_id", "shard_spec", "shards", "split_shard_id", "sweep",
     "underived",
     "update_file",

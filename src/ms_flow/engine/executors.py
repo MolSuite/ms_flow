@@ -296,7 +296,8 @@ class RayExecutor:
 
         def keep():
             try:
-                ray.init(address=address, **{"include_dashboard": False, "log_to_driver": False, **init})
+                ray.init(address="local" if address is None else address,
+                         **{"include_dashboard": False, "log_to_driver": False, **init})
             except BaseException as error:  # raised below, in the thread that asked
                 failed.append(error)
                 return

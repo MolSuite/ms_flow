@@ -123,7 +123,7 @@ class LocalFileBackend(InputBackendBase, OutputBackendBase):
 class SQLiteBackend(InputBackendBase, OutputBackendBase):
     source = "db"
     target = "db"
-    _OUTPUT_COMMIT_TABLE = "molsuite_output_commits"
+    _OUTPUT_COMMIT_TABLE = "ms_commits"
 
     @staticmethod
     def _resolve_db_path(role: str, db_path: str, context: DataContext) -> Path:

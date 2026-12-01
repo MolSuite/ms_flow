@@ -160,7 +160,7 @@ def delete(project_db, generation_id: int) -> None:
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
-    from ms_flow.strata_layout import for_project
+    from ms_flow.strata_layout import for_project, resolve_path
 
     if generation_id == catalog.active_generation_id(project_db):
         raise ValueError("The active generation is not deleted: go back to another one first.")
@@ -172,17 +172,23 @@ def delete(project_db, generation_id: int) -> None:
         for child in session.exec(select(ShardGeneration).where(ShardGeneration.parent_id == generation_id)).all():
             child.parent_id = None
             session.add(child)
-        paths = {str(row.path) for row in files}
+        paths = {resolve_path(project_db, row.path) for row in files if row.path and not row.location}
         layout = for_project(project_db)
-        locks = {str(catalog._lock_path(layout.folder_for(row.path, row.role) if layout else Path(row.path).parent,
-                                         row.role, generation_id)) for row in files}
+        locks = {
+            str(catalog._lock_path(
+                layout.folder_for(row.path, row.role) if layout else Path(resolve_path(project_db, row.path)).parent,
+                row.role, generation_id,
+            ))
+            for row in files if row.path and not row.location
+        }
         for row in files:
             session.delete(row)
+        session.flush()
         row = session.get(ShardGeneration, int(generation_id))
         if row is not None:
             session.delete(row)
         session.commit()
-        still = set(session.exec(select(CatalogFile.path)).all())
+        still = {resolve_path(project_db, p) for p in session.exec(select(CatalogFile.path)).all() if p}
     for path in (paths - still) | locks:  # files last: a row never names a file that went
         catalog._unlink(path)
 

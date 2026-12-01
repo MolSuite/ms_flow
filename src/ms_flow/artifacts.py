@@ -83,6 +83,7 @@ class ArtifactRegistry:
             raise ValueError("artifact_id must be positive.")
         if not row.capability:
             raise ValueError("capability must not be empty.")
+        self.project_store.ensure_tables(ProjectArtifactCapability)
         with self.project_store.get_session() as session:
             artifact = session.get(ProjectArtifact, int(artifact_id))
             if artifact is None:
@@ -124,6 +125,7 @@ class ArtifactRegistry:
             if status is not None:
                 statement = statement.where(ProjectArtifact.status == str(status))
             if capability is not None:
+                self.project_store.ensure_tables(ProjectArtifactCapability)
                 statement = (
                     statement.join(
                         ProjectArtifactCapability,
@@ -273,6 +275,7 @@ class ArtifactRegistry:
         status: str | None = "available",
     ) -> set[int]:
         normalized_ids = {int(value) for value in (entity_ids or ()) if int(value) > 0}
+        self.project_store.ensure_tables(ProjectArtifactCapability)
         with self.project_store.get_session() as session:
             statement = (
                 select(ProjectArtifact.entity_id)
@@ -303,6 +306,7 @@ class ArtifactRegistry:
         output_ref: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> ProjectOperationRun:
+        self.project_store.ensure_tables(ProjectOperationRun)
         row = ProjectOperationRun(
             app_id=self.app_id,
             operation_name=str(operation_name or "").strip(),

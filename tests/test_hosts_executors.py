@@ -312,7 +312,7 @@ def test_a_machine_works_for_one_executor_at_a_time(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="have not ended"):
             ms.deactivate("lab")
         ms.engine.cancel(running)
-        assert _until(lambda: ms.engine.status(running).finished_at is not None)
+        assert ms.engine.wait(running, 10).status == "canceled"
         ms.deactivate("lab")
         assert lab.down and states()["local"] == "on" and states()["lab_laptop"] == "off"  # the pool is back
         ms.remove_executor("lab")

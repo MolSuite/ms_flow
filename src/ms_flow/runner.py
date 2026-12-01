@@ -364,8 +364,11 @@ class _There:
             pairs = [split_shard_id(sid) for sid in ids]
             file_id = pairs[0][0] if pairs else None  # a part never spans two containers (I18)
             if file_id is not None and (folder, file_id) not in self.paths:
-                with self._db(folder).get_session() as session:
-                    self.paths[folder, file_id] = session.get(CatalogFile, file_id).path
+                from ms_flow.strata_layout import resolve_path
+
+                db = self._db(folder)
+                with db.get_session() as session:
+                    self.paths[folder, file_id] = resolve_path(db, session.get(CatalogFile, file_id).path)
             return {"path": self.paths.get((folder, file_id), ""), "shards": [n for _, n in pairs]}
 
         where = {"part": receipt["part"], **at(receipt["shards"])}
@@ -399,13 +402,19 @@ class _There:
         from ms_flow.core.data import catalog
         from ms_flow.core.database.project_models import CatalogFile
 
-        rows = []
+        from ms_flow.strata_layout import resolve_path
+
+        out = []
         with self.lock:
             for folder in sorted(self.folders["container_folders"]):
-                with self._db(folder).get_session() as session:
-                    rows += session.exec(select(CatalogFile).order_by(CatalogFile.id)).all()
-        return [{key: getattr(row, key) for key in ("id", "path", "role", "generation_id", *catalog._COUNTS)}
-                for row in rows]
+                db = self._db(folder)
+                with db.get_session() as session:
+                    for row in session.exec(select(CatalogFile).order_by(CatalogFile.id)).all():
+                        item = {key: getattr(row, key) for key in ("id", "path", "role", "generation_id", *catalog._COUNTS)}
+                        if item["path"] and not row.location:
+                            item["path"] = resolve_path(db, item["path"])
+                        out.append(item)
+        return out
 
     def close(self) -> None:
         with self.lock:

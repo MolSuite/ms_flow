@@ -121,6 +121,7 @@ class WorkspaceProjectRuntimeMixin:
         cancel_running_tasks_on_switch: bool = True,
         touch_master: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         normalized_id = self._normalize_id(project_id)
         self._validate_project_access(normalized_id)
@@ -135,7 +136,7 @@ class WorkspaceProjectRuntimeMixin:
             sm=self.settings_manager,
             extra_dirs=self._merge_project_dirs(extra_dirs),
         )
-        self._activate_context(context, touch_master=touch_master)
+        self._activate_context(context, touch_master=touch_master, storage_mode=storage_mode)
         self.app_logger.info(
             "Project activated: id=%s name=%s",
             context.id,
@@ -154,6 +155,7 @@ class WorkspaceProjectRuntimeMixin:
         scope: str = "full",
         activate: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         folder = Path(folder).expanduser().resolve()
         normalized_scope = str(scope).strip()
@@ -176,7 +178,7 @@ class WorkspaceProjectRuntimeMixin:
 
         if self.active_context and self.active_context.id != context.id:
             self.close_project(cancel_running_tasks=True)
-        self._activate_context(context, touch_master=True)
+        self._activate_context(context, touch_master=True, storage_mode=storage_mode)
         self.app_logger.info(
             "Project created and activated: id=%s name=%s",
             context.id,
@@ -205,6 +207,7 @@ class WorkspaceProjectRuntimeMixin:
         cancel_running_tasks_on_switch: bool = True,
         activate: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         folder_path = Path(folder).expanduser().resolve()
         existing_at_path = self.project_manager.find_project_global(folder=folder_path)
@@ -218,6 +221,7 @@ class WorkspaceProjectRuntimeMixin:
             if activate:
                 return self.open_project(
                     existing_at_path.id,
+                    storage_mode=storage_mode,
                     cancel_running_tasks_on_switch=cancel_running_tasks_on_switch,
                     touch_master=True,
                     extra_dirs=self._merge_project_dirs(extra_dirs),
@@ -362,8 +366,8 @@ class WorkspaceProjectRuntimeMixin:
         self.project_manager.delete_projects(normalized_ids, delete_files=delete_files)
         self.app_logger.info("Projects deleted: count=%s delete_files=%s", len(normalized_ids), delete_files)
 
-    def _activate_context(self, context: ProjectContext, touch_master: bool):
-        project_db = ProjectStore()
+    def _activate_context(self, context: ProjectContext, touch_master: bool, storage_mode: str | None = None):
+        project_db = ProjectStore(storage_mode=storage_mode)
         project_db.connect(context.path)
         active_project = ActiveProjectRuntime(context=context, project_db=project_db, project_store=project_db)
         self._runtime_state = ProjectRuntimeState(active_project=active_project)

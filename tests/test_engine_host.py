@@ -91,7 +91,8 @@ def test_a_child_that_dies_is_replaced_and_its_jobs_read_interrupted(tmp_path, m
         os.kill(first, signal.SIGKILL)
         # with no use of the engine, another starts and the app reads the job as interrupted
         assert _until(lambda: [job.status for job in ms.jobs()] == ["interrupted"], 30)
-        assert ms._engine is not None and ms._engine.process.pid != first
+        # The child can commit the interruption before its open reply publishes the proxy.
+        assert _until(lambda: ms._engine is not None and ms._engine.process.pid != first)
         assert ms.engine.wait(ms.resume(key), 60).status == "completed"
         assert sorted({int(n) for n, _ in _rows(tmp_path)}) == list(range(400))
     finally:

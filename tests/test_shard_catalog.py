@@ -117,7 +117,7 @@ def test_a_generation_the_app_still_references_is_kept_and_on_drop_clears_the_re
     try:
         with db.get_session() as session:
             session.connection().exec_driver_sql(
-                "CREATE TABLE receipts (file_id INTEGER REFERENCES ms_shard_files(id))")
+                "CREATE TABLE receipts (file_id INTEGER REFERENCES ms_containers(id))")
             session.commit()
         files, dropped = [], []
         for step in range(4):

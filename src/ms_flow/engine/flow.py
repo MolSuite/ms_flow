@@ -356,15 +356,20 @@ class Flow:
             fn = functools.partial(fn, params=params)  # pickled with the function: once for each batch
 
         writer = None if output is None else _writer(output, params, self.project)
+        write_batch = getattr(writer, "write_batch", None)
+        delivery_key = str(engine.get("key") or uuid.uuid4().hex) if write_batch is not None else ""
         if engine.get("on_error") is None:  # a writer with `on_error` hears of what failed for good
             engine["on_error"] = getattr(writer, "on_error", None)
 
         def write(pairs):
-            results = [result for _, result in pairs if result]
-            if results:
+            ready = [(key, result) for key, result in pairs if result]
+            if ready:
                 started = time.perf_counter()
-                writer.write(results)
-                slow(f"writer {type(writer).__name__} of {spec['name']}: {len(results)} results", started)
+                if write_batch is not None:
+                    write_batch(delivery_key, ready)
+                else:
+                    writer.write([result for _, result in ready])
+                slow(f"writer {type(writer).__name__} of {spec['name']}: {len(ready)} results", started)
 
         def ended(snapshot):
             with self._lock:

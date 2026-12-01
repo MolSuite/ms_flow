@@ -199,7 +199,7 @@ class CatalogWriter:
     could not be committed stays out: its origin is still to derive, and the job fails at the end.
     ``tables`` is what the jobs reading the catalog wait for."""
 
-    tables = ("ms_shard_files",)
+    tables = ("ms_containers",)
 
     def __init__(self, project_db) -> None:
         self.project_db, self._writers, self.failed = project_db, {}, []

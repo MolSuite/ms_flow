@@ -254,6 +254,7 @@ class Report:
     unreferenced: list[int] = field(default_factory=list)  # payload rows no app row points to
     empty: list[int] = field(default_factory=list)  # sealed or trash volumes without rows
     orphans: list[int] = field(default_factory=list)  # volume files without a row and without a writer
+    strata_orphans: list[str] = field(default_factory=list)  # orphan Strata .arrows files without a catalog row
     dead: dict[int, float] = field(default_factory=dict)  # sealed volume -> share of its bytes no row covers
 
     @property
@@ -263,13 +264,13 @@ class Report:
     @property
     def clean(self) -> bool:
         """Nothing to repair either."""
-        return self.ok and not (self.unreferenced or self.empty or self.orphans)
+        return self.ok and not (self.unreferenced or self.empty or self.orphans or self.strata_orphans)
 
 
 class PayloadStore:
     """Writes and reads the payloads of one project."""
 
-    def __init__(self, project: Any):
+    def __init__(self, project: Any, *, engine=None):
         import weakref
 
         from ms_flow.core.database import ProjectStore, resolve_project_store
@@ -278,7 +279,8 @@ class PayloadStore:
             store = ProjectStore.open_cached(ProjectStore.resolve_db_path(project))
         else:
             store = resolve_project_store(project)
-        self.engine = store.engine
+        self._project = weakref.ref(store)
+        self.engine = store.engine if engine is None else engine
         self.directory = Path(store.db_path).parent / "volumes"
         self._lock = threading.Lock()  # guards _free and _transactions; never held during I/O
         self._free: dict[str, list[_Volume]] = {}  # active volumes no open transaction is appending to
@@ -289,13 +291,27 @@ class PayloadStore:
         self._add_part_columns()
         self._recover()
 
+    @property
+    def project(self):
+        from ms_flow.core.database import ProjectStore
+
+        return self._project() or ProjectStore.open_cached(self.directory.parent / "project.db")
+
     def path(self, volume_id: int) -> Path:
         return self.directory / f"{volume_id:09d}.vol"
+
+    @staticmethod
+    def _has_volumes_table(conn) -> bool:
+        return bool(conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ms_volumes'").first())
 
     def _add_part_columns(self) -> None:
         """A project made before groups existed has no `part_*` columns: NULL there is what its rows mean."""
         from sqlalchemy.exc import OperationalError
 
+        from ms_flow.core.database.base import ensure_project_tables
+        from ms_flow.core.database.project_models import STRATA_PAYLOAD_TABLES
+
+        ensure_project_tables(self.engine, *STRATA_PAYLOAD_TABLES)
         with self.engine.connect() as conn:
             have = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ms_payloads)")}
         for column in ("part_offset", "part_length"):
@@ -313,6 +329,8 @@ class PayloadStore:
         if fcntl is None or not self.directory.is_dir():
             return
         with self.engine.begin() as conn:
+            if not self._has_volumes_table(conn):
+                return
             active = conn.exec_driver_sql("SELECT id FROM ms_volumes WHERE state = 'active'").fetchall()
             for (volume_id,) in active:
                 try:
@@ -326,7 +344,7 @@ class PayloadStore:
                         continue
                     (end,) = conn.exec_driver_sql(
                         f'SELECT COALESCE(MAX("offset" + {NEEDLE} + length), {HEADER})'
-                        " FROM ms_payloads WHERE volume_id = ?",
+                        " FROM ms_payloads WHERE volume_id = ? AND codec >= 0",
                         (volume_id,),
                     ).fetchone()
                     if os.fstat(fd).st_size > end:
@@ -345,8 +363,8 @@ class PayloadStore:
         `Payload`, one per part of a `PayloadGroup` (an empty group stores nothing).
 
         The bytes are on disk (fdatasync) when this returns, so the caller's commit never
-        points to lost bytes. If that transaction does not commit, the volumes go back to
-        the size they had before it.
+        points to lost bytes. A rollback removes the uncommitted references. Strata
+        discards the unpublished file tail on the next write or repair.
         """
         payloads = list(payloads)
         if not payloads:
@@ -357,7 +375,11 @@ class PayloadStore:
             import json
             from ms_flow import strata_payloads
 
-            return strata_payloads.put(self, connection, json.loads(settings), payloads)
+            return strata_payloads.put(self, session, json.loads(settings), payloads)
+        if not self._has_volumes_table(connection):
+            from ms_flow.core.database.project_models import PayloadVolume
+
+            PayloadVolume.__table__.create(connection, checkfirst=True)
         tx = self._transaction(session)
         cursor = connection.connection.dbapi_connection.cursor()
         try:
@@ -530,7 +552,7 @@ class PayloadStore:
         for i in sorted(located, key=lambda i: located[i][:2]):
             location = located[i]
             if location[4] == _STRATA_CODEC:
-                strata.setdefault(location[0], []).append(i)
+                strata.setdefault(location[0], []).append((i, location))
                 continue
             if location[:2] != needle:  # the parts of a group: one read, one decompression
                 needle, raw = location[:2], self._read(i, location)
@@ -545,6 +567,12 @@ class PayloadStore:
                     return self.get_many(wanted, _retry=_retry - 1)
                 raise
         return found
+
+    def locations(self, ids: Iterable[int]) -> dict[int, tuple[int, int]]:
+        """Map Strata payload IDs to ``(container_id, shard_index)`` (O(1) SQLite for v2)."""
+        from ms_flow import strata_payloads
+
+        return strata_payloads.locations(self, ids)
 
     def kinds(self, ids: Iterable[int]) -> dict[int, str]:
         """The `kind` each payload was stored with (a format: `csv`, `json`...), by id; unknown ids are left out."""
@@ -656,9 +684,21 @@ class PayloadStore:
         from ms_flow.engine.files import File
 
         with self.engine.connect() as conn:
-            ids = [r[0] for r in conn.exec_driver_sql(
-                "SELECT p.id FROM ms_payloads p JOIN ms_volumes v ON v.id = p.volume_id WHERE v.series = ?",
-                (series,))]
+            if self._has_volumes_table(conn):
+                ids = [r[0] for r in conn.exec_driver_sql(
+                    "SELECT p.id FROM ms_payloads p JOIN ms_volumes v ON v.id = p.volume_id "
+                    "WHERE p.codec >= 0 AND v.series = ? "
+                    "UNION ALL "
+                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.volume_id "
+                    "WHERE p.codec = -1 AND c.role = ?",
+                    (series, f"payload:{series}"),
+                )]
+            else:
+                ids = [r[0] for r in conn.exec_driver_sql(
+                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.volume_id "
+                    "WHERE p.codec = -1 AND c.role = ?",
+                    (f"payload:{series}",),
+                )]
         if len(ids) < 100:
             raise ValueError(f"series {series!r} has {len(ids)} payloads; a dictionary needs a few thousand")
         picked = sorted(random.Random(0).sample(ids, min(samples, len(ids))))
@@ -694,14 +734,19 @@ class PayloadStore:
         """What is wrong or left over; `full` also reads every needle (crc32, codec, dictionary)."""
         report = Report()
         with self.engine.connect() as conn:
-            volumes = {r[0]: r[1:] for r in conn.exec_driver_sql(
-                "SELECT id, state, size FROM ms_volumes WHERE state IN ('active','sealed','trash')")}
+            volumes = (
+                {r[0]: r[1:] for r in conn.exec_driver_sql(
+                    "SELECT id, state, size FROM ms_volumes WHERE state IN ('active','sealed','trash')")}
+                if self._has_volumes_table(conn)
+                else {}
+            )
             has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
             stats = {r[0]: r[1:] for r in conn.exec_driver_sql(
                 f'SELECT volume_id, sum({NEEDLE} + length), max("offset" + {NEEDLE} + length)'
                 f" FROM {_NEEDLES} GROUP BY volume_id")}
+            ext_refs = self._external_referenced_ids()
             report.unreferenced = [r[0] for r in conn.exec_driver_sql(
-                f"SELECT id FROM ms_payloads WHERE {self._unreferenced()}")]
+                f"SELECT id FROM ms_payloads WHERE {self._unreferenced()}") if int(r[0]) not in ext_refs]
             dicts = [r[0] for r in conn.exec_driver_sql("SELECT id FROM ms_payload_dicts")]
         short = {}  # volume id -> its size on disk, when rows point past it
         for volume_id, (state, size) in volumes.items():
@@ -720,11 +765,11 @@ class PayloadStore:
                 short[volume_id] = on_disk
         with self.engine.connect() as conn:
             for volume_id in report.missing_volumes:
-                for (pid,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE volume_id = ?", (volume_id,)):
+                for (pid,) in conn.exec_driver_sql("SELECT id FROM ms_payloads WHERE volume_id = ? AND codec >= 0", (volume_id,)):
                     report.broken[pid] = f"volume {volume_id} is missing"
             for volume_id, on_disk in short.items():
                 for (pid,) in conn.exec_driver_sql(
-                        f'SELECT id FROM ms_payloads WHERE volume_id = ? AND "offset" + {NEEDLE} + length > ?',
+                        f'SELECT id FROM ms_payloads WHERE volume_id = ? AND codec >= 0 AND "offset" + {NEEDLE} + length > ?',
                         (volume_id, on_disk)):
                     report.broken[pid] = f"past the end of volume {volume_id}"
             if full:
@@ -754,16 +799,24 @@ class PayloadStore:
         """Delete the payload rows of `ids` that no app row references (after the app deleted its
         rows); a sealed volume left without rows goes, unread. Returns how many rows went."""
         ids = list(dict.fromkeys(int(i) for i in ids))
+        if not ids:
+            return 0
         guard = self._unreferenced()
         released = 0
-        with self.engine.begin() as conn:
-            for start in range(0, len(ids), LOCATE_CHUNK):
-                chunk = ids[start : start + LOCATE_CHUNK]
-                released += conn.exec_driver_sql(
-                    f"DELETE FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))}) AND {guard}",
-                    tuple(chunk)).rowcount
-            self._trash_empty(conn)
-            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
+        project = self.project
+        if project.publication is not None:
+            raise RuntimeError("Release payloads after committing the catalog changes.")
+        with project.publish():
+            ext_refs = self._external_referenced_ids()
+            ids = [pid for pid in ids if pid not in ext_refs]
+            with project.engine.begin() as conn:
+                for start in range(0, len(ids), LOCATE_CHUNK):
+                    chunk = ids[start : start + LOCATE_CHUNK]
+                    released += conn.exec_driver_sql(
+                        f"DELETE FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))}) AND {guard}",
+                        tuple(chunk)).rowcount
+                self._trash_empty(conn)
+                has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
         self._empty_trash()
         if has_strata:
             from ms_flow import strata_payloads
@@ -783,9 +836,13 @@ class PayloadStore:
         small = VOLUME_SIZE // 4 if small is None else small
         self._empty_trash()
         with self.engine.connect() as conn:
-            rows = conn.exec_driver_sql(
-                f"SELECT v.id, v.series, v.size, coalesce(sum({NEEDLE} + p.length), 0) FROM ms_volumes v"
-                f" LEFT JOIN {_NEEDLES} p ON p.volume_id = v.id WHERE v.state = 'sealed' GROUP BY v.id").fetchall()
+            rows = (
+                conn.exec_driver_sql(
+                    f"SELECT v.id, v.series, v.size, coalesce(sum({NEEDLE} + p.length), 0) FROM ms_volumes v"
+                    f" LEFT JOIN {_NEEDLES} p ON p.volume_id = v.id WHERE v.state = 'sealed' GROUP BY v.id").fetchall()
+                if self._has_volumes_table(conn)
+                else []
+            )
         picked: dict[str, list[int]] = {}
         for series in {r[1] for r in rows}:
             mine = [(vid, 1 - live / max(size - HEADER, 1), size) for vid, s, size, live in rows if s == series]
@@ -810,7 +867,7 @@ class PayloadStore:
         marks = ",".join("?" * len(volume_ids))
         with self.engine.connect() as conn:
             rows = conn.exec_driver_sql('SELECT id, volume_id, "offset", length, raw_length, codec, crc32'
-                                        f' FROM ms_payloads WHERE volume_id IN ({marks}) ORDER BY volume_id, "offset"',
+                                        f' FROM ms_payloads WHERE codec >= 0 AND volume_id IN ({marks}) ORDER BY volume_id, "offset"',
                                         tuple(volume_ids)).fetchall()
             if order_by and rows:
                 rank = {r[0]: i for i, r in enumerate(conn.exec_driver_sql(order_by)) if r[0] is not None}
@@ -881,7 +938,12 @@ class PayloadStore:
                 self.path(volume_id).unlink(missing_ok=True)
         with self.engine.begin() as conn:
             self._trash_empty(conn)
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
         self._empty_trash()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.repair(self, report)
         return self.check()
 
     def _new_volume(self, series: str) -> _Volume:
@@ -896,19 +958,51 @@ class PayloadStore:
         _fsync_dir(self.directory)
         return volume
 
+    _external_reference_providers: dict = {}
+
+    @classmethod
+    def register_reference_provider(cls, provider, *, name: str | None = None) -> None:
+        cls._external_reference_providers[name or provider] = provider
+
+    @staticmethod
+    def require_reference_provider(project, name: str) -> None:
+        """Prevent maintenance when this project's external references cannot be scanned."""
+        with project.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR IGNORE INTO ms_project_meta (key, value) VALUES (?, ?)",
+                (f"payload_reference_provider:{name}", name),
+            )
+
+    def _external_referenced_ids(self) -> set[int]:
+        with self.project.engine.connect() as conn:
+            required = {row[0] for row in conn.exec_driver_sql(
+                "SELECT value FROM ms_project_meta WHERE key GLOB 'payload_reference_provider:*'"
+            )}
+        providers = dict(self._external_reference_providers)
+        if missing := required - providers.keys():
+            raise RuntimeError(f"Payload reference providers unavailable: {', '.join(sorted(missing))}")
+        out: set[int] = set()
+        for provider in providers.values():
+            out.update(int(pid) for pid in provider(self) if pid is not None)
+        return out
+
     def _unreferenced(self) -> str:
         refs = self.referencing_columns()
         return " AND ".join(f'NOT EXISTS (SELECT 1 FROM "{t}" WHERE "{c}" = ms_payloads.id)' for t, c in refs) or "1"
 
-    @staticmethod
-    def _trash_empty(conn, volume_ids: Iterable[int] | None = None) -> None:
+    @classmethod
+    def _trash_empty(cls, conn, volume_ids: Iterable[int] | None = None) -> None:
+        if not cls._has_volumes_table(conn):
+            return
         only = "" if volume_ids is None else f" AND id IN ({','.join(str(int(v)) for v in volume_ids) or 'NULL'})"
         conn.exec_driver_sql("UPDATE ms_volumes SET state = 'trash' WHERE state = 'sealed'"
-                             f" AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id = ms_volumes.id){only}")
+                             f" AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id = ms_volumes.id AND codec >= 0){only}")
 
     def _empty_trash(self) -> None:
         """Delete trash volumes: the file, then the row (a crash between leaves a row to retry)."""
         with self.engine.connect() as conn:
+            if not self._has_volumes_table(conn):
+                return
             trash = [r[0] for r in conn.exec_driver_sql("SELECT id FROM ms_volumes WHERE state = 'trash'")]
         if not trash:
             return
@@ -980,6 +1074,9 @@ class PayloadStore:
                 if entry[1] == 0:
                     os.close(entry[0])
             self._fds.clear()
+        from ms_flow import strata_payloads
+
+        strata_payloads.close(self)
 
 
 class _WithPayloads:
@@ -1066,7 +1163,7 @@ def scratch_file(data: bytes, suffix: str = ""):
 
 
 # One row per needle: the parts of a group share theirs, and count once.
-_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads)'
+_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE codec >= 0)'
 
 
 def _part(raw: bytes, location: tuple) -> bytes:

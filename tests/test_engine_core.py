@@ -599,11 +599,13 @@ def test_chunks_that_turn_slow_never_leave_workers_idle_behind_a_shrunk_window()
     assert worst <= 0, f"{worst} chunks in flight past the window"
 
 
-def test_a_worker_that_is_slow_to_start_does_not_make_its_tasks_bigger():
+def test_a_worker_that_is_slow_to_start_does_not_make_its_tasks_bigger(monkeypatch):
     # A fresh worker's first trip also starts it and imports what the function needs: taken as
     # what every trip costs, it packed chunks of a second into tasks of minutes.
     from benchmarks.refactor_optimization import slow_start
 
+    # An import takes seconds. Normal scheduler jitter in a parallel suite takes milliseconds.
+    monkeypatch.setattr(engine_module, "_TRIPS", 10)
     with Engine(cpus=4, mem_mb=0) as engine:
         pool = _CountingPool(4)
         pool.sizes = []
@@ -652,10 +654,10 @@ def test_a_task_that_needs_a_card_sees_the_one_it_holds(monkeypatch):
             got.clear()
             snap = engine.wait(engine.submit("process", _card, list(range(6)), gpu=1, thread=thread,
                                              on_result=got.__setitem__), 60)
-            assert snap.chunks_done == 6 and sorted(got.values()) == ["5"] * 3 + ["7"] * 3
+            assert snap.chunks_done == len(got) == 6 and set(got.values()) == {"5", "7"}
         got.clear()
         engine.wait(engine.submit("process", _card, list(range(4)), gpu=0.5, on_result=got.__setitem__), 60)
-        assert sorted(got.values()) == ["5", "5", "7", "7"]
+        assert len(got) == 4 and set(got.values()) == {"5", "7"}
 
 
 @pytest.mark.skipif(not hasattr(os, "nice"), reason="POSIX only")

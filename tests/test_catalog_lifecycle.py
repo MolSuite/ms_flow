@@ -187,15 +187,19 @@ def _made(tmp_path):
     return path
 
 
-def test_a_new_project_is_created_at_2(tmp_path):
+def test_a_new_project_uses_the_current_schema(tmp_path):
+    from ms_flow.core.database.base import PROJECT_SCHEMA
+
     path = _made(tmp_path)
-    assert _version(path) == {"project": 2}
+    assert _version(path) == {"project": PROJECT_SCHEMA}
 
 
 def test_a_newer_project_is_refused_untouched(tmp_path):
+    from ms_flow.core.database.base import PROJECT_SCHEMA
+
     path = _made(tmp_path)
     with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE _schema_versions SET version = 3 WHERE schema_name = 'project'")
+        conn.execute("UPDATE _schema_versions SET version = ? WHERE schema_name = 'project'", (PROJECT_SCHEMA + 1,))
     sha = _sha(path)
     with pytest.raises(RuntimeError, match="newer version"):
         _project(tmp_path)
@@ -215,6 +219,7 @@ def test_an_older_project_is_refused_untouched(tmp_path):
 
 
 def test_both_handles_read_one_version(tmp_path):
+    from ms_flow.core.database.base import PROJECT_SCHEMA
     from ms_flow.core.database.project_store_ops import _StandaloneProjectSQLiteDB
 
     path = _made(tmp_path)
@@ -222,10 +227,10 @@ def test_both_handles_read_one_version(tmp_path):
     other.engine.dispose()
     db = _project(tmp_path)
     db.disconnect()
-    assert _version(path) == {"project": 2}
+    assert _version(path) == {"project": PROJECT_SCHEMA}
     copy = tmp_path / "copy.db"
     shutil.copy(path, copy)
     with sqlite3.connect(copy) as conn:
-        conn.execute("UPDATE _schema_versions SET version = 3")
+        conn.execute("UPDATE _schema_versions SET version = ?", (PROJECT_SCHEMA + 1,))
     with pytest.raises(RuntimeError, match="newer version"):
         _StandaloneProjectSQLiteDB(copy, auto_setup=True)
