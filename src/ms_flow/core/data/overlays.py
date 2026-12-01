@@ -366,7 +366,8 @@ class DeltaCollection:
                 )
                 offset += chunk.num_rows
             appender.commit(entries)
-            with catalog.ContainerWriter(self.db, folder, generation_id=version_id, role=self.name) as writer:
+            with catalog.ContainerWriter(self.db, folder, generation_id=version_id, role=self.name,
+                                        append_in_publication=True) as writer:
                 receipt = catalog.file_row(part_path, role=self.name, generation_id=version_id, part=uuid4().hex)
                 results = writer.commit_parts([receipt])
                 for res in results:
@@ -575,7 +576,9 @@ class DeltaCollection:
                 mask = cond if mask is None else pc.and_(mask, cond)
             result = result.filter(mask)
         if not tombstones:
-            result = result.filter(pc.invert(pc.fill_null(result[self._DEL], False)))
+            gone = pc.fill_null(result[self._DEL], False)
+            if pc.any(gone).as_py():  # ponytail: a copy per read when keys are deleted; cache a live view if it shows
+                result = result.filter(pc.invert(gone))
         return result.select(wanted_cols)
 
     def compact(self) -> int:
@@ -589,6 +592,44 @@ class DeltaCollection:
             return live.num_rows
 
 
+def compact_deltas(project_db) -> list[str]:
+    """Compact every delta collection whose shards or superseded rows outgrew its live rows: more
+    shards than twice what its live rows fill (plus 8), or more dead rows than live ones (and 256).
+    For idle time; each compaction is one publication. Returns the names compacted."""
+    import pyarrow.ipc as ipc
+
+    from ms_flow.strata_layout import resolve_path
+
+    marks = ",".join("?" * len(catalog.LIVE))
+    with project_db.engine.connect() as conn:
+        collections = conn.exec_driver_sql(
+            "SELECT name, directory, policy_json FROM ms_collections WHERE domain='delta' ORDER BY id").all()
+    done = []
+    for name, directory, policy in collections:
+        ver = catalog.active_version_id(project_db, name)
+        if ver is None:
+            continue
+        with project_db.engine.connect() as conn:
+            files = conn.exec_driver_sql(
+                f"SELECT path, n_shards, n_records FROM ms_containers WHERE role=? AND generation_id=?"
+                f" AND status IN ({marks}) ORDER BY id", (name, int(ver), *catalog.LIVE)).all()
+        if not files:
+            continue
+        path = resolve_path(project_db, files[0][0])
+        stored = ipc.read_schema(ipc.read_message(container.read_head(path, container.read_index(path)[0])))
+        policy = json.loads(policy or "{}")
+        delta = DeltaCollection(
+            project_db, name, directory=directory, key=tuple(policy["key"]),
+            records_per_shard=int(policy.get("shard_rows", 256)),
+            schema=pa.schema([f for f in stored if f.name not in (DeltaCollection._SEQ, DeltaCollection._DEL)]))
+        shards, records = sum(int(f[1] or 0) for f in files), sum(int(f[2] or 0) for f in files)
+        live = delta.read_latest(columns=list(delta.key)).num_rows
+        if shards > 2 * math.ceil(live / delta.records_per_shard) + 8 or records - live > max(live, 256):
+            delta.compact()
+            done.append(name)
+    return done
+
+
 __all__ = [
     "DeltaCollection",
     "ENTITY_SET_KIND",
@@ -596,6 +637,7 @@ __all__ = [
     "ROLE_OVERRIDE_KIND",
     "active_role_overrides",
     "add_to_entity_set",
+    "compact_deltas",
     "compact_role_overrides",
     "delete_entity_set",
     "list_entity_sets",

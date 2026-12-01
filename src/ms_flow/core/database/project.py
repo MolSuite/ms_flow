@@ -41,6 +41,9 @@ class _Publication:
         self.created: list[Path] = []
         self.retired: list[Path] = []
         self.on_commit: list[Callable[[], None]] = []
+        # Run newest first before the rollback, while the write lock is still held: what a
+        # writer appended to a file the catalog already names is cut back.
+        self.on_rollback: list[Callable[[], None]] = []
 
     @contextmanager
     def connect(self):
@@ -315,6 +318,9 @@ class ProjectStore:
             try:
                 yield
             except BaseException:
+                for job in reversed(active.on_rollback):
+                    with suppress(Exception):  # ponytail: a tail left here is cut by the next open
+                        job()
                 for path in active.created:
                     with suppress(OSError):
                         path.unlink(missing_ok=True)

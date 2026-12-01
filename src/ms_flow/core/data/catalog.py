@@ -655,10 +655,15 @@ class ContainerWriter:
 
     The lock file is taken at the first commit and kept until `close` (I1), so what this writer read
     of the indexes stays true between commits. Two roles written as one: `PairWriter`.
+
+    ``append_in_publication``: every write of the role runs in a publication and the catalog, not
+    the index, says what is committed. Small writes then append to the open container instead of
+    making one each; an open cuts what no publication committed (a killed one), a rollback cuts
+    what it appended. Parts are never replayed, so their ids are not loaded.
     """
 
     def __init__(self, project_db, folder: str | Path, *, generation_id: int | None, role: str = SOURCE,
-                 prefix: str = "", on_commit=None, index_summary=None):
+                 prefix: str = "", on_commit=None, index_summary=None, append_in_publication: bool = False):
         import re
 
         # None: files of no generation (an app's own, outside any import)
@@ -666,6 +671,7 @@ class ContainerWriter:
         self.generation_id = None if generation_id is None else int(generation_id)
         self.role, self.prefix, self.on_commit = str(role), str(prefix), on_commit
         self._index_summary = index_summary
+        self.append_in_publication = bool(append_in_publication)
         self._name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.role)
         self._lock = self._appender = self._file_id = self._head = self._app = None
         self._done: dict[str, list[int]] = {}
@@ -707,22 +713,23 @@ class ContainerWriter:
         folder.mkdir(parents=True, exist_ok=True)
         self._lock = own(_lock_path(folder, self.role, self.generation_id))  # Busy names the holder
         try:
-            if getattr(self.db, "publication", None) is not None:
+            publishing = getattr(self.db, "publication", None)
+            if publishing is not None and not self.append_in_publication:
                 # Readers can still see old catalog rows and their indexes until this commit.
                 return
-            if self._layout:
+            if self._layout and publishing is None:
                 self._layout.recover(self.db, self.role, self.generation_id)
             self._done.clear()
             self._head = self._app = None
             _step(2)
             with self.db.get_session() as session:
                 rows = session.exec(
-                    select(CatalogFile.id, CatalogFile.path, CatalogFile.status, CatalogFile.location)
+                    select(CatalogFile.id, CatalogFile.path, CatalogFile.status, CatalogFile.location, CatalogFile.n_rows)
                     .where(CatalogFile.generation_id == self.generation_id, CatalogFile.role == self.role, CatalogFile.status.in_(LIVE))
                     .order_by(CatalogFile.id)
                 ).all()
             rows = [row for row in rows if str(row.path).endswith(SUFFIX)]
-            for file_id, path, _status, location in rows:
+            for file_id, path, _status, location, _n_rows in ([] if self.append_in_publication else rows):
                 if location:  # ponytail: parts committed on a remote copy are seen when it comes back (M10)
                     continue
                 for row in container.read_index(resolve_path(self.db, path))[1]:
@@ -732,6 +739,12 @@ class ContainerWriter:
                     and (not self._layout or self._layout.folder_for(rows[-1].path, self.role) == series)):
                 self._file_id = int(rows[-1].id)
                 self._appender = appender(self.db, self._file_id)  # I6 first
+                if self.append_in_publication:
+                    committed, path = int(rows[-1].n_rows or 0), self._appender.path
+                    self._appender.discard_unpublished(committed)
+                    if publishing is not None:
+                        publishing.on_rollback.append(
+                            lambda: container.Appender(path).discard_unpublished(committed))
                 self._head = self._appender.head
                 self._app = _header(self._appender.info.get("app"))
                 recount(self.db, self._file_id)

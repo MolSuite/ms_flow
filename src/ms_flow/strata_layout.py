@@ -65,7 +65,12 @@ def ensure_collection_conn(
     immutable: bool = False,
 ) -> int:
     """Ensure a collection row exists in ``ms_collections`` inside ``conn`` and return its id."""
-    existing = conn.exec_driver_sql("SELECT id, directory FROM ms_collections WHERE name=?", (str(name),)).first()
+    existing = conn.exec_driver_sql(
+        "SELECT id, directory, domain, policy_json FROM ms_collections WHERE name=?", (str(name),)).first()
+    if existing is not None and existing.domain == "dataset" != str(domain) and existing.policy_json in ("", "{}"):
+        # A series a layout registered before its typed owner: the owner's domain and policy win.
+        conn.exec_driver_sql("UPDATE ms_collections SET domain=?, policy_json=? WHERE id=?",
+                             (str(domain), str(policy_json), int(existing.id)))
     if existing is not None and (existing.directory or not directory):
         return int(existing.id)
     row = conn.exec_driver_sql(
