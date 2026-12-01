@@ -7,9 +7,13 @@ All artifacts live under the project's unified ``data/`` root with project-relat
 """
 from __future__ import annotations
 
+import bisect
 import json
+import math
 import os
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
@@ -255,6 +259,23 @@ def list_entity_sets(project_db) -> dict[str, int]:
 
 # -- Keyed append-only DeltaCollection on Strata containers -------------------
 
+LIVE_CACHE_BYTES = int(os.environ.get("MSFLOW_DELTA_CACHE_MB", "512")) << 20
+_LIVE: OrderedDict[tuple[str, str], tuple[tuple, pa.Table]] = OrderedDict()
+_LIVE_LOCK = threading.Lock()
+
+
+def _remember(key: tuple[str, str], sig: tuple, table: pa.Table) -> None:
+    """LRU of live DeltaCollection tables within ``LIVE_CACHE_BYTES``; one larger is not kept."""
+    with _LIVE_LOCK:
+        _LIVE.pop(key, None)
+        if table.nbytes > LIVE_CACHE_BYTES:
+            return
+        _LIVE[key] = (sig, table)
+        total = sum(t.nbytes for _s, t in _LIVE.values())
+        while total > LIVE_CACHE_BYTES:
+            _old, (_s, gone) = _LIVE.popitem(last=False)
+            total -= gone.nbytes
+
 
 class DeltaCollection:
     """Append-only keyed Strata collection for high-volume mutable annotations/records
@@ -339,7 +360,8 @@ class DeltaCollection:
                     container.encode(
                         self.storage_schema,
                         chunk.to_batches(),
-                        dict(base_id=offset, slot_count=chunk.num_rows, n_records=chunk.num_rows),
+                        dict(base_id=offset, slot_count=chunk.num_rows, n_records=chunk.num_rows,
+                             **self._zone(chunk)),
                     )
                 )
                 offset += chunk.num_rows
@@ -418,42 +440,131 @@ class DeltaCollection:
             ver = self._active_version(create=create)
             return self._append_changes(user_tbl, ver, deleted=True) if ver is not None else 0
 
+    def _zone(self, chunk: pa.Table) -> dict[str, float]:
+        """The shard's range of the first key column, when it is a number: readers looking up keys
+        skip the shards outside it. Widened by one ulp, so a large int rounded to float stays inside."""
+        col = chunk[self.key[0]]
+        if not (pa.types.is_integer(col.type) or pa.types.is_floating(col.type)):
+            return {}
+        lo_hi = pc.min_max(col)
+        lo, hi = lo_hi["min"].as_py(), lo_hi["max"].as_py()
+        if lo is None:
+            return {}
+        return {"stat_min": math.nextafter(float(lo), -math.inf), "stat_max": math.nextafter(float(hi), math.inf)}
+
+    def _key_values(self, filters: Mapping[str, Any] | None) -> list[float] | None:
+        """Sorted values the first key column is filtered on (None: no pruning possible)."""
+        if not filters or self.key[0] not in filters:
+            return None
+        wanted = filters[self.key[0]]
+        wanted = list(wanted) if isinstance(wanted, (list, tuple, set, frozenset)) else [wanted]
+        try:
+            return sorted(float(v) for v in wanted)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _hits(entry: Mapping[str, Any], values: list[float] | None) -> bool:
+        lo, hi = entry.get("stat_min"), entry.get("stat_max")
+        if values is None or lo is None or hi is None:
+            return True
+        at = bisect.bisect_left(values, lo)
+        return at < len(values) and values[at] <= hi
+
+    def _containers(self, ver: int) -> list[tuple[int, str, int, int, str]]:
+        """``(id, path, n_rows, n_retired, created_at)`` of the version's containers: what the
+        catalog committed. ``created_at`` tells apart a project made again at the same path."""
+        marks = ",".join("?" * len(catalog.LIVE))
+        with self.db.engine.connect() as conn:  # paths as stored: resolved only when a file is opened
+            rows = conn.exec_driver_sql(
+                "SELECT id, path, n_rows, n_retired, created_at FROM ms_containers"
+                f" WHERE role=? AND generation_id=? AND status IN ({marks}) ORDER BY id",
+                (self.name, int(ver), *catalog.LIVE)).all()
+        return [(int(i), str(path), int(n or 0), int(ret or 0), str(at)) for i, path, n, ret, at in rows]
+
+    def _read(self, parts, columns, values=None) -> list[pa.Table]:
+        """``parts``: ``(path, first, n_rows)``; shards ``[first, n_rows)`` of each, those not retired
+        and inside ``values``. Only the index rows the catalog committed: a tail past ``n_rows`` is
+        an append not published yet (or rolled back)."""
+        tables = []
+        from ms_flow.strata_layout import resolve_path
+
+        for path, first, n_rows in parts:
+            if first >= n_rows:
+                continue
+            path = resolve_path(self.db, path)
+            info, entries = container.read_index(path)
+            live = [e for e in entries[first:n_rows] if not e["retired"] and self._hits(e, values)]
+            if live:
+                tables.append(container.read_table(path, info, live, columns))
+        return tables
+
+    def _latest(self, tables: list[pa.Table]) -> pa.Table:
+        """Latest write per key (highest ``__seq``), in the rows' stored order, tombstones kept."""
+        table = tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options="none")
+        if table.num_rows:
+            order = pc.sort_indices(table, sort_keys=[(self._SEQ, "descending")])
+            firsts = (table.select(list(self.key)).take(order).append_column("__row", order)
+                      .group_by(list(self.key), use_threads=False).aggregate([("__row", "first")]))
+            table = table.take(np.sort(firsts["__row_first"].to_numpy()))
+        return table
+
+    def _cached_live(self, ver: int) -> pa.Table:
+        """Every live latest row of version ``ver``, all columns. Kept per collection and brought
+        up to date from the catalog: a container that only grew is read from where the cache
+        stopped, a new one whole; anything else (retired shards, a container gone) reads it all."""
+        key = (str(_root(self.db)), self.name)
+        now = self._containers(ver)
+        sig = (ver, tuple(now))
+        with _LIVE_LOCK:
+            hit = _LIVE.get(key)
+            if hit is not None:
+                _LIVE.move_to_end(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        cols = self.storage_schema.names
+        before = {c[0]: c for c in hit[0][1]} if hit and hit[0][0] == ver else None
+        if before is not None and set(before) <= {c[0] for c in now} and all(
+                before[c[0]][1] == c[1] and before[c[0]][2] <= c[2] and before[c[0]][3:] == c[3:]
+                for c in now if c[0] in before):
+            parts = [(c[1], before[c[0]][2] if c[0] in before else 0, c[2]) for c in now]
+            table = self._latest([hit[1], *self._read(parts, cols)])
+        else:
+            tables = self._read([(c[1], 0, c[2]) for c in now], cols)
+            table = self._latest(tables) if tables else self.storage_schema.empty_table()
+        _remember(key, sig, table)
+        return table
+
     def read_latest(
         self,
         *,
         columns: Sequence[str] | None = None,
         filters: Mapping[str, Any] | None = None,
+        tombstones: bool = False,
     ) -> pa.Table:
-        """Read all live latest rows (deduplicated by ``key``, tombstones removed)."""
+        """Read all live latest rows (deduplicated by ``key``, tombstones removed). ``tombstones``:
+        the deleted keys too, with a ``__deleted`` column that tells them apart.
+
+        Outside a publication the collection's live rows are cached (brought up to date from the
+        catalog at each call); a key lookup with no cache reads only the shards its key range hits.
+        Inside one, everything is read again: the catalog seen there may still roll back."""
         ver = self._active_version(create=False)
         wanted_cols = list(columns) if columns is not None else list(self.user_schema.names)
+        if tombstones:
+            wanted_cols.append(self._DEL)
+        empty = pa.schema([self.storage_schema.field(c) for c in wanted_cols]).empty_table()
         if ver is None:
-            return pa.schema([self.user_schema.field(c) for c in wanted_cols]).empty_table()
-        read_cols = list(dict.fromkeys([*self.key, *wanted_cols, *(filters.keys() if filters else ()), self._SEQ, self._DEL]))
-        tables = []
-        for row in catalog.files(self.db, catalog.shard_spec(role=self.name, generation_id=ver)):
-            info, entries = container.read_index(row["path"])
-            live = [e for e in entries if not e["retired"]]
-            if live:
-                tables.append(container.read_table(row["path"], info, live, read_cols))
-        if not tables:
-            return pa.schema([self.user_schema.field(c) for c in wanted_cols]).empty_table()
-        combined = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
-        # Keep highest __seq per key.
-        seqs = combined[self._SEQ].to_pylist()
-        deleted = combined[self._DEL].to_pylist()
-        key_cols = [combined[c].to_pylist() for c in self.key]
-        best: dict[tuple[Any, ...], tuple[int, int, bool]] = {}
-        for idx in range(combined.num_rows):
-            k = tuple(col[idx] for col in key_cols)
-            s = seqs[idx]
-            prev = best.get(k)
-            if prev is None or s >= prev[0]:
-                best[k] = (s, idx, bool(deleted[idx]))
-        keep_indices = sorted(idx for _s, idx, is_del in best.values() if not is_del)
-        if not keep_indices:
-            return pa.schema([self.user_schema.field(c) for c in wanted_cols]).empty_table()
-        result = combined.take(pa.array(keep_indices, type=pa.int64()))
+            return empty
+        values = self._key_values(filters)
+        warm = self.db.publication is None and _LIVE.get((str(_root(self.db)), self.name)) is not None
+        if self.db.publication is None and (values is None or warm):
+            result = self._cached_live(ver)
+        else:  # ponytail: a cold key lookup does not fill the cache; the next full read does
+            read_cols = list(dict.fromkeys([*self.key, *wanted_cols, *(filters or {}), self._SEQ, self._DEL]))
+            tables = self._read([(c[1], 0, c[2]) for c in self._containers(ver)], read_cols, values)
+            if not tables:
+                return empty
+            result = self._latest(tables)
         if filters:
             mask = None
             for col, expected in filters.items():
@@ -462,8 +573,9 @@ class DeltaCollection:
                 else:
                     cond = pc.equal(result[col], expected)
                 mask = cond if mask is None else pc.and_(mask, cond)
-            if mask is not None:
-                result = result.filter(mask)
+            result = result.filter(mask)
+        if not tombstones:
+            result = result.filter(pc.invert(pc.fill_null(result[self._DEL], False)))
         return result.select(wanted_cols)
 
     def compact(self) -> int:

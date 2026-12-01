@@ -482,3 +482,68 @@ def test_overlay_writes_roll_back_and_after_commit_waits(tmp_path):
         assert ran == ["job", "now"]
     finally:
         db.dispose()
+
+
+def test_delta_read_latest_cache_pruning_and_unpublished_tail(tmp_path, monkeypatch):
+    """Warm, incremental, pruned and in-publication reads all equal a brute-force latest-wins."""
+    import random
+
+    from ms_flow.core.data import overlays
+    from ms_flow.strata import DeltaCollection
+
+    db = ProjectStore.open_at(tmp_path / "p" / "project.db", storage_mode="strata")
+    try:
+        schema = pa.schema([("id", pa.int64()), ("v", pa.string())])
+        dc = DeltaCollection(db, "things", schema=schema, key=("id",), records_per_shard=4)
+        truth: dict[int, str] = {}
+        rng = random.Random(7)
+
+        def check():
+            want = sorted(truth.items())
+            assert sorted((r["id"], r["v"]) for r in dc.read_latest().to_pylist()) == want
+            probe = rng.sample(range(60), 5)
+            got = sorted((r["id"], r["v"]) for r in dc.read_latest(filters={"id": probe}).to_pylist())
+            assert got == [(k, truth[k]) for k in sorted(probe) if k in truth]
+
+        for step in range(25):
+            ids = rng.sample(range(60), 6)
+            if step % 4 == 3:
+                dc.delete([(i,) for i in ids])
+                for i in ids:
+                    truth.pop(i, None)
+            else:
+                dc.upsert([{"id": i, "v": f"{step}-{i}"} for i in ids])
+                truth.update({i: f"{step}-{i}" for i in ids})
+            if step % 3 == 0:
+                overlays._LIVE.clear()  # cold: key lookups take the pruned path
+            check()
+
+        # A key lookup on a cold cache opens only the shards whose range holds the key.
+        overlays._LIVE.clear()
+        opened = []
+        real = container.read_table
+        monkeypatch.setattr(container, "read_table", lambda p, i, rows, *a, **k: opened.append(len(rows)) or real(p, i, rows, *a, **k))
+        key = next(iter(truth))
+        assert dc.read_latest(filters={"id": key})["v"].to_pylist() == [truth[key]]
+        total = sum(c[2] for c in dc._containers(catalog.active_version_id(db, "things")))
+        assert 0 < sum(opened) < total
+
+        # A warm read opens nothing.
+        dc.read_latest()
+        opened.clear()
+        dc.read_latest()
+        assert dc.read_latest(filters={"id": key})["v"].to_pylist() == [truth[key]]
+        assert opened == []
+
+        # Rolled back: neither the cache nor a later read sees it.
+        try:
+            with db.publish():
+                dc.upsert([{"id": 999, "v": "ghost"}])
+                assert 999 in dc.read_latest()["id"].to_pylist()
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        assert 999 not in dc.read_latest()["id"].to_pylist()
+        check()
+    finally:
+        db.disconnect()
