@@ -38,60 +38,87 @@ def _read_ipc_table(path: Path) -> pa.Table:
         return reader.read_all()
 
 
-# -- Role overrides (entity_id -> role_mask) ----------------------------------
+def _created(project_db, path: Path) -> None:
+    """A rollback of the current publication removes ``path``."""
+    if active := project_db.publication:
+        active.created.append(path)
+
+
+def _retire(project_db, path: Path) -> None:
+    """Delete ``path`` once the current publication commits; a rollback still needs it."""
+    if active := project_db.publication:
+        active.retired.append(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+# -- Role overrides (record id -> role_mask) ----------------------------------
 
 
 def set_role_overrides(
     project_db,
     overrides: Mapping[int, int],
     *,
+    containers: Mapping[int, int] | None = None,
     reason: str = "",
     producer_job_id: str = "",
 ) -> int | None:
-    """Record ``{entity_id: role_mask}`` overrides as an immutable Arrow IPC sidecar.
+    """Record ``{record_id: role_mask}`` overrides as an immutable Arrow IPC sidecar.
 
-    Automatically ORs each non-zero ``role_mask`` into ``ms_containers.role_mask`` for the
-    owning container so container-level role pruning stays sound.
+    Key by a stable logical record id, never by a physical ``pack_entity_id``: a repack moves
+    physical ids. ``containers`` maps each record id to the container that holds it today, and
+    each non-zero ``role_mask`` is ORed into that container's ``ms_containers.role_mask`` so
+    container-level role pruning stays sound. Without it, packed entity ids are unpacked.
     """
     from ms_flow.strata import is_entity_id, unpack_entity_id
 
     if not overrides:
         return None
-    items = sorted((int(eid), int(mask) & 0xFF) for eid, mask in overrides.items())
-    eids = np.asarray([k for k, _ in items], dtype=np.uint64)
+    items = sorted((int(rid), int(mask) & 0xFF) for rid, mask in overrides.items())
+    keys = np.asarray([k for k, _ in items], dtype=np.uint64)
     masks = np.asarray([v for _, v in items], dtype=np.uint8)
-    table = pa.table({"entity_id": pa.array(eids, type=pa.uint64()), "role_mask": pa.array(masks, type=pa.uint8())})
+    table = pa.table({"record_id": pa.array(keys, type=pa.uint64()), "role_mask": pa.array(masks, type=pa.uint8())})
 
     root = _root(project_db)
     rel = OVERLAYS_DIR / "roles" / f"{uuid4().hex}.arrow"
     (root / rel.parent).mkdir(parents=True, exist_ok=True)
-    _write_ipc(root / rel, table)
-    if active := project_db.publication:
-        active.created.append(root / rel)
+    with project_db.publish():
+        _write_ipc(root / rel, table)
+        _created(project_db, root / rel)
 
-    # Update container-level summary role_mask for O(1) pruning.
-    by_mask: dict[int, set[int]] = {}
-    for eid, mask in items:
-        if mask and is_entity_id(eid):
-            cid, _shard, _local = unpack_entity_id(eid)
-            by_mask.setdefault(mask, set()).add(cid)
-    for mask, cids in by_mask.items():
-        catalog.or_container_role_mask(project_db, cids, mask)
+        # Update container-level summary role_mask for O(1) pruning.
+        by_mask: dict[int, set[int]] = {}
+        for rid, mask in items:
+            if not mask:
+                continue
+            if containers is not None:
+                cid = containers.get(rid)
+            elif is_entity_id(rid):
+                cid = unpack_entity_id(rid)[0]
+            else:
+                cid = None
+            if cid is not None:
+                by_mask.setdefault(mask, set()).add(int(cid))
+        for mask, cids in by_mask.items():
+            catalog.or_container_role_mask(project_db, cids, mask)
 
-    row = _registry(project_db).register(
-        entity_kind=ROLE_OVERRIDE_KIND,
-        artifact_kind=ROLE_OVERRIDE_KIND,
-        path=rel.as_posix(),
-        format="arrow",
-        status=ACTIVE,
-        producer_job_id=str(producer_job_id or ""),
-        metadata={"n_overrides": len(items), "reason": str(reason or "")},
-    )
+        row = _registry(project_db).register(
+            entity_kind=ROLE_OVERRIDE_KIND,
+            artifact_kind=ROLE_OVERRIDE_KIND,
+            path=rel.as_posix(),
+            format="arrow",
+            status=ACTIVE,
+            producer_job_id=str(producer_job_id or ""),
+            metadata={"n_overrides": len(items), "reason": str(reason or "")},
+        )
     return int(row.id)
 
 
 def active_role_overrides(project_db) -> dict[int, int]:
-    """Merge all active role-override sidecars in chronological order (last write wins)."""
+    """Merge all active role-override sidecars in chronological order (last write wins).
+
+    Sidecars written before record-id keys hold packed entity ids under ``entity_id``.
+    """
     root = _root(project_db)
     rows = sorted(
         _registry(project_db).find(entity_kind=ROLE_OVERRIDE_KIND, status=ACTIVE),
@@ -103,10 +130,10 @@ def active_role_overrides(project_db) -> dict[int, int]:
         if not path.is_file():
             continue
         tbl = _read_ipc_table(path)
-        eids = tbl["entity_id"].to_pylist()
+        keys = tbl["record_id" if "record_id" in tbl.column_names else "entity_id"].to_pylist()
         masks = tbl["role_mask"].to_pylist()
-        for eid, mask in zip(eids, masks):
-            merged[int(eid)] = int(mask)
+        for key, mask in zip(keys, masks):
+            merged[int(key)] = int(mask)
     return merged
 
 
@@ -117,11 +144,12 @@ def compact_role_overrides(project_db) -> int | None:
     rows = sorted(reg.find(entity_kind=ROLE_OVERRIDE_KIND, status=ACTIVE), key=lambda r: int(r.id or 0))
     if len(rows) <= 1:
         return int(rows[0].id) if rows else None
-    merged = active_role_overrides(project_db)
-    new_id = set_role_overrides(project_db, merged, reason="compact")
-    for old in rows:
-        reg.update_artifact(int(old.id), status=INACTIVE)
-        (root / old.path).unlink(missing_ok=True)
+    with project_db.publish():
+        merged = active_role_overrides(project_db)
+        new_id = set_role_overrides(project_db, merged, reason="compact")
+        for old in rows:
+            reg.update_artifact(int(old.id), status=INACTIVE)
+            _retire(project_db, root / old.path)
     return new_id
 
 
@@ -152,22 +180,23 @@ def write_entity_set(
     root = _root(project_db)
     rel = OVERLAYS_DIR / "sets" / f"{safe}-{uuid4().hex[:12]}.arrow"
     (root / rel.parent).mkdir(parents=True, exist_ok=True)
-    _write_ipc(root / rel, table)
-
-    reg = _registry(project_db)
-    previous = list(reg.find(entity_kind=ENTITY_SET_KIND, artifact_kind=key, status=ACTIVE))
-    row = reg.register(
-        entity_kind=ENTITY_SET_KIND,
-        artifact_kind=key,
-        path=rel.as_posix(),
-        format="arrow",
-        status=ACTIVE,
-        producer_job_id=str(producer_job_id or ""),
-        metadata={"n_members": int(arr.size), "reason": str(reason or "")},
-    )
-    for old in previous:
-        reg.update_artifact(int(old.id), status=INACTIVE)
-        (root / old.path).unlink(missing_ok=True)
+    with project_db.publish():
+        _write_ipc(root / rel, table)
+        _created(project_db, root / rel)
+        reg = _registry(project_db)
+        previous = list(reg.find(entity_kind=ENTITY_SET_KIND, artifact_kind=key, status=ACTIVE))
+        row = reg.register(
+            entity_kind=ENTITY_SET_KIND,
+            artifact_kind=key,
+            path=rel.as_posix(),
+            format="arrow",
+            status=ACTIVE,
+            producer_job_id=str(producer_job_id or ""),
+            metadata={"n_members": int(arr.size), "reason": str(reason or "")},
+        )
+        for old in previous:
+            reg.update_artifact(int(old.id), status=INACTIVE)
+            _retire(project_db, root / old.path)
     return int(row.id)
 
 
@@ -204,10 +233,11 @@ def delete_entity_set(project_db, set_key: str) -> int:
     key = str(set_key).strip()
     root = _root(project_db)
     reg = _registry(project_db)
-    rows = list(reg.find(entity_kind=ENTITY_SET_KIND, artifact_kind=key, status=ACTIVE))
-    for old in rows:
-        reg.update_artifact(int(old.id), status=INACTIVE)
-        (root / old.path).unlink(missing_ok=True)
+    with project_db.publish():
+        rows = list(reg.find(entity_kind=ENTITY_SET_KIND, artifact_kind=key, status=ACTIVE))
+        for old in rows:
+            reg.update_artifact(int(old.id), status=INACTIVE)
+            _retire(project_db, root / old.path)
     return len(rows)
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -40,6 +40,7 @@ class _Publication:
         self.owner, self.connection = owner, connection
         self.created: list[Path] = []
         self.retired: list[Path] = []
+        self.on_commit: list[Callable[[], None]] = []
 
     @contextmanager
     def connect(self):
@@ -326,6 +327,18 @@ class ProjectStore:
         for path in active.retired:
             with suppress(OSError):
                 path.unlink(missing_ok=True)
+        for job in active.on_commit:
+            job()
+
+    def after_commit(self, job: Callable[[], None]) -> None:
+        """Run ``job`` once the current publication commits (now, outside one; never on rollback).
+
+        For work a rollback must not see done: deleting files, releasing what the rows held.
+        """
+        if active := self.publication:
+            active.on_commit.append(job)
+        else:
+            job()
 
     def publish_results(self, sink_key: str, pairs: Sequence, write) -> None:
         """Publish a batch and its per-chunk receipts in the same catalog transaction."""

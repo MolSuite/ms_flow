@@ -431,3 +431,54 @@ def test_delta_collection_upsert_delete_compact_and_storage_mode_reopen(tmp_path
         assert "ms_volumes" not in tables
     finally:
         db2.disconnect()
+
+
+def test_overlay_writes_roll_back_and_after_commit_waits(tmp_path):
+    from ms_flow.core.data import catalog, container
+    from ms_flow.core.database.project import ProjectStore
+    from ms_flow.strata import active_role_overrides, read_entity_set, set_role_overrides, write_entity_set
+
+    db = ProjectStore.open_at(tmp_path / "proj" / "project.db", storage_mode="strata")
+    try:
+        gen = catalog.create_version(db, collection="things", step="import")
+        catalog.activate_version(db, gen)
+        path = tmp_path / "proj" / "data" / "things" / "c1.arrows"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        schema = pa.schema([("name", pa.string())])
+        app = container.Appender.create(path, schema, durable=False)
+        batch = pa.RecordBatch.from_pydict({"name": ["a"]}, schema=schema)
+        app.commit([container.encode(schema, [batch], dict(base_id=0, slot_count=1, n_records=1))])
+        cid = catalog.add_file(db, path, generation_id=gen, role="things", role_mask=1)
+
+        # Keys are opaque record ids; the caller names each record's container for the mask.
+        set_role_overrides(db, {5: 2}, containers={5: cid})
+        assert active_role_overrides(db) == {5: 2}
+        assert len(list(catalog.files(db, catalog.shard_spec(role="things"), role_mask_any=2))) == 1
+
+        write_entity_set(db, "hits", [1, 2])
+        overlay_dir = tmp_path / "proj" / "data" / "overlays"
+        files_before = sorted(overlay_dir.rglob("*"))
+        ran = []
+        try:
+            with db.publish():
+                write_entity_set(db, "hits", [3])
+                set_role_overrides(db, {6: 4}, containers={6: cid})
+                db.after_commit(lambda: ran.append("job"))
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        assert ran == []
+        assert read_entity_set(db, "hits").tolist() == [1, 2]
+        assert active_role_overrides(db) == {5: 2}
+        assert sorted(overlay_dir.rglob("*")) == files_before
+
+        with db.publish():
+            write_entity_set(db, "hits", [3])
+            db.after_commit(lambda: ran.append("job"))
+            assert ran == []
+        assert ran == ["job"]
+        assert read_entity_set(db, "hits").tolist() == [3]
+        db.after_commit(lambda: ran.append("now"))
+        assert ran == ["job", "now"]
+    finally:
+        db.dispose()
