@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import json
+from contextlib import suppress
 import math
 import os
 import re
@@ -324,8 +325,14 @@ class DeltaCollection:
         )
 
     def _folder(self, version_id: int) -> Path:
-        root = _root(self.db)
-        folder = root / self.directory / f"v{int(version_id)}"
+        from ms_flow.strata_layout import for_project
+
+        # A layout series writes its containers under its own root (format version, not catalog
+        # version): the parts go there too, or every version leaves an empty `v<id>` folder.
+        layout = for_project(self.db)
+        folder = layout.root(self.name) if layout is not None else None
+        if folder is None:
+            folder = _root(self.db) / self.directory / f"v{int(version_id)}"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -347,7 +354,7 @@ class DeltaCollection:
         if table.num_rows == 0:
             return 0
         folder = self._folder(version_id)
-        tmp_dir = folder / ".tmp"
+        tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
         tmp_dir.mkdir(parents=True, exist_ok=True)
         part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
         try:
@@ -379,6 +386,8 @@ class DeltaCollection:
         finally:
             for p in (part_path, container.index_path(part_path)):
                 p.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp_dir.rmdir()
         return table.num_rows
 
     def _coerce_user_table(self, rows: Sequence[Mapping[str, Any]] | pa.Table) -> pa.Table:

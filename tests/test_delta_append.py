@@ -111,5 +111,7 @@ def test_a_series_a_layout_registered_first_becomes_a_delta(tmp_path):
             dc.upsert([{"id": 1, "v": str(i)}])
         assert overlays.compact_deltas(db) == ["things"]
         assert dc.read_latest().to_pylist() == [{"id": 1, "v": "19"}]
+        # every version writes under the layout's v1: no empty catalog-version folders
+        assert sorted(p.name for p in (tmp_path / "p" / "data" / "things").iterdir()) == ["v1"]
     finally:
         db.disconnect()
