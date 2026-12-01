@@ -592,37 +592,52 @@ class DeltaCollection:
             return live.num_rows
 
 
-def compact_deltas(project_db) -> list[str]:
-    """Compact every delta collection whose shards or superseded rows outgrew its live rows: more
-    shards than twice what its live rows fill (plus 8), or more dead rows than live ones (and 256).
-    For idle time; each compaction is one publication. Returns the names compacted."""
+def open_delta(project_db, name: str) -> "DeltaCollection | None":
+    """The delta collection ``name`` as it was declared (schema from its containers, key and
+    shard size from its policy); None when it is not a delta or holds nothing yet."""
     import pyarrow.ipc as ipc
 
     from ms_flow.strata_layout import resolve_path
 
+    with project_db.engine.connect() as conn:
+        row = conn.exec_driver_sql(
+            "SELECT directory, policy_json FROM ms_collections WHERE name=? AND domain='delta'", (str(name),)).first()
+    ver = catalog.active_version_id(project_db, name) if row is not None else None
+    if ver is None:
+        return None
     marks = ",".join("?" * len(catalog.LIVE))
     with project_db.engine.connect() as conn:
-        collections = conn.exec_driver_sql(
-            "SELECT name, directory, policy_json FROM ms_collections WHERE domain='delta' ORDER BY id").all()
+        first = conn.exec_driver_sql(
+            f"SELECT path FROM ms_containers WHERE role=? AND generation_id=? AND status IN ({marks}) ORDER BY id LIMIT 1",
+            (str(name), int(ver), *catalog.LIVE)).first()
+    if first is None:
+        return None
+    path = resolve_path(project_db, first[0])
+    stored = ipc.read_schema(ipc.read_message(container.read_head(path, container.read_index(path)[0])))
+    policy = json.loads(row.policy_json or "{}")
+    return DeltaCollection(
+        project_db, name, directory=row.directory, key=tuple(policy["key"]),
+        records_per_shard=int(policy.get("shard_rows", 256)),
+        schema=pa.schema([f for f in stored if f.name not in (DeltaCollection._SEQ, DeltaCollection._DEL)]))
+
+
+def compact_deltas(project_db) -> list[str]:
+    """Compact every delta collection whose shards or superseded rows outgrew its live rows: more
+    shards than twice what its live rows fill (plus 8), or more dead rows than live ones (and 256).
+    For idle time; each compaction is one publication. Returns the names compacted."""
+    marks = ",".join("?" * len(catalog.LIVE))
+    with project_db.engine.connect() as conn:
+        names = [r[0] for r in conn.exec_driver_sql("SELECT name FROM ms_collections WHERE domain='delta' ORDER BY id")]
     done = []
-    for name, directory, policy in collections:
-        ver = catalog.active_version_id(project_db, name)
-        if ver is None:
+    for name in names:
+        delta = open_delta(project_db, name)
+        if delta is None:
             continue
         with project_db.engine.connect() as conn:
             files = conn.exec_driver_sql(
-                f"SELECT path, n_shards, n_records FROM ms_containers WHERE role=? AND generation_id=?"
-                f" AND status IN ({marks}) ORDER BY id", (name, int(ver), *catalog.LIVE)).all()
-        if not files:
-            continue
-        path = resolve_path(project_db, files[0][0])
-        stored = ipc.read_schema(ipc.read_message(container.read_head(path, container.read_index(path)[0])))
-        policy = json.loads(policy or "{}")
-        delta = DeltaCollection(
-            project_db, name, directory=directory, key=tuple(policy["key"]),
-            records_per_shard=int(policy.get("shard_rows", 256)),
-            schema=pa.schema([f for f in stored if f.name not in (DeltaCollection._SEQ, DeltaCollection._DEL)]))
-        shards, records = sum(int(f[1] or 0) for f in files), sum(int(f[2] or 0) for f in files)
+                f"SELECT n_shards, n_records FROM ms_containers WHERE role=? AND generation_id=?"
+                f" AND status IN ({marks})", (name, int(delta._active_version()), *catalog.LIVE)).all()
+        shards, records = sum(int(f[0] or 0) for f in files), sum(int(f[1] or 0) for f in files)
         live = delta.read_latest(columns=list(delta.key)).num_rows
         if shards > 2 * math.ceil(live / delta.records_per_shard) + 8 or records - live > max(live, 256):
             delta.compact()
@@ -639,6 +654,7 @@ __all__ = [
     "add_to_entity_set",
     "compact_deltas",
     "compact_role_overrides",
+    "open_delta",
     "delete_entity_set",
     "list_entity_sets",
     "read_entity_set",

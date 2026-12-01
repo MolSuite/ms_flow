@@ -210,6 +210,19 @@ ShardGeneration = CollectionVersion
 CatalogFile = StrataContainer
 
 # Modular table groups for on-demand / mode-aware project creation
+class StrataRelation(SQLModel, table=True):
+    """A declared relation: ``child.child_column`` holds values of ``parent.parent_column``;
+    ``on_delete`` is cascade | set_null | restrict (`ms_flow.core.data.relations`)."""
+
+    __tablename__ = "ms_relations"
+
+    child: str = Field(primary_key=True)
+    child_column: str = Field(primary_key=True)
+    parent: str = Field(primary_key=True, index=True)
+    parent_column: str = "id"
+    on_delete: str = "cascade"
+
+
 STRATA_CATALOG_TABLES = (
     ProjectMeta.__table__,
     StrataCollection.__table__,
@@ -217,6 +230,7 @@ STRATA_CATALOG_TABLES = (
     StrataContainer.__table__,
     ProjectArtifact.__table__,
     RemoteLocation.__table__,
+    StrataRelation.__table__,
 )
 PAYLOAD_TABLES = (
     PayloadVolume.__table__,
