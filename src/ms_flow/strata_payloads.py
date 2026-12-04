@@ -558,6 +558,79 @@ def read(store: Any, groups: dict[int, list]) -> dict[int, bytes]:
     return found
 
 
+def references(store: Any, ids: Iterable[int]) -> dict[int, tuple]:
+    """Where each payload is: ``(container path, committed shards, shard, row, part_offset,
+    part_length)`` by id, all `read_references` needs to read it from that file, or from a copy of
+    it elsewhere, with no catalog. SQLite only. Ids not in a Strata container raise KeyError."""
+    wanted = list(dict.fromkeys(int(i) for i in ids))
+    base = _project_base(store)
+    found: dict[int, tuple] = {}
+    with store.engine.connect() as conn:
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            for pid, path, n_shards, shard, row, offset, length in conn.exec_driver_sql(
+                "SELECT p.id, c.path, c.n_shards, p.shard, p.row, p.part_offset, p.part_length "
+                "FROM ms_payloads p JOIN ms_containers c ON c.id = p.container_id "
+                f"WHERE p.id IN ({','.join('?' * len(chunk))})",
+                tuple(chunk),
+            ):
+                found[int(pid)] = (str(_resolve_rel(base, path)), int(n_shards), int(shard), int(row), offset, length)
+    missing = [i for i in wanted if i not in found]
+    if missing:
+        raise KeyError(f"payload ids not in Strata containers: {missing[:10]}")
+    return found
+
+
+def _decode(payload_id: int, data, codec: int, raw_length: int) -> bytes:
+    from ms_flow.payloads import CODEC_NONE, CODEC_ZLIB, CODEC_ZSTD, _zstd
+
+    if codec == CODEC_NONE:
+        return bytes(data)
+    if codec == CODEC_ZLIB:
+        import zlib
+
+        return zlib.decompress(data)
+    if codec == CODEC_ZSTD:
+        zstandard = _zstd()
+        if zstandard.get_frame_parameters(data).dict_id:
+            raise PayloadCorrupt(payload_id, "its zstd dictionary does not travel with the container")
+        return zstandard.ZstdDecompressor().decompress(data, max_output_size=raw_length)
+    raise PayloadCorrupt(payload_id, f"unknown codec {codec}")
+
+
+def read_references(refs: dict[int, tuple]) -> dict[int, bytes]:
+    """Payloads by id, read straight from the container files of their `references` (the path in
+    each may be a copy's: a host the containers were sent to), with no project and no catalog."""
+    by_file: dict[tuple[str, int], list] = defaultdict(list)
+    for pid, (path, n_shards, shard, row, offset, length) in refs.items():
+        by_file[(str(path), int(n_shards))].append((int(pid), int(shard), int(row), offset, length))
+    found: dict[int, bytes] = {}
+    for (path, n_shards), items in by_file.items():
+        try:
+            info, index = container.read_index_table(Path(path))
+        except FileNotFoundError:
+            raise PayloadCorrupt(items[0][0], f"Arrow container {path} is missing") from None
+        needed = sorted({shard for _, shard, *_ in items})
+        if index.num_rows < n_shards or needed[-1] >= n_shards:
+            raise PayloadCorrupt(items[0][0], "shard index is past the container's committed shards")
+        shard_rows = index.slice(0, n_shards).take(needed).to_pylist()
+        table = container.read_table(Path(path), info, shard_rows, ["data", "codec", "raw_length"])
+        sizes = [int(row["n_records"]) for row in shard_rows]
+        starts = dict(zip(needed, accumulate(sizes, initial=0)))
+        counts = dict(zip(needed, sizes))
+        decoded: dict[int, bytes] = {}
+        for pid, shard, row, offset, length in items:
+            if not 0 <= row < counts[shard]:
+                raise PayloadCorrupt(pid, "row index is past committed Arrow shard")
+            at = starts[shard] + row
+            if at not in decoded:
+                decoded[at] = _decode(pid, table["data"][at].as_py(), int(table["codec"][at].as_py()),
+                                      int(table["raw_length"][at].as_py()))
+            raw = decoded[at]
+            found[pid] = raw if offset is None else raw[offset : offset + length]
+    return found
+
+
 # -- inspection & maintenance ------------------------------------------------
 
 

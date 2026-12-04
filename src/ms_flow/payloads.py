@@ -575,6 +575,12 @@ class PayloadStore:
 
         return strata_payloads.locations(self, ids)
 
+    def references(self, ids: Iterable[int]) -> dict[int, tuple]:
+        """Where each Strata payload is, to read it with no project (`strata_payloads.read_references`)."""
+        from ms_flow import strata_payloads
+
+        return strata_payloads.references(self, ids)
+
     def kinds(self, ids: Iterable[int]) -> dict[int, str]:
         """The `kind` each payload was stored with (a format: `csv`, `json`...), by id; unknown ids are left out."""
         ids = list(dict.fromkeys(int(i) for i in ids))

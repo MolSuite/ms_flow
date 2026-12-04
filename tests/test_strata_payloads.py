@@ -238,3 +238,33 @@ def test_concurrent_reader_and_writer_without_lock_errors(tmp_path):
         assert not errors
     finally:
         db.disconnect()
+
+
+def test_references_read_from_a_copy_of_the_containers_with_no_catalog(tmp_path):
+    from shutil import copytree
+
+    from ms_flow.strata_payloads import read_references
+
+    db = ProjectStore.open_at(tmp_path / "here" / "project.db", storage_mode="strata")
+    try:
+        configure(db, {"default": ("assets", 2, 1 << 20)})
+        group = PayloadGroup(kind="pdb")
+        group.add(b"model one")
+        group.add(b"model two")
+        with db.get_session() as session:
+            ids = db.payloads.put(session, [Payload(b"plain"), Payload(b"x" * 4096), Payload(b"third"), group])
+            session.commit()
+        parts = ids[3:]
+        refs = db.payloads.references(ids)
+        with pytest.raises(KeyError):
+            db.payloads.references([10**9])
+    finally:
+        db.disconnect()
+    there = tmp_path / "there"  # a host: the files only, the catalog left behind
+    copytree(tmp_path / "here", there)
+    here = str(tmp_path / "here")
+    moved = {pid: (path.replace(here, str(there)), *rest) for pid, (path, *rest) in refs.items()}
+    (tmp_path / "here" / "project.db").unlink()
+    found = read_references(moved)
+    assert [found[i] for i in ids[:3]] == [b"plain", b"x" * 4096, b"third"]
+    assert [found[i] for i in parts] == [b"model one", b"model two"]
