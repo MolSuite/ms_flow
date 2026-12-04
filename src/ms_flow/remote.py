@@ -30,6 +30,7 @@ from pathlib import Path
 
 from ms_env import Host, HostError
 
+from ms_flow import locations
 from ms_flow.engine.executors import CANCELED, DONE, ERROR
 from ms_flow.core.data.companions import companions, whole
 from ms_flow.engine.files import Dir, File, swap
@@ -335,6 +336,7 @@ class RemoteExecutor:
         self.script = self.script_for()
         self.capacity, self.batch = max_jobs or sys.maxsize, elements_per_job or sys.maxsize
         self.poll_s, self.part_seconds, self.shared = poll_s, part_seconds, host is None if shared is None else shared
+        self.project = None  # set by `Flow.submit`: its files go to its folder there (`locations.place`)
         self.keep_after, self.poll_timeout = keep_after, poll_timeout
         self.bring = bring  # what a campaign keeps there comes here every round (`Campaign._keep_up`)
         self.grow, self.grow_times = dict(grow or {}), grow_times
@@ -575,13 +577,18 @@ class RemoteExecutor:
         queued = _Queued(group, f"{group.stem}-{group.n}", [task.keys[index] for index in indexes])
         with tempfile.TemporaryDirectory() as tmp:
             cpu, gpu, mem_mb = task.cost
-            payloads, carried = [task.payloads[index] for index in indexes], {}
+            payloads, carried, placed = [task.payloads[index] for index in indexes], {}, set()
+            uid = locations.uid(self.project) if self.project is not None else None
 
             def carry(mark):
                 if isinstance(mark, Dir):
                     there = next((there for there, here in queued.dirs.items() if here == mark), f"out/{len(queued.dirs)}")
                     queued.dirs[there] = str(mark)
                     return Dir(there)
+                path = uid and locations.inside(self.project, mark)
+                if path:  # the project's files go to its folder there once, for every job (`locations.place`)
+                    placed.add(str(mark))
+                    return File(f"../projects/{uid}/{path}")
                 if mark not in carried:
                     carried[mark] = f"files/{len(carried)}/{os.path.basename(mark)}"
                     for companion in companions(mark):  # beside it there (I14)
@@ -590,6 +597,8 @@ class RemoteExecutor:
 
             if not self.shared:
                 payloads = [swap(payload, carry) for payload in payloads]
+                if placed:
+                    locations.place(self.project, self, sorted(placed))
             stage(tmp, task.fn, payloads, batched=task.whole, part_seconds=self.part_seconds,
                   cpu=cpu, gpu=gpu, mem_mb=mem_mb)
             Path(tmp, "job.sh").write_text(self.script_for(self._asked.get(task.key)))

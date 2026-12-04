@@ -340,3 +340,31 @@ def test_slurm_task_budget_is_per_node(tmp_path):
         assert engine.executor_node_resources("slurm", resources={"cpus": 8}) == ((8, None, 8192),)
         with pytest.raises(ValueError, match="no single node"):
             engine.submit("slurm", print, [1], cpu=6)
+
+
+def test_a_project_file_goes_to_its_folder_there_once_for_every_job(tmp_path):
+    """Jobs of a queue that read one of the project's files find it in the project's folder there,
+    `projects/<uid>/<path>`, sent once and recorded in `ms_locations`: a later job only checks it."""
+    from ms_flow import locations
+    from ms_flow.core.database.project import ProjectStore
+
+    project = ProjectStore()
+    project.connect(tmp_path / "p")
+    (tmp_path / "p" / "in").mkdir()
+    (tmp_path / "p" / "in" / "said.txt").write_text("from here")
+    far = _far(tmp_path, shared=False)
+    far.project = project  # what `Flow.submit` sets
+    got = []
+    with Engine(cpus=2) as engine:
+        engine.register("far", far)
+        for n in range(2):
+            if n:  # the copy there is what the second job reads: same size, so it is not sent again
+                (Path(locations.root(far, project)) / "in" / "said.txt").write_text("FROM HERE")
+            job = engine.submit("far", workers.read, [{"path": File(tmp_path / "p" / "in" / "said.txt"), "n": i}
+                                                      for i in range(3)], on_results=got.extend)
+            assert engine.wait(job, 120).status == "completed"
+    there = Path(locations.root(far, project)) / "in" / "said.txt"
+    assert {Path(result["path"]).resolve() for key, result in got} == {there.resolve()}
+    assert [result["text"] for key, result in got] == ["from here"] * 3 + ["FROM HERE"] * 3
+    assert list(locations.known(project, locations.host_of(far))) == ["in/said.txt"]
+    project.dispose()

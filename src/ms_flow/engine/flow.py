@@ -335,7 +335,10 @@ class Flow:
                 engine["total"] = far.total
         # How many elements to a task: whoever submits, then the executor (a job in a queue takes
         # what its settings say), then the author of the task.
-        own = getattr(self.engine.executor(executor), "batch", None)
+        there = self.engine.executor(executor)
+        if hasattr(there, "project"):  # a queue's jobs place this project's files in its folder there
+            there.project = self.project
+        own = getattr(there, "batch", None)
         needs = {**fn.__task__, "batch": batch or own or fn.__task__["batch"], "cpu": cpu or fn.__task__["cpu"],
                  "thread": fn.__task__.get("thread", False) if thread is None else thread}
         if callable(needs.get("steps")):  # what it does depends on what the job was asked

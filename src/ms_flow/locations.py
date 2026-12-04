@@ -105,6 +105,59 @@ def reconcile(project, remote) -> list[str]:
     return gone
 
 
+_SHAS: dict[tuple, str] = {}  # (path, size, mtime_ns) -> sha256: a file that did not change is not read again
+
+
+def _sha(path: str, stat) -> str:
+    import hashlib
+
+    key = (path, stat.st_size, stat.st_mtime_ns)
+    if key not in _SHAS:
+        digest = hashlib.sha256()
+        with open(path, "rb") as file:
+            for block in iter(lambda: file.read(1 << 20), b""):
+                digest.update(block)
+        _SHAS[key] = digest.hexdigest()
+    return _SHAS[key]
+
+
+def place(project, remote, paths) -> None:
+    """`paths` of the project in its folder on the host of `remote` (`root`), each with its
+    companions, as they are here: what `ms_locations` says is there with its size is checked by
+    that size in one command, and only what is missing or not the same is sent. A container is
+    sealed first (I15), so what is sent is what is read."""
+    from ms_flow.core.data import catalog
+
+    host, wanted = host_of(remote), {}
+    for path in paths:
+        catalog._seal_shipped(project, path)
+        for name in whole(path):
+            stat = os.stat(name)
+            wanted[inside(project, name)] = (name, stat.st_size, _sha(name, stat))
+    recorded = known(project, host)
+    same = {rel for rel, (_, size, sha) in wanted.items() if recorded.get(rel) == (size, sha)}
+    if same:  # what is recorded and gone (a purged scratch) is sent again
+        listing = "".join(f"{wanted[rel][1]} {rel}\n" for rel in same).encode()
+        said = remote.remote.run(f"cd {shlex.quote(root(remote, project))} 2>/dev/null || exec cat; "
+                                 "while read -r s p; do [ \"$(stat -c %s -- \"$p\" 2>/dev/null || stat -f %z -- \"$p\" 2>/dev/null)\" = \"$s\" ] || "
+                                 "printf '%s %s\\n' \"$s\" \"$p\"; done", listing).decode()
+        same -= {name for line in said.splitlines() if line.strip() for name in whole(line.partition(" ")[2])}
+    send = {rel: wanted[rel][0] for rel in wanted.keys() - same}
+    if send:
+        import tarfile
+        import tempfile
+
+        with tempfile.TemporaryFile() as packed:  # on disk: containers of any size
+            with tarfile.open(fileobj=packed, mode="w", dereference=True) as tar:
+                for rel, here in send.items():
+                    tar.add(here, arcname=rel)
+            packed.seek(0)
+            # ponytail: tar's exit status is the check (no sha over there); a campaign's `_fill` verifies.
+            remote.remote.run(f"mkdir -p {shlex.quote(root(remote, project))} && cd {shlex.quote(root(remote, project))} "
+                              "&& tar xf -", packed)
+    record(project, host, {rel: (size, sha) for rel, (_, size, sha) in wanted.items()})
+
+
 # --- Containers a step made on another host (M11) ----------------------------------------------
 #
 # A container a campaign committed there is registered here as being there (`register_there`,
@@ -341,5 +394,5 @@ def cleanup(project, remote, *, location: str, files=None, confirm: bool = False
     return said
 
 
-__all__ = ["bring", "cleanup", "copies", "forget", "host_of", "inside", "known", "mirror", "reconcile", "record",
+__all__ = ["bring", "cleanup", "copies", "forget", "host_of", "inside", "known", "mirror", "place", "reconcile", "record",
            "register_there", "root", "uid"]
