@@ -86,7 +86,7 @@ class GroupedTable:
     """A keyed table whose columns live in declared groups (``{group: schema}``)."""
 
     def __init__(self, project_db, name: str, groups: Mapping[str, pa.Schema | Sequence[pa.Field]], *,
-                 span: int = SPAN):
+                 span: int = SPAN, folder: str | None = None):
         from ms_flow.core.database import resolve_project_store
 
         self.db, self.name, self.span = resolve_project_store(project_db), str(name), int(span)
@@ -99,7 +99,7 @@ class GroupedTable:
                 self.group_of[field.name] = group
         self.schema = pa.schema([pa.field(KEY, pa.int64()),
                                  *(field for schema in self.groups.values() for field in schema)])
-        self.folder = Path(FOLDER) / re.sub(r"[^A-Za-z0-9._-]+", "_", self.name)
+        self.folder = Path(folder) if folder else Path(FOLDER) / re.sub(r"[^A-Za-z0-9._-]+", "_", self.name)
 
     # -- catalog -------------------------------------------------------------------------------
 
@@ -109,6 +109,11 @@ class GroupedTable:
     def _rows(self, artifact_kind: str):
         return sorted(_registry(self.db).find(entity_kind=KIND, artifact_kind=artifact_kind, status=ACTIVE),
                       key=lambda row: int(row.id))
+
+    def version(self) -> tuple[int, ...]:
+        """The table's active artifact ids: any write, delete, repack or protocol changes it."""
+        return tuple(sorted(int(row.id) for row in _registry(self.db).find(entity_kind=KIND, status=ACTIVE)
+                            if row.artifact_kind.startswith(f"{self.name}:")))
 
     def runs(self, group: str) -> list[_Run]:
         """The group's active runs, oldest first."""

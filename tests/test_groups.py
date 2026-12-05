@@ -59,3 +59,12 @@ def test_protocol_compare(db):
     assert t.set_protocol("state", {"engine": "gnina"}) == {"engine": ("vina", "gnina"), "seed": (1, None)}
     assert t.protocol("state") == {"engine": "gnina"} and t.protocol("flags") is None
     assert compare(None, {}) == {}
+
+
+def test_folder_and_version(db, tmp_path):
+    t = GroupedTable(db, "mols", GROUPS, folder="molecules/state")
+    assert t.version() == ()
+    t.write("flags", {"id": [1], "pains": [True]})
+    assert (tmp_path / "molecules/state/flags").is_dir() and len(t.version()) == 1
+    t.delete([1])
+    assert len(t.version()) == 2
