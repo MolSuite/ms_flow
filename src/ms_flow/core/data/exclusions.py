@@ -1,7 +1,7 @@
 """Records left out of a sharded dataset without rewriting it.
 
 A shard is never rewritten for a cut (its bytes are checksummed), so a cut is a sidecar: the ids it
-removes, one file per cut, registered as a `ms_artifacts` row. What is out is the union of
+removes as one `IdSet` bitset per scope, one file per cut, registered as a `ms_artifacts` row. What is out is the union of
 the active cuts; undoing one flips its status. The idea of Iceberg v2 position deletes and Delta
 deletion vectors, without the dependency.
 
@@ -55,42 +55,41 @@ def _write_ipc(path, table) -> None:
 
 def exclude(
     project_db,
-    keys: Mapping[int, Iterable[int]],
+    keys: Mapping[int, "Iterable[int] | IdSet"],
     *,
     reason: str = "",
     producer_job_id: str = "",
-    ipc_sidecar: bool = False,
+    metadata: Mapping[str, Any] | None = None,
+    refresh: bool = True,
 ) -> int | None:
-    """Leave out ``{scope: ids}``; the artifact id of the cut, or None when it is empty."""
-    import numpy as np
+    """Leave out ``{scope: ids or IdSet}``; the artifact id of the cut, or None when it is empty.
+    ``metadata``: the app's own, kept with the cut. ``refresh=False``: the catalog's active counts
+    are not recomputed (a project whose cuts hit no sharded dataset)."""
     import pyarrow as pa
 
-    scopes, ids = [], []
-    for scope, values in sorted(keys.items()):
-        kept = np.unique(np.fromiter((int(v) for v in values), dtype=np.uint64))
-        scopes.append(np.full(len(kept), int(scope), dtype=np.uint64))
-        ids.append(kept)
-    n = int(sum(len(a) for a in ids))
+    from ms_flow.core.data.idset import IdSet
+
+    sets = {int(scope): ids if isinstance(ids, IdSet) else IdSet.from_ids(ids) for scope, ids in sorted(keys.items())}
+    sets = {scope: ids for scope, ids in sets.items() if ids}
+    n = int(sum(len(ids) for ids in sets.values()))
     if not n:
         return None
     root = _root(project_db)
-    extension = "arrow" if ipc_sidecar else "parquet"
-    rel = Path(FOLDER) / f"{uuid4().hex}.{extension}"
+    rel = Path(FOLDER) / f"{uuid4().hex}.arrow"
     (root / FOLDER).mkdir(parents=True, exist_ok=True)
-    table = pa.table({"scope": np.concatenate(scopes), "id": np.concatenate(ids)})
-    if ipc_sidecar:
+    tables = [ids.to_table() for ids in sets.values()]
+    table = pa.concat_tables(tables).append_column("scope", pa.array(list(sets), type=pa.uint64()))
+    with project_db.publish():
         _write_ipc(root / rel, table)
-    else:
-        import pyarrow.parquet as pq
-
-        tmp = root / rel.with_suffix(".tmp")
-        pq.write_table(table, tmp)
-        os.replace(tmp, root / rel)
-    row = _registry(project_db).register(
-        entity_kind=KIND, artifact_kind=KIND, path=str(rel), format=extension, status=ACTIVE,
-        producer_job_id=producer_job_id, metadata={"reason": reason, "n": n, "scopes": len(keys)},
-    )
-    _refresh(project_db)
+        if active := project_db.publication:  # a rollback removes the file
+            active.created.append(root / rel)
+        row = _registry(project_db).register(
+            entity_kind=KIND, artifact_kind=KIND, path=str(rel), format="arrow", status=ACTIVE,
+            producer_job_id=producer_job_id,
+            metadata={**dict(metadata or {}), "reason": reason, "n": n, "scopes": len(sets)},
+        )
+    if refresh:
+        _refresh(project_db)
     return int(row.id)
 
 
@@ -101,10 +100,11 @@ def _refresh(project_db) -> None:
     refresh_active(project_db)
 
 
-def set_exclusion_active(project_db, artifact_id: int, active: bool) -> None:
+def set_exclusion_active(project_db, artifact_id: int, active: bool, *, refresh: bool = True) -> None:
     """Undo (or redo) one cut; its file stays, so this is free both ways."""
     _registry(project_db).update_artifact(int(artifact_id), status=ACTIVE if active else INACTIVE)
-    _refresh(project_db)
+    if refresh:
+        _refresh(project_db)
 
 
 def list_exclusions(project_db) -> list[dict[str, Any]]:
@@ -117,7 +117,7 @@ def list_exclusions(project_db) -> list[dict[str, Any]]:
 
 
 class Exclusions:
-    """The union of the active cuts: one sorted id array per scope."""
+    """The union of the active cuts: one `IdSet` per scope."""
 
     def __init__(self, by_scope: Mapping[int, Any] | None = None, *, cuts: Iterable[int] = ()):
         self.by_scope = dict(by_scope or {})
@@ -131,15 +131,20 @@ class Exclusions:
     def __len__(self) -> int:
         return int(sum(len(a) for a in self.by_scope.values()))
 
+    def ids(self, scope: int):
+        """The excluded ids of ``scope`` as an `IdSet` (empty when it has none)."""
+        from ms_flow.core.data.idset import IdSet
+
+        return self.by_scope.get(int(scope)) or IdSet()
+
     def in_range(self, scope: int, lo: int, hi: int):
-        """The excluded ids of ``scope`` in ``lo <= id < hi``, sorted."""
+        """The excluded ids of ``scope`` in ``lo <= id < hi``, sorted (uint64)."""
         import numpy as np
 
         ids = self.by_scope.get(int(scope))
         if ids is None:
             return np.empty(0, dtype=np.uint64)
-        kind = ids.dtype.type  # a Python int against uint64 makes numpy convert the whole array
-        return ids[np.searchsorted(ids, kind(max(int(lo), 0))):np.searchsorted(ids, kind(max(int(hi), 0)))]
+        return ids.ids(max(int(lo), 0), max(int(hi), 0)).astype(np.uint64)
 
     def narrow(
         self,
@@ -168,9 +173,9 @@ class Exclusions:
             if not len(out):
                 yield row
                 continue
-            gone = set(out.tolist())
             if row.get("record_ids") is not None:
-                kept = [int(i) for i in row["record_ids"] if int(i) not in gone]
+                wanted = np.asarray(row["record_ids"], dtype=np.int64)
+                kept = wanted[~self.by_scope[int(row[scope_key])].contains(wanted)].tolist()
                 count = len(kept)
             else:
                 kept = np.setdiff1d(_usable(row, path_key, count_key), out, assume_unique=True).tolist()
@@ -210,8 +215,9 @@ _KNOWN: dict = {}  # (project root, the active cuts and their files) -> their un
 def active_exclusions(project_db) -> Exclusions:
     """What is out now: the union of every active cut, read again only when a cut or its file
     changed (every read of the dataset asks for it)."""
-    import numpy as np
-    import pyarrow.parquet as pq
+    import pyarrow as pa
+
+    from ms_flow.core.data.idset import IdSet
 
     rows = _registry(project_db).find(entity_kind=KIND, status=ACTIVE)
     if not rows:
@@ -221,28 +227,15 @@ def active_exclusions(project_db) -> Exclusions:
     key = (str(root), tuple((cut, path.stat().st_mtime_ns, path.stat().st_size) for cut, path in files))
     if key in _KNOWN:
         return _KNOWN[key]
-    parts: dict[int, list] = {}
-    for _cut, path in files:
-        if path.suffix == ".arrow":
-            import pyarrow as pa
-
-            with pa.memory_map(str(path), "r") as source:
-                table = pa.ipc.open_file(source).read_all()
-        else:
-            table = pq.read_table(path)
-        scope, ids = table["scope"].to_numpy(), table["id"].to_numpy()
-        if scope.size and np.all(scope[:-1] <= scope[1:]):  # as `exclude` writes it: scopes in a row
-            edges = np.flatnonzero(np.diff(scope)) + 1
-            for start, end in zip(np.r_[0, edges], np.r_[edges, scope.size]):
-                parts.setdefault(int(scope[start]), []).append(ids[start:end])
-        else:
-            for value in np.unique(scope):
-                parts.setdefault(int(value), []).append(ids[scope == value])
-    # ponytail: the whole union in memory (8 bytes an id: 650k ids = 5 MB). Compact the cut
-    # files into one when they pile up; stream per scope if a union reaches hundreds of millions.
-    # One cut is sorted and unique already (`exclude` writes it so): only a union needs `unique`.
-    union = Exclusions({scope: arrays[0] if len(arrays) == 1 else np.unique(np.concatenate(arrays))
-                        for scope, arrays in parts.items()}, cuts=[cut for cut, _path in files])
+    union: dict[int, IdSet] = {}
+    for _cut, path in files:  # one row (scope, base, bits) per scope
+        with pa.memory_map(str(path), "r") as source:
+            table = pa.ipc.open_file(source).read_all()
+        for at, scope in enumerate(table["scope"].to_pylist()):
+            bits = IdSet.from_table(table.slice(at, 1))
+            union[int(scope)] = union[int(scope)] | bits if int(scope) in union else bits
+    # ponytail: the whole union in memory, a bit per id of its scope's range (33.6M ids = 4 MB).
+    union = Exclusions(union, cuts=[cut for cut, _path in files])
     _KNOWN.clear()  # ponytail: one project's union kept, the last one asked for
     _KNOWN[key] = union
     return union

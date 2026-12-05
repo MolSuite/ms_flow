@@ -33,6 +33,7 @@ from ms_flow.collection_schema import (
     sql_table,
 )
 from ms_flow.core.data import catalog, container as ipc, shard as shard_mod
+from ms_flow.core.data.idset import IdSet
 from ms_flow.core.data.overlays import (
     DeltaCollection,
     active_role_overrides,
@@ -43,6 +44,7 @@ from ms_flow.core.data.overlays import (
     open_delta,
     list_entity_sets,
     read_entity_set,
+    read_entity_set_bits,
     remove_from_entity_set,
     set_role_overrides,
     write_entity_set,
@@ -658,6 +660,7 @@ class Collection:
 
 
 __all__ = [
+    "IdSet",
     "CONTAINER_SHIFT",
     "Column",
     "Collection",
@@ -681,6 +684,7 @@ __all__ = [
     "list_entity_sets",
     "or_container_role_mask",
     "read_entity_set",
+    "read_entity_set_bits",
     "remove_from_entity_set",
     "set_role_overrides",
     "write_entity_set",

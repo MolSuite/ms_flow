@@ -26,6 +26,7 @@ import pyarrow.ipc as ipc
 
 from ms_flow.core.data import catalog, container
 from ms_flow.core.data.exclusions import ACTIVE, INACTIVE, _root, _write_ipc
+from ms_flow.core.data.idset import IdSet, is_dense
 
 ROLE_OVERRIDE_KIND = "role_override"
 ENTITY_SET_KIND = "entity_set"
@@ -171,16 +172,22 @@ def _safe_key(set_key: str) -> str:
 def write_entity_set(
     project_db,
     set_key: str,
-    entity_ids: Iterable[int],
+    entity_ids: "Iterable[int] | IdSet",
     *,
     reason: str = "",
     producer_job_id: str = "",
 ) -> int:
-    """Atomically replace the active member list for ``set_key`` with sorted unique ``entity_ids``."""
+    """Atomically replace the active members of ``set_key`` (ids or an `IdSet`). Stored as a bitset,
+    or as sorted ids when they are too spread for one (packed ids of several containers)."""
     key = str(set_key).strip()
     safe = _safe_key(key)
-    arr = np.unique(np.fromiter((int(v) for v in entity_ids), dtype=np.uint64))
-    table = pa.table({"entity_id": pa.array(arr, type=pa.uint64())})
+    if isinstance(entity_ids, IdSet):
+        table, n = entity_ids.to_table(), len(entity_ids)
+    else:
+        arr = np.unique(np.fromiter((int(v) for v in entity_ids), dtype=np.uint64))
+        n = int(arr.size)
+        table = (IdSet.from_ids(arr).to_table() if is_dense(arr)
+                 else pa.table({"entity_id": pa.array(arr, type=pa.uint64())}))
 
     root = _root(project_db)
     rel = OVERLAYS_DIR / "sets" / f"{safe}-{uuid4().hex[:12]}.arrow"
@@ -197,7 +204,7 @@ def write_entity_set(
             format="arrow",
             status=ACTIVE,
             producer_job_id=str(producer_job_id or ""),
-            metadata={"n_members": int(arr.size), "reason": str(reason or "")},
+            metadata={"n_members": n, "reason": str(reason or "")},
         )
         for old in previous:
             reg.update_artifact(int(old.id), status=INACTIVE)
@@ -205,33 +212,44 @@ def write_entity_set(
     return int(row.id)
 
 
-def read_entity_set(project_db, set_key: str) -> np.ndarray:
-    """Return sorted unique ``uint64`` entity_ids for ``set_key`` (empty array if absent)."""
+def _entity_set_table(project_db, set_key: str) -> pa.Table | None:
     key = str(set_key).strip()
     rows = sorted(
         _registry(project_db).find(entity_kind=ENTITY_SET_KIND, artifact_kind=key, status=ACTIVE),
         key=lambda r: int(r.id or 0),
     )
-    if not rows:
+    path = _root(project_db) / rows[-1].path if rows else None
+    return _read_ipc_table(path) if path is not None and path.is_file() else None
+
+
+def read_entity_set_bits(project_db, set_key: str) -> IdSet:
+    """The members of ``set_key`` as an `IdSet` (empty if absent). ValueError if too spread for one."""
+    table = _entity_set_table(project_db, set_key)
+    return IdSet() if table is None else IdSet.from_table(table)
+
+
+def read_entity_set(project_db, set_key: str) -> np.ndarray:
+    """Return sorted unique ``uint64`` entity_ids for ``set_key`` (empty array if absent)."""
+    table = _entity_set_table(project_db, set_key)
+    if table is None:
         return np.empty(0, dtype=np.uint64)
-    path = _root(project_db) / rows[-1].path
-    if not path.is_file():
-        return np.empty(0, dtype=np.uint64)
-    return _read_ipc_table(path)["entity_id"].to_numpy().astype(np.uint64, copy=False)
+    if "entity_id" in table.column_names:
+        return table["entity_id"].to_numpy().astype(np.uint64, copy=False)
+    return IdSet.from_table(table).ids().astype(np.uint64)
 
 
-def add_to_entity_set(project_db, set_key: str, entity_ids: Iterable[int]) -> int:
-    existing = read_entity_set(project_db, set_key)
-    incoming = np.fromiter((int(v) for v in entity_ids), dtype=np.uint64)
-    combined = np.union1d(existing, incoming) if existing.size else np.unique(incoming)
-    return write_entity_set(project_db, set_key, combined)
+def _ids(values: "Iterable[int] | IdSet") -> np.ndarray:
+    return values.ids().astype(np.uint64) if isinstance(values, IdSet) else np.fromiter((int(v) for v in values), dtype=np.uint64)
 
 
-def remove_from_entity_set(project_db, set_key: str, entity_ids: Iterable[int]) -> int:
-    existing = read_entity_set(project_db, set_key)
-    drop = np.fromiter((int(v) for v in entity_ids), dtype=np.uint64)
-    remaining = np.setdiff1d(existing, drop, assume_unique=False) if existing.size else existing
-    return write_entity_set(project_db, set_key, remaining)
+# ponytail: add/remove go through sorted arrays (works for sparse sets too, ~2 s at 33M);
+# pass an IdSet to write_entity_set directly when both sides are bitsets.
+def add_to_entity_set(project_db, set_key: str, entity_ids: "Iterable[int] | IdSet") -> int:
+    return write_entity_set(project_db, set_key, np.union1d(read_entity_set(project_db, set_key), _ids(entity_ids)))
+
+
+def remove_from_entity_set(project_db, set_key: str, entity_ids: "Iterable[int] | IdSet") -> int:
+    return write_entity_set(project_db, set_key, np.setdiff1d(read_entity_set(project_db, set_key), _ids(entity_ids)))
 
 
 def delete_entity_set(project_db, set_key: str) -> int:
@@ -670,6 +688,7 @@ __all__ = [
     "delete_entity_set",
     "list_entity_sets",
     "read_entity_set",
+    "read_entity_set_bits",
     "remove_from_entity_set",
     "set_role_overrides",
     "write_entity_set",

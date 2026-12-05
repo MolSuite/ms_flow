@@ -36,9 +36,9 @@ from ms_flow.specs import (
 )
 
 _STRATA_EXPORTS = {
-    "Collection", "CollectionStore", "DeltaCollection", "RecordRange", "RecordRanges",
+    "Collection", "CollectionStore", "DeltaCollection", "IdSet", "RecordRange", "RecordRanges",
     "STORAGE_MODES", "StorageMode", "TableSnapshot", "active_role_overrides", "configure_strata",
-    "format_entity_id", "is_entity_id", "pack_entity_id", "read_entity_set", "set_role_overrides",
+    "format_entity_id", "is_entity_id", "pack_entity_id", "read_entity_set", "read_entity_set_bits", "set_role_overrides",
     "strata", "unpack_entity_id", "write_entity_set",
 }
 
@@ -67,6 +67,7 @@ __all__ = [
     "DeltaCollection",
     "FileArtifact",
     "FileInputSpec",
+    "IdSet",
     "JobSnapshot",
     "ProjectCatalog",
     "ProjectCatalogBackend",
@@ -101,6 +102,7 @@ __all__ = [
     "project_table",
     "project_table_out",
     "read_entity_set",
+    "read_entity_set_bits",
     "register_lazy_tables",
     "report",
     "set_role_overrides",
