@@ -115,3 +115,21 @@ def test_a_series_a_layout_registered_first_becomes_a_delta(tmp_path):
         assert sorted(p.name for p in (tmp_path / "p" / "data" / "things").iterdir()) == ["v1"]
     finally:
         db.disconnect()
+
+
+def test_row_seqs_do_not_spread_containers_over_bucket_folders(tmp_path):
+    from ms_flow.strata_layout import configure
+
+    db = ProjectStore.open_at(tmp_path / "p" / "project.db", storage_mode="strata")
+    try:
+        configure(db, {"things": "things"})
+        dc = DeltaCollection(db, "things", schema=SCHEMA, key=("id",))
+        dc.upsert([{"id": i, "v": "a"} for i in range(1000)])
+        dc.upsert([{"id": 1, "v": "b"}])
+        dc.compact()  # a second container
+        folders = {p.parent.name for p in (tmp_path / "p" / "data" / "things" / "v1").rglob("*.arrows")}
+        assert folders == {"0000"}
+        overlays._LIVE.clear()
+        assert dc.read_latest().num_rows == 1000 and dc.read_latest(filters={"id": 1}).to_pylist()[0]["v"] == "b"
+    finally:
+        db.disconnect()

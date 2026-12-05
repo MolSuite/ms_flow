@@ -344,10 +344,13 @@ class DeltaCollection:
         return ver
 
     def _next_seq(self, count: int) -> int:
+        # Own counter: `ms_collections.next_seq` numbers the layout's containers, and row seqs there
+        # put every container in its own bucket folder. Seeded from it, so seqs only grow.
         with self.db.engine.begin() as conn:
             return int(conn.exec_driver_sql(
-                "UPDATE ms_collections SET next_seq=next_seq+? WHERE id=? RETURNING next_seq",
-                (count, self.collection_id),
+                "INSERT INTO ms_project_meta(key, value) SELECT ?, next_seq + ? FROM ms_collections WHERE id=? "
+                "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ? RETURNING value",
+                (f"delta_seq:{self.collection_id}", count, self.collection_id, count),
             ).scalar_one()) - count + 1
 
     def _append_table(self, table: pa.Table, *, version_id: int, role_mask: int = 0) -> int:
