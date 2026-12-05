@@ -41,3 +41,43 @@ def test_concurrent_reservations_and_overflow_roll_back(tmp_path):
         assert RecordRanges(db).source(9) == (5, 0)
     finally:
         db.disconnect()
+
+
+def test_allocate_shares_the_sequence_of_reserve(tmp_path):
+    from ms_flow.strata import allocate
+
+    db = ProjectStore()
+    db.connect(tmp_path)
+    try:
+        assert allocate(db, 2) == 1  # 1-2
+        assert reserve(db, 1, 3) == 3  # 3-5
+        assert allocate(db) == 6
+        assert reserve(db, 2, 2) == 2  # 7-8
+        assert allocate(db, 3) == 9
+        index = RecordRanges(db)
+        assert [index.source(i) for i in (2, 3, 6, 7, 9)] == [None, (1, 0), None, (2, 0), None]
+        with ThreadPoolExecutor(4) as pool:
+            firsts = list(pool.map(lambda n: allocate(db, n), [1, 2, 3, 4]))
+        spans = sorted((f, f + n - 1) for f, n in zip(firsts, [1, 2, 3, 4]))
+        assert spans[0][0] == 12 and all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:]))
+        with pytest.raises(ValueError):
+            allocate(db, 0)
+    finally:
+        db.disconnect()
+
+
+def test_allocate_inside_a_publication_rolls_back_with_it(tmp_path):
+    from ms_flow.strata import allocate
+
+    db = ProjectStore()
+    db.connect(tmp_path)
+    try:
+        with db.publish():
+            assert allocate(db, 2) == 1
+        with pytest.raises(RuntimeError):
+            with db.publish():
+                assert allocate(db, 5) == 3
+                raise RuntimeError("abort")
+        assert allocate(db) == 3
+    finally:
+        db.disconnect()

@@ -14,6 +14,7 @@ import tempfile
 import uuid
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from operator import attrgetter
 from pathlib import Path
@@ -66,6 +67,7 @@ from ms_flow.payloads import Payload
 from ms_flow.strata_layout import project_root, resolve_path, store_path
 
 _TABLE = "ms_strata_ranges"
+_LAST_ID_KEY = "strata:last_id"  # the high-water mark of `allocate` (ranges carry their own)
 _MAX_ID = (1 << 63) - 1
 _LOCAL_START = attrgetter("start")
 _GLOBAL_START = attrgetter("first_id")
@@ -181,13 +183,13 @@ def reserve(project_db, scope: int, stop: int, *, block_size: int = 1, limit: in
     """
     if scope <= 0 or not 0 < stop <= limit or block_size <= 0:
         raise ValueError("invalid logical record range")
-    with project_db.engine.begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    with _id_write(project_db) as conn:
         conn.exec_driver_sql(
             f"CREATE TABLE IF NOT EXISTS {_TABLE} ("
             "first_id INTEGER PRIMARY KEY, scope INTEGER NOT NULL, start INTEGER NOT NULL, "
             "stop INTEGER NOT NULL CHECK(stop > start), UNIQUE(scope, start))"
         )
+        previous = _last_id(conn)
         local = conn.exec_driver_sql(
             f"SELECT stop FROM {_TABLE} WHERE scope=? ORDER BY start DESC LIMIT 1", (scope,),
         ).scalar()
@@ -195,10 +197,7 @@ def reserve(project_db, scope: int, stop: int, *, block_size: int = 1, limit: in
         if stop <= start:
             return start
         stop = min(limit, max(stop, start + block_size))
-        previous = conn.exec_driver_sql(
-            f"SELECT first_id + (stop - start - 1) FROM {_TABLE} ORDER BY first_id DESC LIMIT 1"
-        ).scalar()
-        first_id = (previous or 0) + 1
+        first_id = previous + 1
         if first_id + (stop - start - 1) > _MAX_ID:
             raise OverflowError("project record IDs exhausted")
         conn.exec_driver_sql(
@@ -206,6 +205,45 @@ def reserve(project_db, scope: int, stop: int, *, block_size: int = 1, limit: in
             (first_id, scope, start, stop),
         )
         return stop
+
+
+def allocate(project_db, count: int = 1) -> int:
+    """``count`` project-wide IDs with no scope behind them, returning the first. They come
+    from the same sequence as `reserve`, so the two never hand out the same ID."""
+    if count <= 0:
+        raise ValueError("count must be positive")
+    with _id_write(project_db) as conn:
+        first_id = _last_id(conn) + 1
+        if first_id + count - 1 > _MAX_ID:
+            raise OverflowError("project record IDs exhausted")
+        conn.exec_driver_sql(
+            "INSERT INTO ms_project_meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_LAST_ID_KEY, str(first_id + count - 1)),
+        )
+        return first_id
+
+
+@contextmanager
+def _id_write(project_db):
+    """The write lock of an ID handout: its own ``BEGIN IMMEDIATE``, or inside an open
+    `publish()` that transaction's (the IDs then commit or roll back with it)."""
+    with project_db.engine.begin() as conn:
+        if getattr(project_db, "publication", None) is None:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        yield conn
+
+
+def _last_id(conn) -> int:
+    """The last ID either `reserve` or `allocate` handed out (inside their write transaction)."""
+    exists = conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,),
+    ).first()
+    ranged = conn.exec_driver_sql(
+        f"SELECT first_id + (stop - start - 1) FROM {_TABLE} ORDER BY first_id DESC LIMIT 1"
+    ).scalar() if exists else None
+    plain = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_LAST_ID_KEY,)).scalar()
+    return max(int(ranged or 0), int(plain or 0))
 
 
 def record_id(ranges: tuple[RecordRange, ...], local_id: int) -> int | None:
@@ -707,6 +745,7 @@ __all__ = [
     "configure_layout",
     "configure_payloads",
     "activate_version", "active_version_id", "configure_project", "create_version", "ensure_collection", "get_collection", "list_collections",
+    "allocate",
     "reserve",
     "format_entity_id",
     "is_entity_id",
