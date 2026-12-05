@@ -1347,6 +1347,9 @@ class Engine:
                     fresh += 1
                     if (now := time.monotonic()) >= recount:
                         job.total, recount = (job.skip or 0) + fresh + remaining(), now + _RECOUNT
+                # A live map needs a cell for every chunk, even when a previous estimate was low.
+                if job.total is not None and len(job.states) > job.total:
+                    job.total = len(job.states)
                 if job.hungry and len(ready) >= job.batch:
                     job.hungry = False
                     self._events.put((self._on_fed,))

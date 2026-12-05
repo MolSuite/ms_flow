@@ -16,6 +16,36 @@ from ms_flow.engine import engine as engine_module
 from ms_flow.engine import Engine, ProcessExecutor, ThreadExecutor, content_key, launched, report
 
 
+def test_ray_gpu_probe_and_chunk_placement_use_only_eligible_nodes():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ms_flow.engine.executors import RayExecutor
+
+    nodes = [{"NodeID": name, "Alive": True, "Resources": {"CPU": 2, "GPU": 1}}
+             for name in ("1050ti", "3070", "3080")]
+    probe_submitted = []
+
+    def probe_options(*, label_selector):
+        node = label_selector["ray.io/node-id"]
+        probe_submitted.append(node)
+        return SimpleNamespace(remote=lambda: node)
+
+    ray = SimpleNamespace(nodes=lambda: nodes, remote=lambda **_: lambda _: SimpleNamespace(options=probe_options),
+                          wait=lambda refs, **_: (refs, []), get=lambda ref: ref != "1050ti")
+    executor = RayExecutor.__new__(RayExecutor)
+    executor._ray, executor._names, executor.shared = ray, None, True
+    executor._sized, executor._flying = {}, set()
+    executor._run = Mock()
+    executor._finished = lambda *_: None
+    eligible = executor.probe_gpu_nodes(lambda: True)
+    assert probe_submitted == ["1050ti", "3070", "3080"]
+    assert eligible == ("3070", "3080")
+    executor.submit(_echo, {"_ray_nodes": list(eligible)}, "gpu-batch", cost=(1, 1, 0))
+    assert executor._run.options.call_args.kwargs["num_gpus"] == 1
+    assert executor._run.options.call_args.kwargs["label_selector"] == {"ray.io/node-id": "in(3070,3080)"}
+
+
 def _boom_on_3(payload):
     if payload == 3:
         raise ValueError("three")
@@ -996,6 +1026,11 @@ def test_each_chunk_has_a_byte_that_says_where_it_is():
     from ms_flow.engine.engine import DONE_CHUNK, FAILED_CHUNK, RUNNING_CHUNK
 
     gate = threading.Event()
+    source_gate = threading.Event()
+
+    def source():
+        yield from range(6)
+        source_gate.wait(30)
 
     def run(payload):
         if payload == 2:
@@ -1006,13 +1041,17 @@ def test_each_chunk_has_a_byte_that_says_where_it_is():
 
     with Engine(cpus=8, mem_mb=0) as engine:
         engine.register("thread", ThreadExecutor(8))
-        job_id = engine.submit("thread", run, list(range(6)))
+        job_id = engine.submit("thread", run, source(), total=3)
         want = bytes([DONE_CHUNK, DONE_CHUNK, FAILED_CHUNK] + [RUNNING_CHUNK] * 3)
         deadline = time.monotonic() + 30
-        while engine.chunk_states(job_id) != want:
-            assert time.monotonic() < deadline, engine.chunk_states(job_id)
-            time.sleep(0.01)
-        gate.set()
+        try:
+            while engine.chunk_states(job_id) != want:
+                assert time.monotonic() < deadline, engine.chunk_states(job_id)
+                time.sleep(0.01)
+            assert engine.status(job_id).chunks_total == len(want)
+        finally:
+            source_gate.set()
+            gate.set()
         assert engine.wait(job_id, 30).chunks_done == 5
         assert engine.chunk_states(job_id) is None  # an ended job keeps only its counts
 
