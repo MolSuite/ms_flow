@@ -142,7 +142,8 @@ def build_executor(name: str, settings, host_env=None):
                               keep_after=host.keep_after, grow=_grow(config), bring=config.bring_while_running)
     from ms_flow.engine import ProcessExecutor
 
-    return _batching(ProcessExecutor(_here(hosts[0])[0]), config)
+    cpus, gpus, _ = _here(hosts[0])
+    return _batching(ProcessExecutor(cpus, gpus=gpus), config)
 
 
 def _batching(executor, config):

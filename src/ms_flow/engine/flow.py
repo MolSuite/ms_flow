@@ -388,7 +388,8 @@ class Flow:
                 if on_terminal is not None:
                     on_terminal(snapshot)
 
-        source = far if far is not None else job(params, self.project)
+        source_options = {"executor": asked} if "executor" in inspect.signature(job).parameters else {}
+        source = far if far is not None else job(params, self.project, **source_options)
         reads = spec["reads"] | frozenset(getattr(source, "reads", ()))
         with self._lock:  # so `ended` cannot run before the job is in `_writing`
             after = [*after, *(job_id for job_id, tables in self._writing.items() if tables & reads)]

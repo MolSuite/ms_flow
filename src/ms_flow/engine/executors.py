@@ -341,20 +341,53 @@ class RayExecutor:
             if (have := node["Resources"])
         )
 
+    def probe_gpu_nodes(self, check, *, timeout=30) -> tuple[str, ...]:
+        """IDs of GPU nodes where an application-specific, read-only probe succeeds."""
+        remote = self._ray.remote(num_cpus=0, num_gpus=1, max_retries=0)(check)
+        pending = {remote.options(label_selector={"ray.io/node-id": node["NodeID"]}).remote(): node["NodeID"]
+                   for node in self._ray.nodes() if node["Alive"] and node["Resources"].get("GPU", 0) >= 1}
+        if not pending:
+            return ()
+        ready, late = self._ray.wait(list(pending), num_returns=len(pending), timeout=timeout)
+        for ref in late:
+            self._ray.cancel(ref)
+        passed = []
+        for ref in ready:
+            try:
+                if self._ray.get(ref):
+                    passed.append(pending[ref])
+            except self._ray.exceptions.RayError:
+                continue
+        return tuple(sorted(passed))
+
+    def project_node(self) -> str | None:
+        """This process's Ray node when it takes CPU tasks."""
+        head = self._ray.get_runtime_context().get_node_id()
+        return head if any(node["NodeID"] == head and node["Alive"] and node["Resources"].get("CPU", 0) >= 1
+                           for node in self._ray.nodes()) else None
+
     def submit(self, fn, payload, tag, call=None, cost=(1, 0, 0), owner=None):
         dirs, held = [], []  # where it writes, and the files it reads, held until it ends
+        parts = payload if isinstance(payload, list) else (payload,)
+        constraints = [set(part["_ray_nodes"]) for part in parts if isinstance(part, dict) and part.get("_ray_nodes")]
+        nodes = tuple(sorted(set.intersection(*constraints))) if constraints else ()
+        if constraints and not nodes:
+            raise ValueError("Tasks packed together require different Ray nodes")
         if not self.shared:
             payload = swap(payload, partial(self._mark, dirs, held))
-        node = self._near(held)
-        run = self._sized.get((cost, node))
+        node = self._near(held) if not nodes else None
+        sizing = (cost, node, nodes)
+        run = self._sized.get(sizing)
         if run is None:
             cpu, gpu, mem_mb = cost
             near = {}
-            if node is not None:  # soft: a node without room for it now spills it to another
+            if nodes:
+                near = {"label_selector": {"ray.io/node-id": f"in({','.join(nodes)})"}}
+            elif node is not None:  # soft: a node without room for it now spills it to another
                 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
                 near = {"scheduling_strategy": NodeAffinitySchedulingStrategy(node, soft=True, _spill_on_unavailable=True)}
-            run = self._sized[cost, node] = self._run.options(num_cpus=cpu, num_gpus=gpu,
+            run = self._sized[sizing] = self._run.options(num_cpus=cpu, num_gpus=gpu,
                                                               memory=int(mem_mb * 2 ** 20) or None, **near)
         call, index = call or _call, None
         if owner is not None or self._names is not None:
