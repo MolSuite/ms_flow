@@ -107,6 +107,30 @@ def set_exclusion_active(project_db, artifact_id: int, active: bool, *, refresh:
         _refresh(project_db)
 
 
+def restore(project_db, keys: Mapping[int, "Iterable[int] | IdSet"], *, refresh: bool = True) -> int:
+    """Bring ``{scope: ids}`` back: each active cut holding some of them is replaced by one
+    without them (same metadata). How many ids came back."""
+    from ms_flow.core.data.idset import IdSet
+
+    back = {int(scope): ids if isinstance(ids, IdSet) else IdSet.from_ids(ids) for scope, ids in keys.items()}
+    returned = {scope: IdSet() for scope in back}
+    with project_db.publish():
+        for cut, metadata, sets in active_exclusions(project_db).parts:
+            hit = {scope: sets[scope] & ids for scope, ids in back.items() if scope in sets}
+            if not any(hit.values()):
+                continue
+            for scope, ids in hit.items():
+                returned[scope] = returned[scope] | ids
+            kept = {scope: ids - back.get(scope, IdSet()) for scope, ids in sets.items()}
+            if any(kept.values()):
+                exclude(project_db, kept, reason=str(metadata.get("reason") or ""), refresh=False,
+                        metadata={**metadata, "order": metadata.get("order", cut)})  # keeps its place
+            set_exclusion_active(project_db, cut, False, refresh=False)
+    if refresh:
+        _refresh(project_db)
+    return int(sum(len(ids) for ids in returned.values()))
+
+
 def list_exclusions(project_db) -> list[dict[str, Any]]:
     """Every cut, newest first: what a UI lists with an undo beside each."""
     return [
@@ -119,8 +143,11 @@ def list_exclusions(project_db) -> list[dict[str, Any]]:
 class Exclusions:
     """The union of the active cuts: one `IdSet` per scope."""
 
-    def __init__(self, by_scope: Mapping[int, Any] | None = None, *, cuts: Iterable[int] = ()):
+    def __init__(self, by_scope: Mapping[int, Any] | None = None, *, cuts: Iterable[int] = (),
+                 parts: Iterable[tuple[int, dict, dict]] = ()):
         self.by_scope = dict(by_scope or {})
+        # Each active cut: (artifact id, its metadata, {scope: IdSet}), newest first.
+        self.parts = list(parts)
         # Which cuts are in it: the identity of this state, for a caller that keys work by it
         # (a step's receipt must not count as "the whole shard" if a cut hid part of it).
         self.key = ".".join(str(int(cut)) for cut in sorted(cuts))
@@ -219,26 +246,31 @@ def active_exclusions(project_db) -> Exclusions:
 
     from ms_flow.core.data.idset import IdSet
 
-    rows = _registry(project_db).find(entity_kind=KIND, status=ACTIVE)
+    # Newest first; a cut rewritten by `restore` keeps the place of the one it replaced.
+    rows = sorted(_registry(project_db).find(entity_kind=KIND, status=ACTIVE),
+                  key=lambda r: -int(json.loads(r.metadata_json or "{}").get("order", r.id)))
     if not rows:
         return Exclusions()
     root = _root(project_db)
     files = [(int(row.id), root / row.path) for row in rows]
+    metadata = {int(row.id): json.loads(row.metadata_json or "{}") for row in rows}
     key = (str(root), tuple((cut, path.stat().st_mtime_ns, path.stat().st_size) for cut, path in files))
     if key in _KNOWN:
         return _KNOWN[key]
     union: dict[int, IdSet] = {}
-    for _cut, path in files:  # one row (scope, base, bits) per scope
+    parts = []
+    for cut, path in files:  # one row (scope, base, bits) per scope
         with pa.memory_map(str(path), "r") as source:
             table = pa.ipc.open_file(source).read_all()
-        for at, scope in enumerate(table["scope"].to_pylist()):
-            bits = IdSet.from_table(table.slice(at, 1))
-            union[int(scope)] = union[int(scope)] | bits if int(scope) in union else bits
-    # ponytail: the whole union in memory, a bit per id of its scope's range (33.6M ids = 4 MB).
-    union = Exclusions(union, cuts=[cut for cut, _path in files])
+        sets = {int(scope): IdSet.from_table(table.slice(at, 1)) for at, scope in enumerate(table["scope"].to_pylist())}
+        parts.append((cut, metadata[cut], sets))
+        for scope, bits in sets.items():
+            union[scope] = union[scope] | bits if scope in union else bits
+    # ponytail: every active cut in memory, a bit per id of its scope's range (33.6M ids = 4 MB each).
+    union = Exclusions(union, cuts=[cut for cut, _path in files], parts=parts)
     _KNOWN.clear()  # ponytail: one project's union kept, the last one asked for
     _KNOWN[key] = union
     return union
 
 
-__all__ = ["Exclusions", "active_exclusions", "exclude", "list_exclusions", "set_exclusion_active"]
+__all__ = ["Exclusions", "active_exclusions", "exclude", "list_exclusions", "restore", "set_exclusion_active"]

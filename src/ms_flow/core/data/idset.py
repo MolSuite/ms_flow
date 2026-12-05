@@ -141,6 +141,18 @@ class IdSet:
         chunk, _ = self._window(lo, hi)
         return int(np.bitwise_count(chunk).sum(dtype=np.int64))
 
+    def counts(self, lo, hi) -> np.ndarray:
+        """How many ids in each ``lo[i] <= id < hi[i]``, vectorized over the ranges."""
+        bits = np.append(self.bits, np.uint8(0))  # a byte past the end: clipped offsets land on it
+        before = np.concatenate([[0], np.cumsum(np.bitwise_count(self.bits), dtype=np.int64)])
+
+        def below(x):  # ids < x
+            off = np.clip(np.asarray(x, dtype=np.int64) - self.base, 0, 8 * len(self.bits))
+            low = (np.left_shift(1, off & 7) - 1).astype(np.uint8)
+            return before[off >> 3] + np.bitwise_count(bits[off >> 3] & low)
+
+        return np.maximum(below(hi) - below(lo), 0)
+
     def any(self, lo: int | None = None, hi: int | None = None) -> bool:
         return bool(self._window(lo, hi)[0].any())
 

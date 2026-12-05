@@ -71,3 +71,26 @@ def _project(tmp_path):
     db = ProjectStore()
     db.connect(tmp_path / "project")
     return db
+
+
+def test_restore_rewrites_only_the_cuts_holding_the_ids(tmp_path):
+    from ms_flow.core.data import exclusions
+
+    db = _project(tmp_path)
+    a = exclusions.exclude(db, {0: range(10)}, reason="a", metadata={"k": 1}, refresh=False)
+    b = exclusions.exclude(db, {0: range(20, 30)}, reason="b", refresh=False)
+    assert [cut for cut, _m, _s in exclusions.active_exclusions(db).parts] == [b, a]
+    assert exclusions.restore(db, {0: [3, 4, 50]}, refresh=False) == 2
+    union = exclusions.active_exclusions(db)
+    assert union.ids(0).count() == 18 and not union.ids(0).contains([3, 4]).any()
+    by_reason = {m["reason"]: (cut, m) for cut, m, _s in union.parts}
+    assert by_reason["b"][0] == b and by_reason["a"][0] != a and by_reason["a"][1]["k"] == 1
+
+
+def test_counts_over_ranges_match_count():
+    rng = np.random.default_rng(3)
+    bits = IdSet.from_ids(rng.choice(np.arange(40, 5000), 900, replace=False))
+    lo = rng.integers(0, 5200, 300)
+    hi = lo + rng.integers(0, 400, 300)
+    assert bits.counts(lo, hi).tolist() == [bits.count(int(a), int(b)) for a, b in zip(lo, hi)]
+    assert IdSet().counts([0, 5], [10, 9]).tolist() == [0, 0]

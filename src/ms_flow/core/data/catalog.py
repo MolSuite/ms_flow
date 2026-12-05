@@ -521,7 +521,7 @@ def _counts(project_db, path: str | Path, exclusions=None, index=None) -> dict[s
     live = table.filter(pc.invert(table["retired"]))
     n_records = pc.sum(live["n_records"]).as_py() or 0
     scopes = sorted(pc.unique(live["scope"].drop_null()).to_pylist())
-    cut, cut_whole = _excluded(path, None, exclusions, project_db)
+    cut, cut_whole = _excluded(path, None, exclusions, project_db, scopes=scopes)
     return {"n_shards": live.num_rows, "n_records": n_records, **_committed(info, table),
             "n_active": n_records - cut, "n_shards_excluded": cut_whole,
             "scopes": ",".join(str(s) for s in scopes)}
@@ -1006,7 +1006,7 @@ class PairWriter:
         return receipts
 
 
-def _excluded(path, groups, exclusions, project_db) -> tuple[int, int]:
+def _excluded(path, groups, exclusions, project_db, *, scopes=None) -> tuple[int, int]:
     """How many usable records of ``groups`` (None: the file's live ones, read only when a cut
     exists) the cuts hide, and how many of those shards they hide whole: a cut naming a hole or a
     drop hides none."""
@@ -1018,8 +1018,8 @@ def _excluded(path, groups, exclusions, project_db) -> tuple[int, int]:
         from ms_flow.core.data.exclusions import active_exclusions
 
         exclusions = active_exclusions(project_db)
-    if not exclusions:
-        return 0, 0
+    if not exclusions or (scopes is not None and not any(int(s) in exclusions.by_scope for s in scopes)):
+        return 0, 0  # no cut on the file's scopes: its groups are not read
     if groups is None:
         groups = [g for g in file_groups(path) if not g.retired]
     records = shards = 0
