@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 LOGIN_NODE = ("this looks like the login node of a %s cluster: what runs here on this machine shares it with "
@@ -176,6 +177,13 @@ def _grow(config) -> dict:
     return {state: {field: factor} for state, (field, factor) in rules.items() if factor > 1}
 
 
+@functools.cache
+def _requests() -> ThreadPoolExecutor:
+    # ponytail: one pool for every workspace of the process. In process mode its threads only
+    # wait on the pipe; inline they do the reading, at most this many at once.
+    return ThreadPoolExecutor(8, thread_name_prefix="ms_flow-request")
+
+
 def hosted(lazy: bool = False, settings: bool = False):
     """A method that the engine's process runs when the engine has a process of its own (see
     `Workspace(engine_host=...)`). `lazy`: one that never builds the engine, run here while there
@@ -252,6 +260,26 @@ class WorkspaceJobApiMixin:
         process before this one left unfinished as interrupted, so the app sees it at once."""
         self.open_project(project_id, touch_master=False)
         self._project_flow()
+
+    @property
+    def engine_host(self) -> str:
+        """Where the engine runs: `process` or `inline` (see `Workspace`)."""
+        return self._host
+
+    def request(self, fn, /, *args, **kwargs) -> Future:
+        """Run `fn(workspace, *args, **kwargs)` where the engine runs, and return its `Future`.
+
+        For what the app reads of the active project: with the engine in a process of its own
+        the reading happens there, off this process's GIL, and only the value comes back. That
+        value should be small (a count, a page). What is big stays there, in what `fn`'s module
+        keeps. `fn` travels by name, as a job does: it has to be importable. Its arguments and
+        value travel by pickle. Inline, `fn` runs on a thread of this process.
+        """
+        return _requests().submit(self._request, fn, args, kwargs)
+
+    @hosted()
+    def _request(self, fn, args, kwargs):
+        return fn(self, *args, **kwargs)
 
     def _engine_gone(self, proxy) -> None:
         if not proxy.closed:

@@ -3,6 +3,7 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -220,5 +221,36 @@ def test_provenance_and_after_cross_to_the_app(tmp_path, monkeypatch):
         assert ms.provenance(key)["usage"]["ran_on"]["host"]
         live = ms.engine.status(second)
         assert getattr(live, "after", None) == (ms.engine.status(first).key,), (live, snaps)
+    finally:
+        ms.shutdown()
+
+
+def _whose(workspace, add=0):
+    """A request: where it ran and which project it saw."""
+    if add < 0:
+        raise ValueError("negative")
+    return os.getpid(), Path(workspace.project_db.db_path).parent.name, add + 1
+
+
+def test_a_request_reads_in_the_engine_process_and_returns_its_value(tmp_path, monkeypatch):
+    ms = _workspace(tmp_path, monkeypatch)
+    try:
+        pid, project, value = ms.request(_whose, add=41).result(60)
+        assert (project, value) == ("one", 42)
+        assert pid == ms.engine.process.pid != os.getpid()
+        with pytest.raises(ValueError, match="negative"):
+            ms.request(_whose, add=-1).result(60)
+    finally:
+        ms.shutdown()
+
+
+def test_an_inline_request_runs_on_a_thread_of_this_process(tmp_path, monkeypatch):
+    from ms_flow.main import Workspace
+
+    monkeypatch.setenv("MOLSUITE_HOME", str(tmp_path / "home"))
+    ms = Workspace(app_id="hosted", engine_host="inline")
+    ms.create_or_open_project(name="one", folder=tmp_path / "one", description="", activate=True)
+    try:
+        assert ms.request(_whose).result(60) == (os.getpid(), "one", 1)
     finally:
         ms.shutdown()
