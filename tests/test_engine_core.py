@@ -165,6 +165,24 @@ def test_results_errors_and_terminal_state(monkeypatch):
             engine.status(job)
 
 
+def test_cancel_keeping_dependents_lets_them_run():
+    with Engine(cpus=2, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(2))
+        long = engine.submit("thread", _sleep, [5.0] * 4)
+        other = engine.submit("thread", _boom_on_3, [1])
+        kept = engine.submit("thread", _boom_on_3, [1], after=[long, other])
+        dropped = engine.submit("thread", _boom_on_3, [1], after=[long])
+        engine.cancel(dropped, keep_dependents=True)  # waits for nothing of its own: only it ends
+        engine.cancel(long, keep_dependents=True)
+        assert engine.wait(kept, 30).status == "completed"  # after `other`, not failed with `long`
+        assert engine.status(long).status == "canceled" and engine.status(dropped).status == "canceled"
+        # the default still fails the jobs that wait for the canceled one
+        first = engine.submit("thread", _sleep, [5.0])
+        after = engine.submit("thread", _boom_on_3, [1], after=[first])
+        engine.cancel(first)
+        assert engine.wait(after, 30).status == "failed"
+
+
 def test_failing_source_and_failing_callback():
     def source():
         yield 1

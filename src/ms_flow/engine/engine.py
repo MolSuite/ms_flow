@@ -757,11 +757,15 @@ class Engine:
         job.finished.wait(timeout)
         return job.snapshot()
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: int, *, keep_dependents: bool = False) -> None:
         """Cancel the job. One whose source follows work on another machine (`stop_there`, a
         campaign) runs on, `canceling`, until that work is stopped there; canceled again
-        meanwhile, it is canceled at once and what is there is left as it is."""
+        meanwhile, it is canceled at once and what is there is left as it is.
+        `keep_dependents`: the jobs that wait for it stop waiting for it and go on with what it
+        delivered (they start once the others they wait for end); else they fail with it."""
         job = self._jobs.get(job_id)
+        if keep_dependents and job is not None:
+            self._events.put((self._on_release, job))  # queued first: handled before the stop
         stop = getattr(job.far, "stop_there", None) if job is not None and job.far is not job.slot.impl else None
         if stop is not None and not job.canceling and job.status in (RUNNING, WAITING):
             job.canceling = True
@@ -856,6 +860,12 @@ class Engine:
             self._on_dependency_end(job)
         else:
             self._start(job)
+
+    def _on_release(self, job: _Job) -> None:
+        """The jobs waiting for `job` no longer wait for it."""
+        for other in [j for j in self._waiting if job in j.after]:
+            other.after = [dep for dep in other.after if dep is not job]
+            self._on_dependency_end(other)
 
     def _on_dependency_end(self, job: _Job) -> None:
         """Start a waiting job once every job before it ended well; fail it if one did not."""
