@@ -68,3 +68,22 @@ def test_folder_and_version(db, tmp_path):
     assert (tmp_path / "molecules/state/flags").is_dir() and len(t.version()) == 1
     t.delete([1])
     assert len(t.version()) == 2
+
+
+def test_a_read_holds_one_run_file_open_however_many_runs(db):
+    """A busy project collects runs faster than it repacks them: reading (and repacking) must not
+    hold a file per run, or the OS limit on open files (often 1024) fails every reader."""
+    import os
+    import resource
+
+    t = GroupedTable(db, "mols", GROUPS, span=8)
+    for i in range(120):  # every run touches the same shard
+        t.write("state", {"id": [1], "status": [f"v{i}"]})
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 60, hard))
+    try:
+        assert t.read(["status"]).to_pylist() == [{"id": 1, "status": "v119"}]
+        assert t.repack(["state"]) == ["state"]
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert len(t.runs("state")) == 1 and t.read(["status"])["status"].to_pylist() == ["v119"]

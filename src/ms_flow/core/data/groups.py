@@ -237,25 +237,37 @@ class GroupedTable:
 
     # -- reads ---------------------------------------------------------------------------------
 
-    def _column(self, runs: list[_Run], k: int, name: str, readers: dict):
-        """Column ``name`` over shard ``k``: (sorted keys, values), the latest run naming it per key."""
-        keys, values = [], []
-        for run in runs:
-            if name in run.columns and k in run.shards:
-                if run.id not in readers:
-                    readers[run.id] = pa.ipc.open_file(pa.memory_map(str(run.path)))
-                batch = readers[run.id].get_batch(run.shards[k])
-                keys.append(batch.column(KEY).to_numpy())
-                values.append(batch.column(name))
-        if not keys:
-            return np.zeros(0, np.int64), None
-        if len(keys) == 1:
-            return keys[0], values[0]
-        keys, values = np.concatenate(keys), pa.concat_arrays(values)
-        order = np.argsort(keys, kind="stable")  # runs oldest first: the last of each key is the newest
-        keys = keys[order]
-        last = np.append(keys[1:] != keys[:-1], True)
-        return keys[last], values.take(pa.array(order[last]))
+    def _shard(self, runs: Mapping[str, list[_Run]], k: int, names: Sequence[str]) -> dict[str, tuple]:
+        """Columns ``names`` over shard ``k``: ``{name: (sorted keys, values)}``, the latest run naming
+        each column per key (values None when no run has it). Each run is opened, its batch for
+        shard ``k`` copied, and closed: one file open at a time, however many runs a table has (the
+        OS caps open files, often at 1024, and a busy project collects thousands of runs before a
+        repack)."""
+        parts: dict[str, tuple[list, list]] = {name: ([], []) for name in names}
+        for group in dict.fromkeys(self.group_of[name] for name in names):
+            for run in runs[group]:
+                wanted = [name for name in names if self.group_of[name] == group and name in run.columns]
+                if not wanted or k not in run.shards:
+                    continue
+                with pa.OSFile(str(run.path), "rb") as source:
+                    batch = pa.ipc.open_file(source).get_batch(run.shards[k])
+                keys = batch.column(KEY).to_numpy()
+                for name in wanted:
+                    parts[name][0].append(keys)
+                    parts[name][1].append(batch.column(name))
+        out = {}
+        for name, (keys, values) in parts.items():
+            if not keys:
+                out[name] = (np.zeros(0, np.int64), None)
+            elif len(keys) == 1:
+                out[name] = (keys[0], values[0])
+            else:
+                keys, values = np.concatenate(keys), pa.concat_arrays(values)
+                order = np.argsort(keys, kind="stable")  # runs oldest first: the last of each key is the newest
+                keys = keys[order]
+                last = np.append(keys[1:] != keys[:-1], True)
+                out[name] = (keys[last], values.take(pa.array(order[last])))
+        return out
 
     def batches(self, columns: Sequence[str] | None = None, *, ids: IdSet | None = None,
                 deleted: bool = False) -> Iterator[pa.Table]:
@@ -276,14 +288,14 @@ class GroupedTable:
             present = present & ids
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
         shards = sorted({k for group in groups for run in runs[group] for k in run.shards})
-        readers: dict = {}
         for k in shards:
             rows = present.ids(k * self.span, (k + 1) * self.span)
             if not len(rows):
                 continue
             arrays = [pa.array(rows, pa.int64())]
+            shard = self._shard(runs, k, columns)
             for name in columns:
-                keys, values = self._column(runs[self.group_of[name]], k, name, readers)
+                keys, values = shard[name]
                 if values is None:
                     arrays.append(pa.nulls(len(rows), schema.field(name).type))
                     continue
