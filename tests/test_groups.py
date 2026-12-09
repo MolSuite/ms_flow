@@ -1,4 +1,7 @@
+from pathlib import Path
+
 import pyarrow as pa
+import pyarrow.compute  # noqa: F401  (pa.compute in the old-layout test)
 import pytest
 
 from ms_flow.core.data.groups import GroupedTable, compare
@@ -44,7 +47,7 @@ def test_groups_merge_latest_wins_and_repack(db):
         t.write("flags", {"id": [10], "pains": [True]})
     before = rows(t.read())
     assert sorted(t.repack()) == ["flags", "state"]
-    assert [len(t.runs(g)) for g in GROUPS] == [1, 1] and not t.deleted()
+    assert [t.deltas(g) for g in GROUPS] == [0, 0] and not t.deleted()
     assert rows(t.read()) == before and t.presence("state") == IdSet.from_ids([i for i in range(20) if i not in (9, 10)])
     assert t.repack() == []  # nothing left to fold
     t.write("flags", {"id": [10], "pains": [True]})  # purged: the id may come back
@@ -63,11 +66,59 @@ def test_protocol_compare(db):
 
 def test_folder_and_version(db, tmp_path):
     t = GroupedTable(db, "mols", GROUPS, folder="molecules/state")
-    assert t.version() == ()
+    v0 = t.version()
     t.write("flags", {"id": [1], "pains": [True]})
-    assert (tmp_path / "molecules/state/flags").is_dir() and len(t.version()) == 1
+    v1 = t.version()
+    assert (tmp_path / "molecules/state/flags").is_dir() and v1 != v0
     t.delete([1])
-    assert len(t.version()) == 2
+    assert t.version() != v1
+
+
+def test_writes_append_to_a_few_big_files(db, tmp_path):
+    """Strata writes add to the open container: a thousand writes are not a thousand files."""
+    t = GroupedTable(db, "mols", GROUPS, folder="molecules/state")
+    for i in range(300):
+        t.write("state", {"id": [i % 50], "status": [f"v{i}"]})
+    files = [p for p in (tmp_path / "molecules/state").rglob("*") if p.is_file()]
+    assert len(files) <= 4, files
+    assert t.read(["status"])["status"].to_pylist()[49] == "v299" and t.deltas("state") == 299
+    assert t.repack(["state"]) == ["state"] and t.deltas("state") == 0
+
+
+def test_written_since_names_the_ids_of_appended_writes(db):
+    t = GroupedTable(db, "mols", GROUPS, span=8)
+    t.write("state", {"id": [1, 2], "status": ["a", "b"]})
+    before = t.version()
+    t.write("flags", {"id": [5], "pains": [True]})
+    t.write("state", {"id": [20], "score": [1.0]})
+    assert t.written_since(before, ["pains"]) == IdSet.from_ids([5])
+    assert t.written_since(before, ["status", "score"]) == IdSet.from_ids([20])
+    t.delete([1])
+    assert t.written_since(before, ["pains"]) is None  # not only appends since
+
+
+def test_a_table_written_a_file_per_write_is_read_and_folded(db, tmp_path):
+    """The old layout (a file per write, artifacts) is read as older than any shard, and repack
+    folds it into the containers."""
+    from ms_flow.artifacts import ArtifactRegistry
+
+    t = GroupedTable(db, "mols", GROUPS, span=8)
+    for i, (ids, status) in enumerate([([1, 2, 9], ["a", "b", "c"]), ([2], ["b2"])]):
+        rel = Path("tables/mols/state") / f"old{i}.arrow"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        table = pa.table({"id": pa.array(ids, pa.int64()), "status": pa.array(status)})
+        shards = sorted({k // 8 for k in ids})
+        with pa.ipc.new_file(str(tmp_path / rel), table.schema) as writer:
+            for k in shards:
+                writer.write_table(table.filter(pa.compute.equal(pa.compute.divide(table["id"], 8), k)))
+        IdSet.from_ids(ids).write(tmp_path / rel.with_suffix(".ids.arrow"))
+        ArtifactRegistry(db).register(entity_kind="grouped_table", artifact_kind="mols:state", path=str(rel),
+                                      format="arrow", status="active",
+                                      metadata={"columns": ["status"], "shards": shards, "n": len(ids)})
+    t.write("state", {"id": [9], "status": ["new"]})
+    assert rows(t.read(["status"])) == {1: ("a",), 2: ("b2",), 9: ("new",)}
+    assert t.repack(["state"]) == ["state"] and t.runs("state") == [] and t.deltas("state") == 0
+    assert rows(t.read(["status"])) == {1: ("a",), 2: ("b2",), 9: ("new",)}
 
 
 def test_a_read_holds_one_run_file_open_however_many_runs(db):
@@ -86,4 +137,4 @@ def test_a_read_holds_one_run_file_open_however_many_runs(db):
         assert t.repack(["state"]) == ["state"]
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-    assert len(t.runs("state")) == 1 and t.read(["status"])["status"].to_pylist() == ["v119"]
+    assert t.deltas("state") == 0 and t.read(["status"])["status"].to_pylist() == ["v119"]

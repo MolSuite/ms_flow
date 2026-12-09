@@ -1,16 +1,20 @@
 """Keyed tables made of column groups: the columns written together are stored together.
 
-A table is keyed by a non-negative integer ``id``. Its columns are split into declared groups. A
-group is a list of runs: each write is one Arrow IPC file holding the key and only the columns it
-names, sorted by key and registered as an ``ms_artifacts`` row. Every run splits its rows on the
-same id ranges (``span`` ids per shard), so shard k of any two groups covers the same ids. A read
-of several groups merges them shard by shard over sorted keys, with no hash join and with memory
-bounded by one shard.
+A table is keyed by a non-negative integer ``id``. Its columns are split into declared groups. Each
+group is a Strata collection: a write appends its rows to the group's open container, one shard
+per id range (``span`` ids per shard, the same ranges in every group), with the shard number and
+the columns it names in the shard's meta. A write adds to a few big files and never makes one of
+its own. A read of several groups merges them shard by shard over sorted keys, with no hash join,
+with memory bounded by one shard and one file open at a time.
 
-The latest write wins per id and per column: a run that does not name a column leaves that column
-as it was. Each group keeps one presence `IdSet` per run, so "which ids lack this group" reads no
-rows. Deleted ids form a tombstone set: reads hide them, and `repack` purges them while it folds
-each group's runs into one. Writing an id that is still tombstoned is an error (it would stay hidden).
+The latest write wins per id and per column: a write that does not name a column leaves that
+column as it was. Which ids a group holds is the union of its shards' keys, read once and then
+only for the shards appended since. Deleted ids are rows of a tombstone collection: reads hide
+them, and `repack` purges them while it folds each group into a new version of one shard per
+range. Writing an id that is still tombstoned is an error (it would stay hidden).
+
+Tables written before this layout kept a file per write ("runs", registered as artifacts): they
+are still read, as older than any shard, and `repack` folds them in.
 
 Each group keeps a protocol, the app's JSON, which stays opaque here. `compare` says what changed
 between two protocols, so the app can warn that results may be recalculated.
@@ -18,24 +22,31 @@ between two protocols, so the app can warn that results may be recalculated.
 from __future__ import annotations
 
 import json
-import os
 import re
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
-from uuid import uuid4
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ms_flow.core.data import catalog, container
 from ms_flow.core.data.idset import IdSet
 
 KIND = "grouped_table"
+DOMAIN = "grouped"
 FOLDER = "tables"
 ACTIVE, INACTIVE = "active", "inactive"
 KEY = "id"
+DELETED = "#deleted"
 SPAN = 1 << 16  # ids per shard: shard k holds ids [k * span, (k + 1) * span)
+
+_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()  # (root, collection) -> (signature, entries, IdSet)
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 64
 
 
 def _root(project_db) -> Path:
@@ -63,12 +74,14 @@ def compare(old: Mapping[str, Any] | None, new: Mapping[str, Any] | None) -> dic
 @lru_cache(maxsize=64)
 def _union(paths: tuple[str, ...]) -> IdSet:
     out = IdSet()
-    for path in paths:  # files are never rewritten (uuid names): a cache by path is safe
+    for path in paths:  # legacy files are never rewritten (uuid names): a cache by path is safe
         out = out | IdSet.read(path)
     return out
 
 
 class _Run:
+    """A write of the old layout: one file per write, registered as an artifact."""
+
     __slots__ = ("id", "path", "columns", "shards")
 
     def __init__(self, row, root: Path):
@@ -80,6 +93,21 @@ class _Run:
     @property
     def ids_path(self) -> Path:
         return self.path.with_suffix(".ids.arrow")
+
+
+class _Entry:
+    """A shard of a group's containers: range ``k``, the columns it names (None: all)."""
+
+    __slots__ = ("path", "info", "row", "k", "columns")
+
+    def __init__(self, path, info, row):
+        meta = json.loads(row["meta"] or "{}")
+        self.path, self.info, self.row = path, info, row
+        self.k = int(meta.get("k", 0))
+        self.columns = None if meta.get("columns") is None else frozenset(meta["columns"])
+
+    def names(self, column: str) -> bool:
+        return self.columns is None or column in self.columns
 
 
 class GroupedTable:
@@ -106,32 +134,135 @@ class GroupedTable:
     def _kind(self, group: str, suffix: str = "") -> str:
         return f"{self.name}:{group}{suffix}"
 
+    def _collection(self, group: str) -> str:
+        return f"{self.name}:{group}"
+
     def _rows(self, artifact_kind: str):
         return sorted(_registry(self.db).find(entity_kind=KIND, artifact_kind=artifact_kind, status=ACTIVE),
                       key=lambda row: int(row.id))
-
-    def version(self) -> tuple[int, ...]:
-        """The table's active artifact ids: any write, delete, repack or protocol changes it."""
-        return tuple(sorted(int(row.id) for row in _registry(self.db).find(entity_kind=KIND, status=ACTIVE)
-                            if row.artifact_kind.startswith(f"{self.name}:")))
-
-    def runs(self, group: str) -> list[_Run]:
-        """The group's active runs, oldest first."""
-        self._check(group)
-        root = _root(self.db)
-        return [_Run(row, root) for row in self._rows(self._kind(group))]
 
     def _check(self, group: str) -> None:
         if group not in self.groups:
             raise KeyError(f"{self.name} has no group {group!r}")
 
+    def _schema(self, group: str) -> pa.Schema:
+        return pa.schema([pa.field(KEY, pa.int64())]) if group == DELETED else self.schema_of(group)
+
+    def _version(self, group: str, *, create: bool = False) -> int | None:
+        name = self._collection(group)
+        ver = catalog.active_version_id(self.db, name)
+        if ver is None and create:
+            catalog.ensure_collection(self.db, name, domain=DOMAIN, mode="strata",
+                                      directory=str(self.folder / group.lstrip("#")))
+            ver = catalog.create_version(self.db, collection=name, step="init")
+            catalog.activate_version(self.db, ver)
+        return ver
+
+    def _containers(self, group: str) -> tuple[int | None, tuple]:
+        """``(version, ((id, path, n_rows), ...))``: what the catalog committed for the group."""
+        ver = self._version(group)
+        if ver is None:
+            return None, ()
+        marks = ",".join("?" * len(catalog.LIVE))
+        with self.db.engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT id, path, n_rows FROM ms_containers"
+                f" WHERE role=? AND generation_id=? AND status IN ({marks}) ORDER BY id",
+                (self._collection(group), int(ver), *catalog.LIVE)).all()
+        return ver, tuple((int(i), str(path), int(n or 0)) for i, path, n in rows)
+
+    def _state(self, group: str) -> tuple[tuple, list[_Entry], IdSet]:
+        """``(signature, entries oldest first, ids they hold)``, kept per group and brought up to
+        date from the catalog: a container that only grew is read from where the cache stopped."""
+        from ms_flow.strata_layout import resolve_path
+
+        sig = self._containers(group)
+        key = (str(_root(self.db)), self._collection(group))
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit
+        before = {c[0]: c[2] for c in hit[0][1]} if hit is not None and hit[0][0] == sig[0] else None
+        grew = before is not None and set(before) <= {c[0] for c in sig[1]} and all(
+            before.get(c[0], 0) <= c[2] for c in sig[1])
+        entries, ids = (list(hit[1]), hit[2]) if grew else ([], IdSet())
+        for cid, path, n_rows in sig[1]:
+            first = before.get(cid, 0) if grew else 0
+            if first >= n_rows:
+                continue
+            path = resolve_path(self.db, path)
+            info, rows = container.read_index(path)
+            new = [_Entry(path, info, row) for row in rows[first:n_rows] if not row["retired"]]
+            if new:
+                keys = container.read_table(path, info, [e.row for e in new], [KEY])[KEY]
+                ids = ids | IdSet.from_ids(keys.to_numpy())
+            entries += new
+        out = (sig, entries, ids)
+        if self.db.publication is None:  # a catalog seen inside one may still roll back
+            with _CACHE_LOCK:
+                _CACHE[key] = out
+                _CACHE.move_to_end(key)
+                while len(_CACHE) > _CACHE_MAX:
+                    _CACHE.popitem(last=False)
+        return out
+
+    def runs(self, group: str) -> list[_Run]:
+        """The group's writes of the old layout (a file each), oldest first."""
+        self._check(group)
+        root = _root(self.db)
+        return [_Run(row, root) for row in self._rows(self._kind(group))]
+
+    def deltas(self, group: str) -> int:
+        """Writes kept apart since the last `repack`: shards beyond one per range, plus old-layout files."""
+        _, entries, _ = self._state(group)
+        return len(entries) - len({e.k for e in entries}) + len(self.runs(group))
+
+    def version(self) -> tuple:
+        """Changes with any write, delete, repack or protocol: comparable, not ordered."""
+        protocols = tuple(sorted(int(row.id) for row in _registry(self.db).find(entity_kind=KIND, status=ACTIVE)
+                                 if row.artifact_kind.startswith(f"{self.name}:")))
+        return (protocols, *(self._containers(group) for group in (*self.groups, DELETED)))
+
+    def written_since(self, version: tuple, columns: Sequence[str]) -> IdSet | None:
+        """The ids written to any of ``columns`` since ``version``, when everything since is
+        appended writes; None when anything else changed (a delete, a repack, a protocol)."""
+        now = self.version()
+        if now[0] != version[0] or len(now) != len(version) or now[-1] != version[-1]:
+            return None
+        out = IdSet()
+        for group, (old_ver, old), (new_ver, new) in zip(self.groups, version[1:-1], now[1:-1]):
+            if old_ver != new_ver and old:
+                return None
+            before = {cid: n for cid, _, n in old}
+            if any(before.get(cid, 0) > n for cid, _, n in new) or not set(before) <= {c[0] for c in new}:
+                return None
+            if not any(self.group_of.get(name) == group for name in columns) or old == new:
+                continue
+            for entry in self._appended(group, before):
+                if any(entry.names(name) for name in columns if self.group_of.get(name) == group):
+                    keys = container.read_table(entry.path, entry.info, [entry.row], [KEY])[KEY]
+                    out = out | IdSet.from_ids(keys.to_numpy())
+        return out
+
+    def _appended(self, group: str, before: Mapping[int, int]) -> list[_Entry]:
+        from ms_flow.strata_layout import resolve_path
+
+        out = []
+        for cid, path, n_rows in self._containers(group)[1]:
+            path = resolve_path(self.db, path)
+            info, rows = container.read_index(path)
+            out += [_Entry(path, info, row) for row in rows[before.get(cid, 0):n_rows] if not row["retired"]]
+        return out
+
     def presence(self, group: str) -> IdSet:
         """Every id the group holds a row for (deleted ones included until a repack)."""
-        return _union(tuple(str(run.ids_path) for run in self.runs(group)))
+        self._check(group)
+        return self._state(group)[2] | _union(tuple(str(run.ids_path) for run in self.runs(group)))
 
     def deleted(self) -> IdSet:
         root = _root(self.db)
-        return _union(tuple(str(root / row.path) for row in self._rows(self._kind("", "#deleted"))))
+        legacy = _union(tuple(str(root / row.path) for row in self._rows(self._kind("", "#deleted"))))
+        return self._state(DELETED)[2] | legacy
 
     def ids(self) -> IdSet:
         """Every live id: held by some group, not deleted."""
@@ -159,34 +290,30 @@ class GroupedTable:
 
     # -- writes --------------------------------------------------------------------------------
 
-    def _write_file(self, rel: Path, write) -> Path:
-        from ms_flow.core.data.container import _sync, _sync_dir
+    def _append(self, group: str, version_id: int, table: pa.Table, columns: Sequence[str] | None) -> None:
+        """``table`` (sorted, unique keys, the group's full schema) as one shard per id range."""
+        from ms_flow.core.data.overlays import append_entries
 
-        path = _root(self.db) / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{uuid4().hex}.tmp")
-        try:
-            with tmp.open("wb") as sink:
-                write(sink)
-                _sync(sink)
-            os.replace(tmp, path)
-            _sync_dir(path.parent)
-        finally:
-            tmp.unlink(missing_ok=True)
-        if active := self.db.publication:  # a rollback removes it
-            active.created.append(path)
-        return path
+        keys = table[KEY].to_numpy()
+        shard = keys // self.span
+        starts = np.flatnonzero(np.append(True, shard[1:] != shard[:-1]))
+        bounds = np.append(starts, len(keys))
+        schema = self._schema(group)
+        meta_columns = None if columns is None else sorted(columns)
+        entries = []
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            chunk = table.slice(int(a), int(b - a)).combine_chunks()
+            meta = json.dumps({"k": int(shard[a]), "columns": meta_columns})
+            entries.append(container.encode(schema, chunk.to_batches(), dict(
+                base_id=int(keys[a]), slot_count=int(b - a), n_records=int(b - a), meta=meta,
+                stat_min=float(keys[a]), stat_max=float(keys[b - 1]))))
+        folder = _root(self.db) / self.folder / group.lstrip("#") / f"v{int(version_id)}"
+        folder.mkdir(parents=True, exist_ok=True)
+        append_entries(self.db, folder, version_id, self._collection(group), schema, entries)
 
-    def _register_run(self, group: str, rel: Path, columns, shards, ids: IdSet, *, producer_job_id="") -> int:
-        self._write_file(rel.with_suffix(".ids.arrow"), lambda sink: _write_ipc(sink, ids.to_table()))
-        return int(_registry(self.db).register(
-            entity_kind=KIND, artifact_kind=self._kind(group), path=str(rel), format="arrow", status=ACTIVE,
-            producer_job_id=producer_job_id,
-            metadata={"columns": list(columns), "shards": [int(k) for k in shards], "n": len(ids)}).id)
-
-    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, producer_job_id: str = "") -> int | None:
-        """One run of ``group``: the key and any of its columns (the others keep their values). A
-        key given twice keeps its last row. Returns the run's id, None when ``table`` is empty."""
+    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, producer_job_id: str = "") -> int:
+        """Append ``table`` to ``group``: the key and any of its columns (the others keep their
+        values). A key given twice keeps its last row. Returns the rows written."""
         self._check(group)
         schema = self.groups[group]
         table = table if isinstance(table, pa.Table) else pa.table(dict(table))
@@ -194,9 +321,11 @@ class GroupedTable:
         if unknown := set(columns) - set(schema.names):
             raise ValueError(f"{sorted(unknown)} are not columns of {self.name}:{group}")
         if not table.num_rows:
-            return None
+            return 0
+        n = table.num_rows
         table = pa.table({KEY: table[KEY].cast(pa.int64()),
-                          **{name: table[name].cast(schema.field(name).type) for name in columns}})
+                          **{field.name: table[field.name].cast(field.type) if field.name in columns
+                             else pa.nulls(n, field.type) for field in schema}})
         table = table.take(pc.sort_indices(table[KEY]))  # stable: the last of equal keys stays last
         keys = table[KEY].to_numpy()
         if keys[0] < 0:
@@ -204,57 +333,48 @@ class GroupedTable:
         last = np.append(keys[1:] != keys[:-1], True)
         if not last.all():
             table, keys = table.filter(pa.array(last)), keys[last]
-        ids = IdSet.from_ids(keys)
-        if (dead := self.deleted()) and len(ids & dead):
+        if (dead := self.deleted()) and len(IdSet.from_ids(keys) & dead):
             raise ValueError("ids are not reused: some of these were deleted")
-        shard = keys // self.span
-        starts = np.flatnonzero(np.append(True, shard[1:] != shard[:-1]))
-        bounds = np.append(starts, len(keys))
-        out = pa.schema([pa.field(KEY, pa.int64()), *(schema.field(name) for name in columns)])
-
-        def write_batches(sink):
-            with pa.ipc.new_file(sink, out, options=_options()) as writer:
-                for a, b in zip(bounds[:-1], bounds[1:]):
-                    writer.write_table(table.slice(int(a), int(b - a)).combine_chunks(), max_chunksize=1 << 30)
-
-        rel = self.folder / group / f"{uuid4().hex}.arrow"
         with self.db.publish():
-            self._write_file(rel, write_batches)
-            return self._register_run(group, rel, columns, shard[starts], ids, producer_job_id=producer_job_id)
+            version_id = self._version(group, create=True)
+            self._append(group, version_id, table, None if set(columns) == set(schema.names) else columns)
+        return table.num_rows
 
     def delete(self, ids, *, producer_job_id: str = "") -> int:
         """Delete ``ids`` from every group: hidden now, purged by the next `repack`. How many."""
         ids = ids if isinstance(ids, IdSet) else IdSet.from_ids(np.asarray(list(ids), dtype=np.int64))
         if not ids:
             return 0
-        rel = self.folder / "deleted" / f"{uuid4().hex}.arrow"
         with self.db.publish():
-            self._write_file(rel, lambda sink: _write_ipc(sink, ids.to_table()))
-            _registry(self.db).register(entity_kind=KIND, artifact_kind=self._kind("", "#deleted"), path=str(rel),
-                                        format="arrow", status=ACTIVE, producer_job_id=producer_job_id,
-                                        metadata={"n": len(ids)})
+            self._append(DELETED, self._version(DELETED, create=True), pa.table({KEY: pa.array(ids.ids())}), None)
         return len(ids)
 
     # -- reads ---------------------------------------------------------------------------------
 
-    def _shard(self, runs: Mapping[str, list[_Run]], k: int, names: Sequence[str]) -> dict[str, tuple]:
-        """Columns ``names`` over shard ``k``: ``{name: (sorted keys, values)}``, the latest run naming
-        each column per key (values None when no run has it). Each run is opened, its batch for
-        shard ``k`` copied, and closed: one file open at a time, however many runs a table has (the
-        OS caps open files, often at 1024, and a busy project collects thousands of runs before a
-        repack)."""
+    def _shard(self, sources: Mapping[str, tuple[list[_Run], list[_Entry]]], k: int,
+               names: Sequence[str]) -> dict[str, tuple]:
+        """Columns ``names`` over shard ``k``: ``{name: (sorted keys, values)}``, the latest write
+        naming each column per key (values None when none does). One file open at a time."""
         parts: dict[str, tuple[list, list]] = {name: ([], []) for name in names}
+
+        def add(batch, wanted):
+            keys = batch.column(KEY).to_numpy() if isinstance(batch, pa.RecordBatch) else batch[KEY].to_numpy()
+            for name in wanted:
+                parts[name][0].append(keys)
+                parts[name][1].append(batch.column(name) if isinstance(batch, pa.RecordBatch)
+                                      else batch[name].combine_chunks())
+
         for group in dict.fromkeys(self.group_of[name] for name in names):
-            for run in runs[group]:
-                wanted = [name for name in names if self.group_of[name] == group and name in run.columns]
-                if not wanted or k not in run.shards:
-                    continue
-                with pa.OSFile(str(run.path), "rb") as source:
-                    batch = pa.ipc.open_file(source).get_batch(run.shards[k])
-                keys = batch.column(KEY).to_numpy()
-                for name in wanted:
-                    parts[name][0].append(keys)
-                    parts[name][1].append(batch.column(name))
+            mine = [name for name in names if self.group_of[name] == group]
+            runs, entries = sources[group]
+            for run in runs:  # old layout first: it is older than any shard
+                wanted = [name for name in mine if name in run.columns]
+                if wanted and k in run.shards:
+                    with pa.OSFile(str(run.path), "rb") as source:
+                        add(pa.ipc.open_file(source).get_batch(run.shards[k]), wanted)
+            for entry in entries:
+                if entry.k == k and (wanted := [name for name in mine if entry.names(name)]):
+                    add(container.read_table(entry.path, entry.info, [entry.row], [KEY, *wanted]), wanted)
         out = {}
         for name, (keys, values) in parts.items():
             if not keys:
@@ -263,7 +383,7 @@ class GroupedTable:
                 out[name] = (keys[0], values[0])
             else:
                 keys, values = np.concatenate(keys), pa.concat_arrays(values)
-                order = np.argsort(keys, kind="stable")  # runs oldest first: the last of each key is the newest
+                order = np.argsort(keys, kind="stable")  # oldest first: the last of each key is the newest
                 keys = keys[order]
                 last = np.append(keys[1:] != keys[:-1], True)
                 out[name] = (keys[last], values.take(pa.array(order[last])))
@@ -278,7 +398,7 @@ class GroupedTable:
         if unknown := [name for name in columns if name not in self.group_of]:
             raise ValueError(f"{unknown} are not columns of {self.name}")
         groups = list(dict.fromkeys(self.group_of[name] for name in columns)) or list(self.groups)
-        runs = {group: self.runs(group) for group in groups}
+        sources = {group: (self.runs(group), self._state(group)[1]) for group in groups}
         present = IdSet()
         for group in groups:
             present = present | self.presence(group)
@@ -287,13 +407,14 @@ class GroupedTable:
         if ids is not None:
             present = present & ids
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
-        shards = sorted({k for group in groups for run in runs[group] for k in run.shards})
+        shards = sorted({e.k for _, entries in sources.values() for e in entries}
+                        | {k for runs, _ in sources.values() for run in runs for k in run.shards})
         for k in shards:
             rows = present.ids(k * self.span, (k + 1) * self.span)
             if not len(rows):
                 continue
             arrays = [pa.array(rows, pa.int64())]
-            shard = self._shard(runs, k, columns)
+            shard = self._shard(sources, k, columns)
             for name in columns:
                 keys, values = shard[name]
                 if values is None:
@@ -316,35 +437,29 @@ class GroupedTable:
     # -- repack --------------------------------------------------------------------------------
 
     def repack(self, groups: Sequence[str] | None = None) -> list[str]:
-        """Fold each group's runs into one, without the deleted ids, a shard at a time. When every
-        group is repacked the tombstones go too. Returns the groups rewritten."""
+        """Fold each group into a new version of one shard per id range, without the deleted ids,
+        a shard at a time. When every group is repacked the tombstones go too. Returns the groups
+        rewritten."""
         groups = list(self.groups) if groups is None else list(groups)
         dead = self.deleted()
         done = []
         with self.db.publish():
             for group in groups:
-                runs = self.runs(group)
-                if not runs or (len(runs) == 1 and not len(self.presence(group) & dead)
-                                and set(runs[0].columns) == set(self.groups[group].names)):
+                if not self.deltas(group) and not len(self.presence(group) & dead):
                     continue
                 columns = self.groups[group].names
-                rel = self.folder / group / f"{uuid4().hex}.arrow"
-                shards = []
-
-                def write_batches(sink, group=group, columns=columns):
-                    with pa.ipc.new_file(sink, self.schema_of(group), options=_options()) as writer:
-                        for table in self.batches(columns):  # bounded: one shard at a time
-                            shards.append(int(table[KEY][0].as_py()) // self.span)
-                            writer.write_table(table, max_chunksize=1 << 30)
-
-                self._write_file(rel, write_batches)
-                self._register_run(group, rel, columns, shards, self.presence(group) - dead)
+                new = catalog.create_version(self.db, collection=self._collection(group), step="repack")
+                for table in self.batches(columns):  # bounded: one shard at a time
+                    self._append(group, new, table, None)
                 registry = _registry(self.db)
-                for run in runs:
+                for run in self.runs(group):
                     registry.update_artifact(run.id, status=INACTIVE)
                     self.db.publication.retired.extend((run.path, run.ids_path))
+                catalog.activate_version(self.db, new)
                 done.append(group)
-            if set(groups) >= set(self.groups):
+            if set(groups) >= set(self.groups) and dead:
+                catalog.activate_version(self.db, catalog.create_version(
+                    self.db, collection=self._collection(DELETED), step="repack"))
                 root = _root(self.db)
                 for row in self._rows(self._kind("", "#deleted")):
                     _registry(self.db).update_artifact(int(row.id), status=INACTIVE)
@@ -354,17 +469,6 @@ class GroupedTable:
     def schema_of(self, group: str) -> pa.Schema:
         self._check(group)
         return pa.schema([pa.field(KEY, pa.int64()), *self.groups[group]])
-
-
-def _options():
-    from ms_flow.core.data.container import _write_options
-
-    return _write_options()
-
-
-def _write_ipc(sink, table: pa.Table) -> None:
-    with pa.ipc.new_file(sink, table.schema, options=_options()) as writer:
-        writer.write_table(table)
 
 
 __all__ = ["GroupedTable", "compare"]

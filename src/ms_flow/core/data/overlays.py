@@ -296,6 +296,34 @@ def _remember(key: tuple[str, str], sig: tuple, table: pa.Table) -> None:
             total -= gone.nbytes
 
 
+def append_entries(project_db, folder: Path, version_id: int, role: str, schema: pa.Schema, entries, *,
+                   role_mask: int = 0) -> None:
+    """Append encoded shards (`container.encode`) to the open container of ``(version_id, role)`` in
+    ``folder``, inside the caller's publication: a write adds to a few big files, never a file of
+    its own, and a rollback takes the tail back."""
+    if not entries:
+        return
+    tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
+    try:
+        container.Appender.create(part_path, schema, durable=False).commit(entries)
+        with catalog.ContainerWriter(project_db, folder, generation_id=version_id, role=role,
+                                     append_in_publication=True) as writer:
+            receipt = catalog.file_row(part_path, role=role, generation_id=version_id, part=uuid4().hex)
+            for res in writer.commit_parts([receipt]):
+                if res.get("error"):
+                    raise RuntimeError(res["error"])
+                if role_mask and res.get("shards"):
+                    cids = {catalog.split_shard_id(s)[0] for s in res["shards"]}
+                    catalog.or_container_role_mask(project_db, cids, role_mask)
+    finally:
+        for p in (part_path, container.index_path(part_path)):
+            p.unlink(missing_ok=True)
+        with suppress(OSError):
+            tmp_dir.rmdir()
+
+
 class DeltaCollection:
     """Append-only keyed Strata collection for high-volume mutable annotations/records
     (e.g. annotations, predictions, scores, targets).
@@ -374,41 +402,15 @@ class DeltaCollection:
     def _append_table(self, table: pa.Table, *, version_id: int, role_mask: int = 0) -> int:
         if table.num_rows == 0:
             return 0
-        folder = self._folder(version_id)
-        tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
-        try:
-            appender = container.Appender.create(part_path, self.storage_schema, durable=False)
-            entries = []
-            offset = 0
-            for start in range(0, table.num_rows, self.records_per_shard):
-                chunk = table.slice(start, self.records_per_shard)
-                entries.append(
-                    container.encode(
-                        self.storage_schema,
-                        chunk.to_batches(),
-                        dict(base_id=offset, slot_count=chunk.num_rows, n_records=chunk.num_rows,
-                             **self._zone(chunk)),
-                    )
-                )
-                offset += chunk.num_rows
-            appender.commit(entries)
-            with catalog.ContainerWriter(self.db, folder, generation_id=version_id, role=self.name,
-                                        append_in_publication=True) as writer:
-                receipt = catalog.file_row(part_path, role=self.name, generation_id=version_id, part=uuid4().hex)
-                results = writer.commit_parts([receipt])
-                for res in results:
-                    if res.get("error"):
-                        raise RuntimeError(res["error"])
-                    if role_mask and res.get("shards"):
-                        cids = {catalog.split_shard_id(s)[0] for s in res["shards"]}
-                        catalog.or_container_role_mask(self.db, cids, role_mask)
-        finally:
-            for p in (part_path, container.index_path(part_path)):
-                p.unlink(missing_ok=True)
-            with suppress(OSError):
-                tmp_dir.rmdir()
+        entries = []
+        offset = 0
+        for start in range(0, table.num_rows, self.records_per_shard):
+            chunk = table.slice(start, self.records_per_shard)
+            entries.append(container.encode(self.storage_schema, chunk.to_batches(), dict(
+                base_id=offset, slot_count=chunk.num_rows, n_records=chunk.num_rows, **self._zone(chunk))))
+            offset += chunk.num_rows
+        append_entries(self.db, self._folder(version_id), version_id, self.name, self.storage_schema, entries,
+                       role_mask=role_mask)
         return table.num_rows
 
     def _coerce_user_table(self, rows: Sequence[Mapping[str, Any]] | pa.Table) -> pa.Table:
