@@ -98,16 +98,22 @@ class _Run:
 class _Entry:
     """A shard of a group's containers: range ``k``, the columns it names (None: all)."""
 
-    __slots__ = ("path", "info", "row", "k", "columns")
+    __slots__ = ("path", "info", "row", "k", "columns", "lo", "hi")
 
     def __init__(self, path, info, row):
         meta = json.loads(row["meta"] or "{}")
         self.path, self.info, self.row = path, info, row
         self.k = int(meta.get("k", 0))
         self.columns = None if meta.get("columns") is None else frozenset(meta["columns"])
+        self.lo = -np.inf if row.get("stat_min") is None else row["stat_min"]  # its first and last key
+        self.hi = np.inf if row.get("stat_max") is None else row["stat_max"]
 
     def names(self, column: str) -> bool:
         return self.columns is None or column in self.columns
+
+    def holds(self, k: int, lo, hi) -> bool:
+        """Whether it may hold keys of shard ``k`` in ``[lo, hi]``."""
+        return self.k == k and self.lo <= hi and self.hi >= lo
 
 
 class GroupedTable:
@@ -352,9 +358,10 @@ class GroupedTable:
     # -- reads ---------------------------------------------------------------------------------
 
     def _shard(self, sources: Mapping[str, tuple[list[_Run], list[_Entry]]], k: int,
-               names: Sequence[str]) -> dict[str, tuple]:
+               names: Sequence[str], lo=-np.inf, hi=np.inf) -> dict[str, tuple]:
         """Columns ``names`` over shard ``k``: ``{name: (sorted keys, values)}``, the latest write
-        naming each column per key (values None when none does). One file open at a time."""
+        naming each column per key (values None when none does), skipping the entries with no key
+        in ``[lo, hi]``. One file open at a time."""
         parts: dict[str, tuple[list, list]] = {name: ([], []) for name in names}
 
         def add(batch, wanted):
@@ -373,7 +380,7 @@ class GroupedTable:
                     with pa.OSFile(str(run.path), "rb") as source:
                         add(pa.ipc.open_file(source).get_batch(run.shards[k]), wanted)
             for entry in entries:
-                if entry.k == k and (wanted := [name for name in mine if entry.names(name)]):
+                if entry.holds(k, lo, hi) and (wanted := [name for name in mine if entry.names(name)]):
                     add(container.read_table(entry.path, entry.info, [entry.row], [KEY, *wanted]), wanted)
         out = {}
         for name, (keys, values) in parts.items():
@@ -414,7 +421,7 @@ class GroupedTable:
             if not len(rows):
                 continue
             arrays = [pa.array(rows, pa.int64())]
-            shard = self._shard(sources, k, columns)
+            shard = self._shard(sources, k, columns, rows[0], rows[-1])
             for name in columns:
                 keys, values = shard[name]
                 if values is None:
@@ -433,6 +440,28 @@ class GroupedTable:
             return pa.concat_tables(tables)
         names = self.schema.names[1:] if columns is None else [name for name in columns if name != KEY]
         return pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in names)]).empty_table()
+
+    def places(self, column: str, ids: IdSet) -> dict[int, tuple[str, int, int]]:
+        """Where the latest write naming ``column`` keeps each of ``ids``: ``{id: (container path,
+        shard, row)}``, all `read_places` needs, from that file or a copy of it elsewhere, with no
+        catalog. The value there may be null (a write that cleared it); an id no write gave the
+        column, or deleted, has no place. Tables of the old layout must be repacked first."""
+        group = self.group_of[column]
+        if self.runs(group):
+            raise ValueError(f"{self.name}:{group} has writes of the old layout: repack it first")
+        ids = ids - self.deleted()
+        out: dict[int, tuple[str, int, int]] = {}
+        for entry in self._state(group)[1]:  # oldest first: a later write overwrites the place
+            if not entry.names(column):
+                continue
+            wanted = ids.ids(entry.k * self.span, (entry.k + 1) * self.span)
+            if not len(wanted) or not entry.holds(entry.k, wanted[0], wanted[-1]):
+                continue
+            keys = container.read_table(entry.path, entry.info, [entry.row], [KEY])[KEY].to_numpy()
+            rows = np.flatnonzero(np.isin(keys, wanted))
+            path, shard = str(entry.path), int(entry.row["shard"])
+            out.update((int(keys[r]), (path, shard, int(r))) for r in rows)
+        return out
 
     # -- repack --------------------------------------------------------------------------------
 
@@ -471,4 +500,20 @@ class GroupedTable:
         return pa.schema([pa.field(KEY, pa.int64()), *self.groups[group]])
 
 
-__all__ = ["GroupedTable", "compare"]
+def read_places(places: Mapping[int, tuple[str, int, int]], column: str) -> dict[int, Any]:
+    """``column``'s value by id, read straight from the containers of `GroupedTable.places` (a
+    path may be a copy's), with no project and no catalog. Each entry is read once."""
+    by_file: dict[str, dict[int, list]] = {}
+    for key, (path, shard, row) in places.items():
+        by_file.setdefault(str(path), {}).setdefault(int(shard), []).append((int(key), int(row)))
+    out: dict[int, Any] = {}
+    for path, shards in by_file.items():
+        info, index = container.read_index(Path(path))
+        by_shard = {int(row["shard"]): row for row in index}
+        for shard, items in shards.items():
+            values = container.read_table(Path(path), info, [by_shard[shard]], [column])[column]
+            out.update((key, values[row].as_py()) for key, row in items)
+    return out
+
+
+__all__ = ["GroupedTable", "compare", "read_places"]

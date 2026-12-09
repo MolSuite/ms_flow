@@ -138,3 +138,24 @@ def test_a_read_holds_one_run_file_open_however_many_runs(db):
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     assert t.deltas("state") == 0 and t.read(["status"])["status"].to_pylist() == ["v119"]
+
+
+def test_places_find_the_latest_bytes_and_reads_skip_entries_out_of_range(db, monkeypatch):
+    from ms_flow.core.data import container
+    from ms_flow.core.data.groups import read_places
+
+    t = GroupedTable(db, "preps", {"ok": [pa.field("ok", pa.bool_())],
+                                   "blob": [pa.field("blob", pa.large_binary())]}, span=8)
+    t.write("blob", {"id": [1, 2, 3, 12], "blob": [b"a1", b"a2", b"a3", b"a12"]})
+    t.write("blob", {"id": [2, 3], "blob": [b"b2", None]})  # newer bytes for 2, 3 cleared
+    t.write("blob", {"id": [5, 6], "blob": [b"c5", b"c6"]})
+    t.delete([12])
+    places = t.places("blob", IdSet.from_ids([1, 2, 3, 6, 7, 12]))
+    assert sorted(places) == [1, 2, 3, 6]  # 7: never written, 12: deleted
+    assert read_places(places, "blob") == {1: b"a1", 2: b"b2", 3: None, 6: b"c6"}
+
+    reads = []
+    real = container.read_table
+    monkeypatch.setattr(container, "read_table", lambda *a, **k: reads.append(a[2]) or real(*a, **k))
+    assert rows(t.read(["blob"], ids=IdSet.from_ids([5]))) == {5: (b"c5",)}
+    assert len(reads) == 1  # only the entry whose key range holds 5
