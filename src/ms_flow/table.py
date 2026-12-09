@@ -68,6 +68,10 @@ class Expr:
     def isin(self, values: Iterable[Any]) -> "Expr":
         return Expr("isin", self, tuple(values))
 
+    def starts_with(self, prefix: str) -> "Expr":
+        """Case-sensitive, on both sides (SQLite's LIKE is not)."""
+        return Expr("starts_with", self, str(prefix))
+
     # -- reading -------------------------------------------------------------------------------
 
     @property
@@ -90,6 +94,8 @@ class Expr:
             value = args[0].evaluate(batch)
             found = pc.is_in(value, value_set=pa.array(args[1], type=value.type))
             return pc.if_else(pc.is_valid(value), found, pa.scalar(None, pa.bool_()))  # null IN (...) is null
+        if op == "starts_with":
+            return pc.starts_with(args[0].evaluate(batch), pattern=args[1])
         if op == "coalesce":
             return pc.coalesce(*(a.evaluate(batch) for a in args))
         if op == "if_else":  # like SQL CASE: a null condition takes the ELSE branch
@@ -129,6 +135,9 @@ class Expr:
             if not args[1]:
                 return f"(CASE WHEN {sql} IS NULL THEN NULL ELSE 0 END)", params
             return f"({sql} IN ({', '.join('?' * len(args[1]))}))", (*params, *args[1])
+        if op == "starts_with":
+            sql, params = args[0].to_sql()
+            return f"(substr({sql}, 1, {len(args[1])}) = ?)", (*params, args[1])
         parts = [a.to_sql() for a in args]
         sqls = [s for s, _ in parts]
         params = tuple(p for _, ps in parts for p in ps)

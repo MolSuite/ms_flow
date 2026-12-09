@@ -29,6 +29,9 @@ EXPRESSIONS = [
     all_of([]),
     any_of([col("mw") == 100, col("hbd") == 7]),
     col("mw") == lit(None),
+    col("name").starts_with("d"),
+    col("name").starts_with("D"),
+    (col("hbd") > 5) == False,  # noqa: E712
 ]
 
 
