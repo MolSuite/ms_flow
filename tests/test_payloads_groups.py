@@ -103,6 +103,17 @@ def test_a_pickled_group_compresses_once_for_all_its_parts(project):
         back[0].group.add(b"late")
 
 
+@pytest.mark.parametrize("codec", ["zstd", "zlib", "none"])
+def test_received_bytes_read_raw_without_a_store(codec):
+    """A sink that keeps the bytes in its own container reads them raw after the trip."""
+    group = PayloadGroup(series="layouts", codec=codec)
+    parts = [group.add(layout("c", rank)) for rank in range(3)]
+    one = Payload(layout("d", 1), series="layouts", codec=codec)
+    *back, single = pickle.loads(pickle.dumps([*parts, one]))
+    assert [part.data for part in back] == [layout("c", rank) for rank in range(3)]
+    assert single.raw() == layout("d", 1) and one.raw() == layout("d", 1)
+
+
 @task()
 def coupled(n: int) -> dict:
     group = PayloadGroup(kind="csv", series="layouts")

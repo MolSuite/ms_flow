@@ -119,6 +119,11 @@ class Payload:
         return Payload(_compress(self.codec, self.data, self.dictionary), self.kind, self.series, self.codec,
                        None, len(self.data))
 
+    def raw(self) -> bytes:
+        """`data` uncompressed, on either side of a pickle (a sink that keeps the bytes elsewhere
+        than in the payload store)."""
+        return self.data if self.raw_length is None else _decompress(self.codec, self.data, self.raw_length)
+
     def __reduce__(self):
         packed = self.packed()
         return Payload, (packed.data, packed.kind, packed.series, packed.codec, None, packed.raw_length)
@@ -132,13 +137,14 @@ class PayloadGroup:
     group once. Pickling compresses the parts as one, in the worker, like a `Payload`.
     """
 
-    __slots__ = ("kind", "series", "codec", "dictionary", "parts", "_packed")
+    __slots__ = ("kind", "series", "codec", "dictionary", "parts", "_packed", "_raw")
 
     def __init__(self, kind: str = "", series: str = "default", codec: str = DEFAULT_CODEC,
                  dictionary: str | None = None):
         self.kind, self.series, self.codec, self.dictionary = kind, series, codec, dictionary
         self.parts: list[bytes] = []  # raw bytes, until packed
         self._packed: tuple[Payload, list[int]] | None = None
+        self._raw: bytes | None = None  # a received group's parts, uncompressed once
 
     def add(self, data: bytes) -> PayloadPart:
         if self._packed is not None:
@@ -175,8 +181,16 @@ class PayloadPart:
 
     @property
     def data(self) -> bytes:
-        """The raw bytes, in the process that made the group (before it is pickled)."""
-        return self.group.parts[self.index]
+        """The raw bytes: the part as added, or, in a process that received the group, its slice of
+        the group's bytes (uncompressed once per group)."""
+        group = self.group
+        if group._packed is None:
+            return group.parts[self.index]
+        whole, sizes = group._packed
+        if group._raw is None:
+            group._raw = whole.raw()
+        start = sum(sizes[:self.index])
+        return group._raw[start:start + sizes[self.index]]
 
 
 _codecs = threading.local()  # zstd (de)compressors are not thread-safe: one set per thread
@@ -199,6 +213,21 @@ def _zstd():
                     " own: pip install --force-reinstall --no-deps zstandard)")
         raise RuntimeError(f"zstd payloads need the zstandard package, which cannot load: {exc}{hint}") from exc
     return zstandard
+
+
+def _decompress(codec: str, data: bytes, raw_length: int) -> bytes:
+    """What `_compress` made, back. A frame made with a dictionary is read by its `PayloadStore`."""
+    if codec == "none":
+        return bytes(data)
+    if codec == "zlib":
+        return zlib.decompress(data)
+    zstandard = _zstd()
+    if zstandard.get_frame_parameters(data).dict_id:
+        raise ValueError("a payload compressed with a zstd dictionary is read by its PayloadStore")
+    cache = _codecs.__dict__.setdefault("decompressors", {})
+    if None not in cache:
+        cache[None] = zstandard.ZstdDecompressor()
+    return cache[None].decompress(data, max_output_size=raw_length)
 
 
 def _compress(codec: str, data: bytes, dictionary: str | None) -> bytes:
