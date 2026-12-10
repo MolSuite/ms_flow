@@ -297,4 +297,65 @@ class Rows:
             yield row
 
 
-__all__ = ["QuerySpec", "Rows", "db_input_for", "db_count", "db_pages", "db_rows", "db_stream"]
+def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] | None = None,
+                 subquery=None):
+    """A ``QuerySpec``'s ``filters`` as a :class:`ms_flow.table.Expr` (None: no filter), with the
+    meaning ``compile_filters`` gives them in SQL. ``types``: the ``converting_types`` filter values
+    are bound through. ``subquery(spec)``: the values the one-field ``spec`` of an
+    ``__in_subquery`` / ``__not_in_subquery`` selects (an ``IdSet`` or a sequence of values);
+    without it those filters raise. JSON paths (``a->b``) and ``startswith``/``endswith`` raise."""
+    from ms_flow.core.database.sqlite_utils import _bind
+    from ms_flow.core.data.idset import IdSet
+    from ms_flow.table import all_of, col, lit
+
+    def member(field_expr, values):
+        if isinstance(values, IdSet):
+            return field_expr.in_ids(values)
+        values = [v for v in values if v is not None]
+        return field_expr.isin(values) if values else lit(False)
+
+    parts = []
+    for raw_key, raw_value in (filters or {}).items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        name, op = key.split("__", 1) if "__" in key else (key, "eq")
+        op = op.strip().lower()
+        if "->" in name:
+            raise ValueError(f"JSON path filters are SQL-only: '{key}'.")
+        field_expr = col(normalize_identifier(name, label="filter field"))
+        value = raw_value
+        if op in ("eq", "ne", "in", "not_in") and value is not None:
+            value = _bind((types or {}).get(name), value)
+        many = (lambda v: [] if v is None else list(v) if isinstance(v, (list, tuple, set, frozenset)) else [v])
+        if op == "eq":
+            parts.append(field_expr.is_null() if value is None else field_expr == value)
+        elif op == "ne":
+            parts.append(field_expr.is_valid() if value is None else field_expr != value)
+        elif op in ("gt", "gte", "lt", "lte"):
+            parts.append({"gt": field_expr > value, "gte": field_expr >= value,
+                          "lt": field_expr < value, "lte": field_expr <= value}[op])
+        elif op == "contains":  # SQLite's LIKE ignores case
+            parts.append(field_expr.contains(str(value)))
+        elif op == "in":
+            parts.append(member(field_expr, many(value)))
+        elif op == "not_in":
+            values = many(value)
+            if values:
+                parts.append(~field_expr.isin(values))
+        elif op in ("in_subquery", "not_in_subquery"):
+            if subquery is None:
+                raise ValueError(f"'{key}' needs a subquery resolver.")
+            for spec in value if isinstance(value, (list, tuple)) else [value]:
+                found = member(field_expr, subquery(spec))
+                # NOT IN over the non-null values, as the null-safe SQL subquery
+                parts.append(found if op == "in_subquery" else ~found)
+        elif op in ("is_null", "is_not_null"):
+            flag = True if value is None else bool(value)
+            parts.append(field_expr.is_null() if flag == (op == "is_null") else field_expr.is_valid())
+        else:
+            raise ValueError(f"Unsupported filter operator '{op}' in '{key}'.")
+    return all_of(parts) if parts else None
+
+
+__all__ = ["QuerySpec", "Rows", "db_input_for", "filters_expr", "db_count", "db_pages", "db_rows", "db_stream"]
