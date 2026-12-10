@@ -11,17 +11,25 @@ Eager kernels, not ``pyarrow.dataset`` expressions: on 8192-row batches they eva
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Iterator, Protocol, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
+
+import numpy as np
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-__all__ = ["Expr", "Source", "all_of", "any_of", "coalesce", "col", "if_else", "lit", "scan"]
+from ms_flow.core.data.idset import IdSet
+
+__all__ = ["Expr", "SortedIndex", "Source", "ValueIndex", "all_of", "any_of", "coalesce", "col", "concat",
+           "if_else", "lit", "lookup", "query", "scan", "sort_indices", "top"]
 
 _COMPARE = {
     "<": (pc.less, "<"), "<=": (pc.less_equal, "<="), ">": (pc.greater, ">"),
     ">=": (pc.greater_equal, ">="), "==": (pc.equal, "="), "!=": (pc.not_equal, "!="),
 }
+
+
+_ARITH = {"+": (pc.add, "+"), "-": (pc.subtract, "-"), "*": (pc.multiply, "*"), "/": (pc.divide, "/")}
 
 
 class Expr:
@@ -58,6 +66,14 @@ class Expr:
     def __and__(self, other): return Expr("and", self, _wrap(other))
     def __or__(self, other): return Expr("or", self, _wrap(other))
     def __invert__(self): return Expr("not", self)
+    def __add__(self, other): return Expr("+", self, _wrap(other))
+    def __radd__(self, other): return Expr("+", _wrap(other), self)
+    def __sub__(self, other): return Expr("-", self, _wrap(other))
+    def __rsub__(self, other): return Expr("-", _wrap(other), self)
+    def __mul__(self, other): return Expr("*", self, _wrap(other))
+    def __rmul__(self, other): return Expr("*", _wrap(other), self)
+    def __truediv__(self, other): return Expr("/", self, _wrap(other))
+    def __rtruediv__(self, other): return Expr("/", _wrap(other), self)
 
     def is_null(self) -> "Expr":
         return Expr("is_null", self)
@@ -72,6 +88,13 @@ class Expr:
         """Case-sensitive, on both sides (SQLite's LIKE is not)."""
         return Expr("starts_with", self, str(prefix))
 
+    def contains(self, text: str, *, ignore_case: bool = True) -> "Expr":
+        """Whether the value, as text, holds ``text`` (a quick search's ``LIKE '%text%'``)."""
+        return Expr("contains", self, str(text), bool(ignore_case))
+
+    def as_string(self) -> "Expr":
+        return Expr("str", self)
+
     # -- reading -------------------------------------------------------------------------------
 
     @property
@@ -81,29 +104,49 @@ class Expr:
             return frozenset(self.args[:1])
         if self.op == "lit":
             return frozenset()
+        if self.op == "lookup":  # the key is this table's; the value column is the other table's
+            return self.args[0].columns
         return frozenset().union(*(a.columns for a in self.args if isinstance(a, Expr)))
 
-    def evaluate(self, batch: pa.Table | pa.RecordBatch):
-        """The value per row of ``batch`` (an Arrow array, or a scalar for a literal)."""
+    @property
+    def tables(self) -> frozenset[str]:
+        """The other tables this expression looks values up in (:func:`lookup`)."""
+        own = frozenset((self.args[1],)) if self.op == "lookup" else frozenset()
+        return own.union(*(a.tables for a in self.args if isinstance(a, Expr)))
+
+    def evaluate(self, batch: pa.Table | pa.RecordBatch, tables: Mapping[str, pa.Table] | None = None):
+        """The value per row of ``batch`` (an Arrow array, or a scalar for a literal). ``tables``:
+        the other tables a :func:`lookup` reads, by name."""
         op, args = self.op, self.args
         if op == "col":
             return batch[args[0]]
         if op == "lit":
             return pa.scalar(args[0])
         if op == "isin":
-            value = args[0].evaluate(batch)
+            value = args[0].evaluate(batch, tables)
             found = pc.is_in(value, value_set=pa.array(args[1], type=value.type))
             return pc.if_else(pc.is_valid(value), found, pa.scalar(None, pa.bool_()))  # null IN (...) is null
         if op == "starts_with":
-            return pc.starts_with(args[0].evaluate(batch), pattern=args[1])
+            return pc.starts_with(args[0].evaluate(batch, tables), pattern=args[1])
+        if op == "contains":
+            text = pc.cast(args[0].evaluate(batch, tables), pa.string())
+            return pc.match_substring(text, pattern=args[1], ignore_case=args[2])
+        if op == "str":
+            return pc.cast(args[0].evaluate(batch, tables), pa.string())
+        if op == "lookup":
+            return _lookup(args[0].evaluate(batch, tables), _table(tables, args[1]), args[2], args[3])
         if op == "coalesce":
-            return pc.coalesce(*(a.evaluate(batch) for a in args))
+            return pc.coalesce(*(a.evaluate(batch, tables) for a in args))
         if op == "if_else":  # like SQL CASE: a null condition takes the ELSE branch
-            cond = pc.fill_null(args[0].evaluate(batch), False)
-            return pc.if_else(cond, args[1].evaluate(batch), args[2].evaluate(batch))
-        values = [a.evaluate(batch) for a in args]
+            cond = pc.fill_null(args[0].evaluate(batch, tables), False)
+            return pc.if_else(cond, args[1].evaluate(batch, tables), args[2].evaluate(batch, tables))
+        values = [a.evaluate(batch, tables) for a in args]
         if op in _COMPARE:
             return _COMPARE[op][0](*values)
+        if op in _ARITH:
+            return _ARITH[op][0](*values)
+        if op == "concat":  # SQL ||: null when any part is null
+            return pc.binary_join_element_wise(*(pc.cast(v, pa.string()) for v in values), "")
         if op == "and":
             return pc.and_kleene(*values)
         if op == "or":
@@ -116,18 +159,47 @@ class Expr:
             return pc.is_valid(values[0])
         raise ValueError(f"unknown operation {op!r}")
 
-    def mask(self, batch: pa.Table | pa.RecordBatch):
+    def mask(self, batch: pa.Table | pa.RecordBatch, tables: Mapping[str, pa.Table] | None = None):
         """True where the expression is true: null counts as false, as in a SQL WHERE."""
-        value = self.evaluate(batch)
+        value = self.evaluate(batch, tables)
         if isinstance(value, pa.Scalar):
             return pa.repeat(pa.scalar(bool(value.as_py())), batch.num_rows)
         return pc.fill_null(value, False)
+
+    def may_match(self, stats: Mapping[str, tuple[Any, Any]]) -> bool:
+        """False only when no row of a part whose columns span ``stats`` (``{column: (min, max)}``,
+        nulls aside) can make this expression true: a zone map. Anything it cannot reason about
+        may match."""
+        op, args = self.op, self.args
+        if op == "and":
+            return all(a.may_match(stats) for a in args)
+        if op == "or":
+            return any(a.may_match(stats) for a in args)
+        if op == "isin" and args[0].op == "col" and args[0].args[0] in stats:
+            lo, hi = stats[args[0].args[0]]
+            return lo is None or any(v is not None and lo <= v <= hi for v in args[1])
+        if op in _COMPARE and len(args) == 2:
+            a, b = args
+            if a.op == "lit" and b.op == "col":  # 5 < col  ->  col > 5
+                a, b, op = b, a, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+            if a.op != "col" or b.op != "lit" or a.args[0] not in stats or b.args[0] is None:
+                return True
+            lo, hi = stats[a.args[0]]
+            if lo is None or hi is None:
+                return True
+            v = b.args[0]
+            try:
+                return {"<": lo < v, "<=": lo <= v, ">": hi > v, ">=": hi >= v,
+                        "==": lo <= v <= hi, "!=": not (lo == hi == v)}[op]
+            except TypeError:  # a value its column does not compare with: let the rows decide
+                return True
+        return True
 
     def to_sql(self) -> tuple[str, tuple[Any, ...]]:
         """``(sql, params)`` with ``?`` placeholders and double-quoted column names."""
         op, args = self.op, self.args
         if op == "col":
-            return '"' + str(args[0]).replace('"', '""') + '"', ()
+            return _ident(args[0]), ()
         if op == "lit":
             return ("NULL", ()) if args[0] is None else ("?", (args[0],))
         if op == "isin":
@@ -138,11 +210,27 @@ class Expr:
         if op == "starts_with":
             sql, params = args[0].to_sql()
             return f"(substr({sql}, 1, {len(args[1])}) = ?)", (*params, args[1])
+        if op == "contains":
+            sql, params = args[0].to_sql()
+            if args[2]:  # ponytail: SQLite lower() folds ASCII only; Arrow folds Unicode
+                return f"(instr(lower(CAST({sql} AS TEXT)), lower(?)) > 0)", (*params, args[1])
+            return f"(instr(CAST({sql} AS TEXT), ?) > 0)", (*params, args[1])
+        if op == "str":
+            sql, params = args[0].to_sql()
+            return f"CAST({sql} AS TEXT)", params
+        if op == "lookup":
+            sql, params = args[0].to_sql()
+            return (f"(SELECT {_ident(args[3])} FROM {_ident(args[1])} WHERE {_ident(args[2])} = {sql} LIMIT 1)",
+                    params)
         parts = [a.to_sql() for a in args]
         sqls = [s for s, _ in parts]
         params = tuple(p for _, ps in parts for p in ps)
         if op in _COMPARE:
             return f"({sqls[0]} {_COMPARE[op][1]} {sqls[1]})", params
+        if op in _ARITH:
+            return f"({sqls[0]} {_ARITH[op][1]} {sqls[1]})", params
+        if op == "concat":
+            return f"({' || '.join(f'CAST({x} AS TEXT)' for x in sqls)})", params
         if op in ("and", "or"):
             return f"({f' {op.upper()} '.join(sqls)})", params
         if op == "not":
@@ -162,12 +250,44 @@ def _wrap(value: Any) -> Expr:
     return value if isinstance(value, Expr) else Expr("lit", value)
 
 
+def _ident(name: Any) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _table(tables: Mapping[str, pa.Table] | None, name: str) -> pa.Table:
+    if not tables or name not in tables:
+        raise KeyError(f"lookup in table {name!r}, which was not given")
+    return tables[name]
+
+
+def _lookup(keys, table: pa.Table, key_col: str, value_col: str):
+    """``table[value_col]`` at the first row whose ``key_col`` equals each key; null where none does."""
+    if isinstance(keys, pa.Scalar):
+        keys = pa.array([keys.as_py()], type=keys.type)
+    values = table[key_col]
+    if keys.type != values.type:
+        keys = pc.cast(keys, values.type)
+    return pc.take(table[value_col], pc.index_in(keys, value_set=values))
+
+
 def col(name: str) -> Expr:
     return Expr("col", str(name))
 
 
 def lit(value: Any) -> Expr:
     return Expr("lit", value)
+
+
+def lookup(key: Any, table: str, key_column: str, value_column: str) -> Expr:
+    """``value_column`` of the row of ``table`` whose ``key_column`` equals ``key`` (the first such
+    row), null when none: a join on a key, like SQL ``(SELECT value FROM table WHERE key_column =
+    key LIMIT 1)``. ``table`` is a name: the table itself comes with the evaluation (``tables=``)."""
+    return Expr("lookup", _wrap(key), str(table), str(key_column), str(value_column))
+
+
+def concat(*values: Any) -> Expr:
+    """The values as text, joined (SQL ``||``): null when any of them is."""
+    return Expr("concat", *map(_wrap, values))
 
 
 def coalesce(*values: Any) -> Expr:
@@ -204,17 +324,21 @@ class Source(Protocol):
     def read(self, part: Any, columns: Sequence[str]) -> pa.Table: ...
 
 
+def _get(part, name):
+    return part.get(name) if isinstance(part, dict) else getattr(part, name, None)
+
+
 def _bounds(part) -> tuple[int, int] | None:
-    get = part.get if isinstance(part, dict) else lambda name: getattr(part, name, None)
-    first, last = get("first_id"), get("last_id")
+    first, last = _get(part, "first_id"), _get(part, "last_id")
     return None if first is None or last is None else (int(first), int(last))
 
 
 def scan(source: Source, columns: Sequence[str], *, where: Expr | None = None, ids=None,
-         key: str = "id") -> Iterator[pa.Table]:
+         key: str = "id", lookups: Mapping[str, pa.Table] | None = None) -> Iterator[pa.Table]:
     """The rows of ``source`` that are in ``ids`` (an ``IdSet``) and match ``where``, projected
-    to ``columns``, one table per part that has any. Parts whose id bounds miss ``ids`` are skipped."""
-    # ponytail: prunes by id bounds only; per-column zone maps join with the declared indexes.
+    to ``columns``, one table per part that has any. Parts whose id bounds miss ``ids`` are skipped,
+    and so are parts whose ``stats`` (``{column: (min, max)}``, a zone map) rule ``where`` out.
+    ``lookups``: the tables ``where``'s :func:`lookup` reads."""
     columns = list(dict.fromkeys(columns))
     wanted = set(columns) | (where.columns if where is not None else set()) | ({key} if ids is not None else set())
     read_columns = columns + sorted(wanted - set(columns))
@@ -222,10 +346,239 @@ def scan(source: Source, columns: Sequence[str], *, where: Expr | None = None, i
         bounds = _bounds(part)
         if ids is not None and bounds is not None and not ids.any(bounds[0], bounds[1] + 1):
             continue
+        stats = _get(part, "stats")
+        if where is not None and stats and not where.may_match(stats):
+            continue
         table = source.read(part, read_columns)
         if ids is not None and table.num_rows:
             table = table.filter(pa.array(ids.contains(table[key].to_numpy())))
         if where is not None and table.num_rows:
-            table = table.filter(where.mask(table))
+            table = table.filter(where.mask(table, lookups))
         if table.num_rows:
             yield table.select(columns)
+
+
+# -- order --------------------------------------------------------------------------------------
+
+Order = Sequence[tuple[Any, str]]  # (column name or Expr, "ascending" | "descending")
+
+
+def sort_indices(table: pa.Table, order: Order, tables: Mapping[str, pa.Table] | None = None) -> pa.Array:
+    """The row order of ``table`` by ``order``, stable (ties keep their stored order). Nulls go
+    first ascending and last descending, SQL's default in either direction: ``ORDER BY x`` and
+    ``ORDER BY x DESC`` list them where SQLite does."""
+    keys, sort_keys = {}, []
+    for n, (expr, direction) in enumerate(order):
+        expr = col(expr) if isinstance(expr, str) else expr
+        if direction not in ("ascending", "descending"):
+            raise ValueError(f"direction must be 'ascending' or 'descending', not {direction!r}")
+        value = expr.evaluate(table, tables)
+        if isinstance(value, pa.Scalar):  # a constant orders nothing
+            continue
+        keys[f"__v{n}"], keys[f"__n{n}"] = value, pc.is_valid(value)
+        sort_keys += [(f"__n{n}", direction), (f"__v{n}", direction)]  # valid=false sorts nulls first ascending
+    if not sort_keys:
+        return pa.array(np.arange(table.num_rows))
+    return pc.sort_indices(pa.table(keys), sort_keys=sort_keys)
+
+
+def top(tables: Iterable[pa.Table], order: Order, n: int, *,
+        lookups: Mapping[str, pa.Table] | None = None) -> pa.Table | None:
+    """The first ``n`` rows by ``order`` of a stream of tables (a :func:`scan`), holding at most
+    ``n`` rows plus one table at a time. Ties keep the stream's order. None when the stream is empty."""
+    best = None
+    for table in tables:
+        if n <= 0:
+            return table.slice(0, 0)
+        best = table if best is None else pa.concat_tables([best, table], promote_options="default")
+        if best.num_rows > n:
+            best = best.take(sort_indices(best, order, lookups)[:n])
+    return None if best is None else best.take(sort_indices(best, order, lookups))
+
+
+def query(source: "Source", columns: Sequence[str], *, where: "Expr | None" = None, ids=None,
+          order: Order = (), limit: int | None = None, offset: int = 0, key: str = "id",
+          lookups: Mapping[str, pa.Table] | None = None) -> pa.Table:
+    """Rows of ``source`` as one table: :func:`scan`, then ``order`` (top ``offset + limit`` only),
+    then the ``limit`` rows from ``offset``. Columns ``order`` reads are read too, then dropped."""
+    columns = list(dict.fromkeys(columns))
+    order = [(col(e) if isinstance(e, str) else e, d) for e, d in order]
+    extra = sorted(set().union(*(e.columns for e, _ in order)) - set(columns)) if order else []
+    stream = scan(source, columns + extra, where=where, ids=ids, key=key, lookups=lookups)
+    stop = None if limit is None else int(offset) + int(limit)
+    if order:
+        out = top(stream, order, stop, lookups=lookups) if stop is not None else _all(stream, order, lookups)
+    else:
+        out = _first(stream, stop)
+    if out is None:
+        return _empty(source, columns)
+    out = out.slice(int(offset), None if limit is None else int(limit))
+    return out.select(columns)
+
+
+def _all(stream, order, lookups):
+    tables = list(stream)
+    if not tables:
+        return None
+    table = pa.concat_tables(tables, promote_options="default")
+    return table.take(sort_indices(table, order, lookups))
+
+
+def _first(stream, stop):
+    tables, rows = [], 0
+    for table in stream:
+        tables.append(table)
+        rows += table.num_rows
+        if stop is not None and rows >= stop:
+            break
+    return pa.concat_tables(tables, promote_options="default") if tables else None
+
+
+def _empty(source, columns):
+    schema = getattr(source, "schema", None)
+    if schema is not None:
+        return pa.schema([schema.field(c) for c in columns]).empty_table()
+    return pa.table({c: pa.array([], pa.null()) for c in columns})
+
+
+# -- indexes ------------------------------------------------------------------------------------
+
+class ValueIndex:
+    """``value -> IdSet`` of one column: the ids holding each value. For columns of few values
+    (a reason, a role, a set, a flag): ``col == v`` / ``col.isin(...)`` / a bool column become
+    bitset unions, no rows read. Built by one scan of the key and the column."""
+
+    __slots__ = ("column", "sets", "nulls")
+
+    def __init__(self, column: str, sets: Mapping[Any, IdSet], nulls: IdSet | None = None):
+        self.column, self.sets, self.nulls = column, dict(sets), nulls or IdSet()
+
+    @classmethod
+    def build(cls, tables: Iterable[pa.Table], column: str, *, key: str = "id",
+              max_values: int = 4096) -> "ValueIndex":
+        """From a stream of tables holding ``key`` and ``column``. ponytail: ids gathered per value
+        then one IdSet each; a column past ``max_values`` distinct values is no index (ValueError)."""
+        parts: dict[Any, list] = {}
+        for table in tables:
+            if not table.num_rows:
+                continue
+            ids, values = table[key].combine_chunks(), table[column].combine_chunks()
+            grouped = pa.table({"k": ids, "v": values}).group_by("v", use_threads=False).aggregate([("k", "list")])
+            for value, members in zip(grouped["v"].to_pylist(), grouped["k_list"]):
+                parts.setdefault(value, []).append(members.values.to_numpy())
+                if len(parts) > max_values:
+                    raise ValueError(f"column {column!r} has more than {max_values} values")
+        nulls = parts.pop(None, None)
+        sets = {v: IdSet.from_ids(np.concatenate(a)) for v, a in parts.items()}
+        return cls(column, sets, IdSet.from_ids(np.concatenate(nulls)) if nulls else IdSet())
+
+    def ids(self, value: Any) -> IdSet:
+        return self.sets.get(value, IdSet()) if value is not None else IdSet()
+
+    def isin(self, values: Iterable[Any]) -> IdSet:
+        out = IdSet()
+        for value in set(values):
+            out = out | self.ids(value)
+        return out
+
+    def counts(self) -> dict[Any, int]:
+        return {value: len(ids) for value, ids in self.sets.items()}
+
+    def answer(self, expr: Expr) -> IdSet | None:
+        """The ids where ``expr`` is true when this index alone decides it, else None:
+        ``col == v``, ``col.isin(...)``, ``col.is_null()``, ``col.is_valid()``, a bool ``col``
+        and ``~col`` / ``col == False``, ``&`` / ``|`` of those."""
+        op, args = expr.op, expr.args
+        mine = lambda e: e.op == "col" and e.args[0] == self.column  # noqa: E731
+        if mine(expr):
+            return self.ids(True)
+        if op == "not" and mine(args[0]):
+            return self.ids(False)
+        if op == "==" and mine(args[0]) and args[1].op == "lit":
+            return self.ids(args[1].args[0])
+        if op == "isin" and mine(args[0]):
+            return self.isin(args[1])
+        if op == "is_null" and mine(args[0]):
+            return self.nulls
+        if op == "is_valid" and mine(args[0]):
+            return self.isin(self.sets)
+        if op in ("and", "or"):
+            sides = [self.answer(a) for a in args]
+            if any(side is None for side in sides):
+                return None
+            return sides[0] & sides[1] if op == "and" else sides[0] | sides[1]
+        return None
+
+
+class SortedIndex:
+    """One numeric column sorted, with the id of each value: ranges (``lo <= col <= hi``) and the
+    first ``n`` ids by the column, without reading the rows. Nulls are not held."""
+
+    __slots__ = ("column", "values", "ids")
+
+    def __init__(self, column: str, values: np.ndarray, ids: np.ndarray):
+        self.column, self.values, self.ids = column, values, ids
+
+    @classmethod
+    def build(cls, tables: Iterable[pa.Table], column: str, *, key: str = "id") -> "SortedIndex":
+        values, ids = [], []
+        for table in tables:
+            valid = pc.is_valid(table[column])
+            values.append(table[column].filter(valid).to_numpy())
+            ids.append(table[key].filter(valid).to_numpy())
+        values = np.concatenate(values) if values else np.zeros(0)
+        ids = np.concatenate(ids).astype(np.int64) if ids else np.zeros(0, np.int64)
+        order = np.lexsort((ids, values))  # by value, ties by id
+        return cls(column, values[order], ids[order])
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def range(self, lo: Any = None, hi: Any = None, *, lo_inclusive: bool = True,
+              hi_inclusive: bool = True) -> IdSet:
+        a = 0 if lo is None else int(np.searchsorted(self.values, lo, "left" if lo_inclusive else "right"))
+        b = len(self.values) if hi is None else int(np.searchsorted(self.values, hi, "right" if hi_inclusive else "left"))
+        return IdSet.from_ids(self.ids[a:b]) if b > a else IdSet()
+
+    def first(self, n: int, *, descending: bool = False, within: IdSet | None = None) -> np.ndarray:
+        """The ids of the ``n`` lowest values (highest when ``descending``), ties by id ascending,
+        among ``within`` when given."""
+        if descending:  # highest value first, and ids ascending within a value
+            ids = self.ids[::-1][_desc_ties(self.values[::-1])]
+        else:
+            ids = self.ids
+        if within is not None:
+            ids = ids[within.contains(ids)]
+        return ids[:max(0, int(n))]
+
+    def answer(self, expr: Expr) -> IdSet | None:
+        """The ids where a comparison of this column with a literal (or ``&`` of two) is true;
+        None when this index does not decide it."""
+        op, args = expr.op, expr.args
+        if op == "and":
+            sides = [self.answer(a) for a in args]
+            return None if any(s is None for s in sides) else sides[0] & sides[1]
+        if op not in _COMPARE or op == "!=" or len(args) != 2:
+            return None
+        a, b = args
+        if a.op == "lit" and b.op == "col":
+            a, b, op = b, a, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+        if a.op != "col" or a.args[0] != self.column or b.op != "lit" or b.args[0] is None:
+            return None
+        v = b.args[0]
+        return {"<": lambda: self.range(hi=v, hi_inclusive=False), "<=": lambda: self.range(hi=v),
+                ">": lambda: self.range(lo=v, lo_inclusive=False), ">=": lambda: self.range(lo=v),
+                "==": lambda: self.range(v, v)}[op]()
+
+
+def _desc_ties(values_desc: np.ndarray) -> np.ndarray:
+    """Positions of a descending array reordered so equal values keep ascending ids: the reversed
+    array holds each block of ties in descending id order; reverse each block."""
+    n = len(values_desc)
+    if not n:
+        return np.zeros(0, np.int64)
+    starts = np.flatnonzero(np.r_[True, values_desc[1:] != values_desc[:-1]])
+    ends = np.r_[starts[1:], n]
+    block = np.repeat(np.arange(len(starts)), ends - starts)
+    pos = np.arange(n)
+    return (ends[block] - 1 - (pos - starts[block])).astype(np.int64)

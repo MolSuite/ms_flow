@@ -65,6 +65,7 @@ from ms_flow.core.data.relations import (
 from ms_flow.core.database import ProjectStore
 from ms_flow.engine.journal import own
 from ms_flow.payloads import Payload
+from ms_flow import table as table_protocol
 from ms_flow.strata_layout import project_root, resolve_path, store_path
 
 _TABLE = "ms_strata_ranges"
@@ -642,30 +643,28 @@ class Collection:
                     raise OSError(published["error"])
         return n_rows
 
+    def _sql_table(self, rows: list[dict], schema: pa.Schema) -> pa.Table:
+        """SQLite rows as Arrow; in ``sqlite+volumes`` the blob columns' payload ids become their bytes."""
+        blob_wanted = [f.name for f in schema if f.name in self.blob_columns]
+        if blob_wanted and rows:
+            ids = {row[c] for row in rows for c in blob_wanted if row[c] is not None}
+            blobs = self.store.db.payloads.get_many(ids) if ids else {}
+            for row in rows:
+                for c in blob_wanted:
+                    pid = row[c]
+                    if pid is not None:
+                        row[c] = blobs[pid]
+        return pa.Table.from_pylist(rows, schema=schema)
+
     def read(self, columns: list[str] | None = None) -> pa.Table:
         schema = self.schema if columns is None else pa.schema([self.schema.field(name) for name in columns])
         mode = self.store.mode
 
-        if mode == "sqlite":
-            with self.store.db.engine.connect() as conn:
-                query = sa.select(*(self.table.c[f.name] for f in schema))
-                rows = conn.execute(query).mappings().all()
-            return pa.Table.from_pylist([dict(r) for r in rows], schema=schema)
-
-        if mode == "sqlite+volumes":
-            blob_wanted = [f.name for f in schema if f.name in self.blob_columns]
+        if mode in ("sqlite", "sqlite+volumes"):
             with self.store.db.engine.connect() as conn:
                 query = sa.select(*(self.table.c[f.name] for f in schema))
                 rows = [dict(r) for r in conn.execute(query).mappings().all()]
-            if blob_wanted and rows:
-                ids = {row[c] for row in rows for c in blob_wanted if row[c] is not None}
-                blobs = self.store.db.payloads.get_many(ids) if ids else {}
-                for row in rows:
-                    for c in blob_wanted:
-                        pid = row[c]
-                        if pid is not None:
-                            row[c] = blobs[pid]
-            return pa.Table.from_pylist(rows, schema=schema)
+            return self._sql_table(rows, schema)
 
         if mode == "ipc":
             if not self.path.exists():
@@ -685,6 +684,104 @@ class Collection:
             return pa.Table.from_batches([], schema=schema)
         return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
 
+    # -- the table protocol (``ms_flow.table``): one way to read, whatever the mode ---------------
+
+    def _files(self) -> list[Path]:
+        if self.store.mode == "ipc":
+            return [self.path] if self.path.exists() else []
+        return [Path(f["path"]) for f in catalog.files(
+            self.store.db, catalog.shard_spec(role=self.name, generation_id=None))]
+
+    def parts(self):
+        """What :func:`ms_flow.table.scan` reads: one part per live shard of a container mode, the
+        whole table in a SQLite mode (where :meth:`scan` pushes the predicate down instead)."""
+        if self.store.mode in ("sqlite", "sqlite+volumes"):
+            return [{"sql": True}]
+        out = []
+        for path in self._files():
+            info, index = ipc.read_index(path)
+            out += [{"path": path, "info": info, "entry": row} for row in index if not row["retired"]]
+        return out
+
+    def read_part(self, part, columns) -> pa.Table:
+        schema = pa.schema([self.schema.field(name) for name in columns])
+        if part.get("sql"):
+            with self.store.db.engine.connect() as conn:
+                rows = [dict(r) for r in conn.execute(sa.select(*(self.table.c[c] for c in columns))).mappings()]
+            return self._sql_table(rows, schema)
+        return ipc.read_table(part["path"], part["info"], [part["entry"]], list(columns))
+
+    def _sql_where(self, where, ids, key: str):
+        clauses, params = [], []
+        if where is not None:
+            sql, bound = where.to_sql()
+            clauses.append(sql)
+            params += bound
+        if ids is not None:  # the id range in SQL, the bitset in Arrow
+            found = ids.ids()
+            if not len(found):
+                clauses.append("0")
+            else:
+                clauses.append(f'"{key}" BETWEEN ? AND ?')
+                params += [int(found[0]), int(found[-1])]
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    def _sql_select(self, columns, where, ids, key, order=(), limit=None, offset=0):
+        quoted = ", ".join(f'"{c}"' for c in columns)
+        where_sql, params = self._sql_where(where, ids, key)
+        sql = f'SELECT {quoted} FROM "{self.table.name}"{where_sql}'
+        if order:
+            terms = []
+            for expr, direction in order:
+                expr_sql, bound = expr.to_sql()
+                terms.append(f"{expr_sql} {'DESC' if direction == 'descending' else 'ASC'}")
+                params += bound
+            sql += " ORDER BY " + ", ".join(terms)
+        if limit is not None or offset:
+            sql += " LIMIT ? OFFSET ?"
+            params += [-1 if limit is None else int(limit), int(offset)]
+        return sql, params
+
+    def scan(self, columns, *, where=None, ids=None, key: str | None = None,
+             batch_rows: int = 65536):
+        """The rows matching ``where`` (a :class:`ms_flow.table.Expr`) and in ``ids`` (an IdSet of
+        ``key``, the first key column by default), as a stream of tables. SQLite modes run the
+        predicate as SQL (``Expr.to_sql``), the container modes as Arrow over each shard."""
+        key = key or (self.key[0] if self.key else "id")
+        columns = list(dict.fromkeys(columns))
+        if self.store.mode not in ("sqlite", "sqlite+volumes"):
+            yield from table_protocol.scan(_PartReader(self), columns, where=where, ids=ids, key=key)
+            return
+        read_cols = columns + ([key] if ids is not None and key not in columns else [])
+        schema = pa.schema([self.schema.field(c) for c in read_cols])
+        sql, params = self._sql_select(read_cols, where, ids, key)
+        with self.store.db.engine.connect() as conn:
+            cursor = conn.exec_driver_sql(sql, tuple(params))
+            while rows := cursor.fetchmany(batch_rows):
+                table = self._sql_table([dict(zip(read_cols, r)) for r in rows], schema)
+                if ids is not None:
+                    table = table.filter(pa.array(ids.contains(table[key].to_numpy())))
+                if table.num_rows:
+                    yield table.select(columns)
+
+    def query(self, columns, *, where=None, ids=None, order=(), limit: int | None = None, offset: int = 0,
+              key: str | None = None) -> pa.Table:
+        """:func:`ms_flow.table.query` over this collection: in a SQLite mode one statement
+        (``WHERE``, ``ORDER BY``, ``LIMIT``), nulls first ascending and last descending in every mode."""
+        key = key or (self.key[0] if self.key else "id")
+        order = [(table_protocol.col(e) if isinstance(e, str) else e, d) for e, d in order]
+        if self.store.mode not in ("sqlite", "sqlite+volumes"):
+            return table_protocol.query(_PartReader(self), columns, where=where, ids=ids, order=order,
+                                        limit=limit, offset=offset, key=key)
+        if ids is not None:  # ponytail: the bitset filters in Arrow, so the order and the page too
+            return table_protocol.query(_Scanned(self, where, ids, key), columns, order=order,
+                                        limit=limit, offset=offset, key=key)
+        columns = list(dict.fromkeys(columns))
+        sql, params = self._sql_select(columns, where, None, key, order, limit, offset)
+        with self.store.db.engine.connect() as conn:
+            rows = [dict(zip(columns, r)) for r in conn.exec_driver_sql(sql, tuple(params))]
+        return self._sql_table(rows, pa.schema([self.schema.field(c) for c in columns]))
+
     def count(self) -> int:
         mode = self.store.mode
         if mode in ("sqlite", "sqlite+volumes"):
@@ -697,6 +794,36 @@ class Collection:
             return int(sum(r["n_records"] for r in index.to_pylist() if not r["retired"]))
         return int(catalog.record_count(self.store.db, catalog.shard_spec(role=self.name, generation_id=None), whole=True))
 
+
+
+class _PartReader:
+    """A collection as a :class:`ms_flow.table.Source` (its shards)."""
+
+    def __init__(self, collection: "Collection"):
+        self.collection, self.schema = collection, collection.schema
+
+    def parts(self):
+        return self.collection.parts()
+
+    def read(self, part, columns):
+        return self.collection.read_part(part, columns)
+
+
+class _Scanned:
+    """A SQLite collection read through its pushed-down scan, as one part."""
+
+    def __init__(self, collection: "Collection", where, ids, key):
+        self.collection, self.where, self.ids, self.key = collection, where, ids, key
+        self.schema = collection.schema
+
+    def parts(self):
+        return [{}]
+
+    def read(self, part, columns):
+        tables = list(self.collection.scan(columns, where=self.where, ids=self.ids, key=self.key))
+        if not tables:
+            return pa.schema([self.schema.field(c) for c in columns]).empty_table()
+        return pa.concat_tables(tables)
 
 __all__ = [
     "GroupedTable",

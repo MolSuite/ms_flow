@@ -95,3 +95,143 @@ def test_scan_without_ids_reads_every_part():
     assert got["id"].to_pylist() == [3, 7]
     assert len(source.reads) == 3
     assert np.array_equal(got["name"].to_numpy(zero_copy_only=False), np.array(["d", "h"], dtype=object))
+
+
+# -- F4: values, lookups, order, indexes ---------------------------------------------------------
+
+from ms_flow.table import SortedIndex, ValueIndex, concat, lookup, query, sort_indices, top  # noqa: E402
+
+NAMES = pa.table({"key": pa.array([0, 1, 3, 6], pa.int64()), "label": pa.array(["zero", "one", None, "six"])})
+
+
+def _sqlite(select, params=()):
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (id INTEGER, mw REAL, hbd INTEGER, name TEXT)")
+    con.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", zip(*(ROWS[c].to_pylist() for c in ROWS.column_names)))
+    con.execute("CREATE TABLE names (key INTEGER, label TEXT)")
+    con.executemany("INSERT INTO names VALUES (?, ?)", zip(*(NAMES[c].to_pylist() for c in NAMES.column_names)))
+    return [r[0] for r in con.execute(select, params)]
+
+
+VALUES = [
+    col("mw") + col("hbd"),
+    col("mw") - 1.5,
+    2 * col("hbd"),
+    col("mw") / 2.0,
+    col("name").contains("D"),
+    col("name").contains("D", ignore_case=False),
+    col("hbd").as_string().contains("6"),
+    concat("#", col("id")),
+    concat(col("name"), "-", col("hbd")),
+    lookup(col("id"), "names", "key", "label"),
+    coalesce(lookup(col("hbd"), "names", "key", "label"), concat("#", col("hbd"))),
+]
+
+
+@pytest.mark.parametrize("expr", VALUES, ids=repr)
+def test_values_agree_with_sqlite(expr):
+    arrow = expr.evaluate(ROWS, {"names": NAMES}).to_pylist()
+    sql, params = expr.to_sql()
+    expected = _sqlite(f"SELECT {sql} FROM t ORDER BY id", params)
+    assert [None if v is None else (bool(v) if isinstance(a, bool) else v) for a, v in zip(arrow, expected)] == arrow
+
+
+def test_lookup_columns_and_tables():
+    expr = lookup(col("ligand_id"), "molecules", "id", "name") == "x"
+    assert expr.columns == {"ligand_id"}
+    assert expr.tables == {"molecules"}
+
+
+@pytest.mark.parametrize("order", [
+    [("mw", "ascending")], [("mw", "descending")], [("hbd", "descending"), ("mw", "ascending")],
+    [(col("mw") + col("hbd"), "ascending")], [("name", "descending")],
+], ids=repr)
+def test_sort_matches_sqlite_order_by(order):
+    got = ROWS.take(sort_indices(ROWS, order))["id"].to_pylist()
+    terms = []
+    for expr, direction in order:
+        sql, _ = (col(expr) if isinstance(expr, str) else expr).to_sql()
+        terms.append(f"{sql} {'DESC' if direction == 'descending' else 'ASC'}")
+    assert got == _sqlite(f"SELECT id FROM t ORDER BY {', '.join(terms)}, id")
+
+
+def test_top_over_a_stream_is_the_head_of_the_full_sort():
+    order = [("mw", "descending"), ("id", "ascending")]
+    full = ROWS.take(sort_indices(ROWS, order))["id"].to_pylist()
+    for n in (0, 1, 3, 8, 20):
+        stream = (ROWS.slice(i, 3) for i in range(0, ROWS.num_rows, 3))
+        got = top(stream, order, n)
+        assert ([] if got is None else got["id"].to_pylist()) == full[:n]
+
+
+def test_query_orders_pages_and_drops_order_columns():
+    source = _Parts(3)
+    page = query(source, ["id"], where=col("mw").is_valid(), order=[("mw", "ascending")], limit=2, offset=1)
+    assert page.column_names == ["id"]
+    assert page["id"].to_pylist() == [0, 4]  # mw 50, 100, 300, ...: skip one, take two
+    assert query(_Parts(3), ["id"], where=col("mw") > 1e9).num_rows == 0
+
+
+def test_zone_maps_never_skip_a_matching_part():
+    class Zoned(_Parts):
+        def parts(self):
+            out = []
+            for part in super().parts():
+                piece = ROWS.slice(part["first_id"], part["last_id"] - part["first_id"] + 1)
+                mm = pa.compute.min_max(piece["mw"]).as_py()
+                out.append({**part, "stats": {"mw": (mm["min"], mm["max"])}})
+            return out
+
+    for expr in [col("mw") <= 100, col("mw") > 500, 600 < col("mw"), col("mw") == 480,
+                 col("mw").isin([300.0]), (col("mw") > 500) | (col("hbd") == 1), col("mw") != 300]:
+        source = Zoned(2)
+        got = pa.concat_tables(list(scan(source, ["id"], where=expr)) or [ROWS.select(["id"]).slice(0, 0)])
+        assert got["id"].to_pylist() == ROWS.filter(expr.mask(ROWS))["id"].to_pylist(), expr
+    source = Zoned(2)
+    list(scan(source, ["id"], where=col("mw") > 600))
+    assert [first for first, _ in source.reads] == [6]  # the only part reaching past 600 (610)
+    source = Zoned(2)
+    list(scan(source, ["id"], where=col("mw") > 1000))
+    assert source.reads == []
+
+
+FLAGS = pa.table({"id": pa.array([2, 3, 5, 8, 9, 40], pa.int64()),
+                  "reason": pa.array(["pains", None, "mw", "pains", "mw", "lipinski"]),
+                  "flag": pa.array([True, False, None, True, False, True])})
+
+
+@pytest.mark.parametrize("expr", [
+    col("reason") == "pains", col("reason").isin(["mw", "lipinski"]), col("reason").is_null(),
+    col("reason").is_valid(), col("flag"), ~col("flag"), col("flag") == False,  # noqa: E712
+    (col("reason") == "mw") | (col("reason") == "pains"), col("reason") == "nothing",
+], ids=repr)
+def test_value_index_answers_like_the_mask(expr):
+    column = next(iter(expr.columns))
+    index = ValueIndex.build([FLAGS.slice(0, 3), FLAGS.slice(3)], column)
+    assert index.answer(expr).ids().tolist() == FLAGS.filter(expr.mask(FLAGS))["id"].to_pylist()
+
+
+def test_value_index_declines_what_it_cannot_decide():
+    index = ValueIndex.build([FLAGS], "reason")
+    assert index.answer(col("reason").starts_with("p")) is None
+    assert index.answer((col("reason") == "mw") & (col("flag"))) is None
+    with pytest.raises(ValueError):
+        ValueIndex.build([FLAGS], "id", max_values=3)
+
+
+def test_sorted_index_ranges_and_first():
+    index = SortedIndex.build([ROWS.slice(0, 4), ROWS.slice(4)], "mw")
+    assert len(index) == 6
+    for expr in [col("mw") <= 300, col("mw") < 300, col("mw") > 480, 480 <= col("mw"), col("mw") == 520,
+                 (col("mw") > 60) & (col("mw") < 600)]:
+        assert index.answer(expr).ids().tolist() == ROWS.filter(expr.mask(ROWS))["id"].to_pylist(), expr
+    assert index.answer(col("mw") != 3) is None
+    assert index.first(3).tolist() == [7, 0, 4]
+    assert index.first(2, descending=True).tolist() == [6, 1]
+    assert index.first(2, within=IdSet.from_ids([0, 1, 3])).tolist() == [0, 3]
+
+
+def test_sorted_index_descending_ties_keep_ids_ascending():
+    table = pa.table({"id": pa.array([1, 2, 3, 4, 5], pa.int64()), "s": pa.array([5.0, 7.0, 5.0, 7.0, 1.0])})
+    assert SortedIndex.build([table], "s").first(5, descending=True).tolist() == [2, 4, 1, 3, 5]
+    assert SortedIndex.build([table], "s").first(5).tolist() == [5, 1, 3, 2, 4]

@@ -547,3 +547,40 @@ def test_delta_read_latest_cache_pruning_and_unpublished_tail(tmp_path, monkeypa
         check()
     finally:
         db.disconnect()
+
+
+class KeyedEntity(BaseModel):
+    id: int
+    name: str | None
+    score: float | None
+    blob: bytes | None
+
+
+@pytest.mark.parametrize("mode", STORAGE_MODES)
+def test_collection_table_protocol_is_the_same_in_every_mode(tmp_path, mode):
+    """F5: scan / query answer alike whether SQLite runs the predicate (to_sql) or Arrow does."""
+    from ms_flow.core.data.idset import IdSet
+    from ms_flow.table import col
+
+    with CollectionStore(tmp_path / mode.replace("+", "_"), mode=mode) as store:
+        items = store.create_collection("items", model=KeyedEntity, key=("id",), records_per_shard=3)
+        items.append(pa.table({
+            "id": list(range(10)),
+            "name": [None if i == 4 else f"mol_{i}" for i in range(10)],
+            "score": [None if i in (2, 7) else (i % 4) * -1.5 for i in range(10)],
+            "blob": [f"pdb-{i}".encode() if i % 2 == 0 else None for i in range(10)],
+        }, schema=items.schema))
+        where = (col("score") < -1) | col("name").contains("MOL_9")
+        found = pa.concat_tables(list(items.scan(["id", "blob"], where=where)))
+        assert sorted(found["id"].to_pylist()) == [1, 3, 5, 6, 9]
+        assert dict(zip(found["id"].to_pylist(), found["blob"].to_pylist()))[6] == b"pdb-6"
+        ids = IdSet.from_ids([1, 2, 3, 9])
+        assert sorted(pa.concat_tables(list(items.scan(["id"], where=where, ids=ids)))["id"].to_pylist()) == [1, 3, 9]
+        page = items.query(["id"], order=[("score", "ascending"), ("id", "ascending")], limit=4, offset=1)
+        assert page["id"].to_pylist() == [7, 3, 6, 1]  # nulls (2, 7) first ascending
+        page = items.query(["id", "name"], where=col("score").is_valid(), order=[("score", "descending")],
+                           limit=3)
+        assert page["id"].to_pylist() == [0, 4, 8]
+        assert page["name"].to_pylist() == ["mol_0", None, "mol_8"]
+        assert items.query(["id"], ids=ids, order=[("id", "descending")], limit=2)["id"].to_pylist() == [9, 3]
+        assert items.query(["id"], where=col("id") > 100).num_rows == 0
