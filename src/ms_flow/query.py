@@ -303,7 +303,7 @@ def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] 
     meaning ``compile_filters`` gives them in SQL. ``types``: the ``converting_types`` filter values
     are bound through. ``subquery(spec)``: the values the one-field ``spec`` of an
     ``__in_subquery`` / ``__not_in_subquery`` selects (an ``IdSet`` or a sequence of values);
-    without it those filters raise. JSON paths (``a->b``) and ``startswith``/``endswith`` raise."""
+    without it those filters raise. JSON paths (``a->b``) raise."""
     from ms_flow.core.database.sqlite_utils import _bind
     from ms_flow.core.data.idset import IdSet
     from ms_flow.table import all_of, col, lit
@@ -335,8 +335,9 @@ def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] 
         elif op in ("gt", "gte", "lt", "lte"):
             parts.append({"gt": field_expr > value, "gte": field_expr >= value,
                           "lt": field_expr < value, "lte": field_expr <= value}[op])
-        elif op == "contains":  # SQLite's LIKE ignores case
-            parts.append(field_expr.contains(str(value)))
+        elif op in ("contains", "startswith", "endswith"):  # unescaped LIKE, as compile_filters
+            pattern = {"contains": "%{}%", "startswith": "{}%", "endswith": "%{}"}[op].format(value)
+            parts.append(field_expr.like(pattern))
         elif op == "in":
             parts.append(member(field_expr, many(value)))
         elif op == "not_in":

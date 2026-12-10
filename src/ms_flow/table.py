@@ -97,6 +97,11 @@ class Expr:
         """Whether the value, as text, holds ``text`` (a quick search's ``LIKE '%text%'``)."""
         return Expr("contains", self, str(text), bool(ignore_case))
 
+    def like(self, pattern: str, *, ignore_case: bool = True) -> "Expr":
+        """SQL ``LIKE``: ``%`` any run, ``_`` one character. SQLite's ignores (ASCII) case; the
+        SQL form always does."""
+        return Expr("like", self, str(pattern), bool(ignore_case))
+
     def as_string(self) -> "Expr":
         return Expr("str", self)
 
@@ -140,6 +145,9 @@ class Expr:
         if op == "contains":
             text = pc.cast(args[0].evaluate(batch, tables), pa.string())
             return pc.match_substring(text, pattern=args[1], ignore_case=args[2])
+        if op == "like":
+            text = pc.cast(args[0].evaluate(batch, tables), pa.string())
+            return pc.match_like(text, pattern=args[1], ignore_case=args[2])
         if op == "str":
             return pc.cast(args[0].evaluate(batch, tables), pa.string())
         if op == "lookup":
@@ -231,6 +239,9 @@ class Expr:
             if args[2]:  # ponytail: SQLite lower() folds ASCII only; Arrow folds Unicode
                 return f"(instr(lower(CAST({sql} AS TEXT)), lower(?)) > 0)", (*params, args[1])
             return f"(instr(CAST({sql} AS TEXT), ?) > 0)", (*params, args[1])
+        if op == "like":  # ponytail: SQLite's LIKE ignores ASCII case either way
+            sql, params = args[0].to_sql()
+            return f"(CAST({sql} AS TEXT) LIKE ?)", (*params, args[1])
         if op == "str":
             sql, params = args[0].to_sql()
             return f"CAST({sql} AS TEXT)", params

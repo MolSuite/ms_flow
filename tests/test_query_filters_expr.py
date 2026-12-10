@@ -24,6 +24,9 @@ FILTERS = [
     {"score__gt": 1.5, "score__lte": 7.0},
     {"score__gte": 0, "score__lt": 3},
     {"name__contains": "alpha"},
+    {"name__startswith": "al"},
+    {"name__endswith": "TA"},
+    {"name__contains": "a_p"},
     {"id__in": [1, 4, 99]},
     {"id__in": []},
     {"group_id__in": [None, 20]},
@@ -69,7 +72,7 @@ def test_filters_expr_refuses_what_it_cannot_mean():
     with pytest.raises(ValueError):
         filters_expr({"meta->a": 1})
     with pytest.raises(ValueError):
-        filters_expr({"name__startswith": "a"})
+        filters_expr({"name__regex": "a"})
     with pytest.raises(ValueError):
         filters_expr({"id__in_subquery": QuerySpec(table="other", fields=("group_id",))})
 
