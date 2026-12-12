@@ -95,14 +95,6 @@ def store_chunk(bounds):
     return bench_volumes.store_rows(*bounds)  # (start, stop, config)
 
 
-def packs_with_dictionary(element: dict) -> dict:
-    """A row whose payload uses the job's zstd dictionary, a `File` (`tests/test_payloads_codecs.py`)."""
-    from ms_flow.payloads import Payload
-
-    data = element["data"]
-    return {"n": element["n"], "structure_payload_id": Payload(data, series="guests", dictionary=element["dictionary"])}
-
-
 def _digest(path: str) -> str:
     import hashlib
 

@@ -138,26 +138,6 @@ def test_worker_packed_payload_and_group_never_decompressed_on_write(tmp_path, m
         db.disconnect()
 
 
-def test_zstd_dictionary_frames_preserved(tmp_path):
-    db = ProjectStore.open_at(tmp_path / "project.db")
-    try:
-        configure(db, {"default": ("ligands", 64, 1 << 20)})
-        samples = [f"ATOM {i:5d} CA ALA A {i%99:3d} 12.345 67.890 11.223\n".encode() * 8 for i in range(120)]
-        with db.get_session() as session:
-            db.payloads.put(session, [Payload(s, "pdb", "default") for s in samples])
-            session.commit()
-        dict_file = db.payloads.train_dictionary("default", samples=120, size=16384)
-        sample_new = b"ATOM 99999 CA ALA A 42 12.345 67.890 11.223\n" * 8
-        packed_with_dict = Payload(sample_new, "pdb", "default", dictionary=str(dict_file)).packed()
-        with db.get_session() as session:
-            (pid,) = db.payloads.put(session, [packed_with_dict])
-            session.commit()
-        assert db.payloads.get(pid) == sample_new
-        assert db.payloads.check(full=True).ok
-    finally:
-        db.disconnect()
-
-
 def test_compaction_true_byte_ratio_partial_group_and_purge(tmp_path):
     db = ProjectStore.open_at(tmp_path / "project.db")
     try:

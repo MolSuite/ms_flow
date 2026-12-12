@@ -81,15 +81,12 @@ def test_codec_variants_store_a_sample_compressed(tmp_path):
         f"  {(seed + i) * j % 97:4d}.{j:04d}  C  0  0\n".encode() for j in range(40)) for i in range(n)]
     for name, seed in (("bench.pkl", 0), ("train.pkl", 10_000)):  # disjoint, as V5-1's sample
         (sample / name).write_bytes(pickle.dumps({k: fake(k, 300, seed) for k in ("csv", "tsv", "layout")}))
-    record = run(tmp_path, "parallel", "--workers", "2", "--variants", "PJ,PJZ,PJD", "--sample", str(sample))
+    record = run(tmp_path, "parallel", "--workers", "2", "--variants", "PJ,PJZ", "--sample", str(sample))
     assert record["sample"] == str(sample)
-    pj, pjz, pjd = (record["variants"][f"parallel/{k}"] for k in ("PJ", "PJZ", "PJD"))
-    assert [v["codec"] for v in (pj, pjz, pjd)] == ["none", "zstd", "zstd-dict"]
-    assert pj["raw_mb"] == pjz["raw_mb"] == pjd["raw_mb"] == pj["stored_mb"]  # the same bytes; training stays apart
-    assert pjd["stored_mb"] <= pjz["stored_mb"] < pj["stored_mb"] and pjd["train_mb"] > 0 == pjz["train_mb"]
-    for res in (pjz, pjd):
-        assert res["verified_ids"] == 200 and res["stream_all_current_s_cold"] > 0
-    assert pjd["files"] == pj["files"] + 2  # and a dictionary per series, in volumes/dicts/
+    pj, pjz = (record["variants"][f"parallel/{k}"] for k in ("PJ", "PJZ"))
+    assert [v["codec"] for v in (pj, pjz)] == ["none", "zstd"]
+    assert pj["raw_mb"] == pjz["raw_mb"] == pj["stored_mb"] and pjz["stored_mb"] < pj["stored_mb"]
+    assert pjz["verified_ids"] == 200 and pjz["stream_all_current_s_cold"] > 0
 
 
 def test_variant_that_does_not_fit_is_refused_before_it_runs(tmp_path):

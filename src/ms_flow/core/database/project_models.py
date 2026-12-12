@@ -194,17 +194,6 @@ class PayloadRecord(SQLModel, table=True):
     part_length: Optional[int] = None
 
 
-class PayloadDictionary(SQLModel, table=True):
-    """A zstd dictionary of one series, `volumes/dicts/<id>.zdict`."""
-
-    __tablename__ = "ms_payload_dicts"
-    __table_args__ = {"sqlite_autoincrement": True}
-
-    id: Optional[int] = Field(default=None, primary_key=True)
-    series: str = Field(default="", index=True)
-    samples: int = 0
-
-
 # Compatibility aliases
 ShardGeneration = CollectionVersion
 CatalogFile = StrataContainer
@@ -235,11 +224,9 @@ STRATA_CATALOG_TABLES = (
 PAYLOAD_TABLES = (
     PayloadVolume.__table__,
     PayloadRecord.__table__,
-    PayloadDictionary.__table__,
 )
 STRATA_PAYLOAD_TABLES = (
     PayloadRecord.__table__,
-    PayloadDictionary.__table__,
 )
 OPTIONAL_ARTIFACT_TABLES = (
     ProjectArtifactCapability.__table__,

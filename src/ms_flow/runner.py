@@ -149,7 +149,7 @@ def unplain(value, refs: bool = False, _groups=None):
         return base64.b64decode(value["$bytes"])
     if len(value) == 1 and "$payload" in value:
         data, kind, series, codec, raw_length = value["$payload"]
-        return Payload(unplain(data), kind, series, codec, None, raw_length)
+        return Payload(unplain(data), kind, series, codec, raw_length)
     if len(value) == 1 and "$items" in value:
         return {key: unplain(item, refs, groups) for key, item in value["$items"]}
     if "$part" in value:

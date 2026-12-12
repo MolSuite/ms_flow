@@ -51,37 +51,6 @@ def import_guests(params, project):
 When the sink commits, the bytes are already on disk (fdatasync). A crash never
 leaves a row that points to missing bytes.
 
-## Compression dictionaries
-
-A zstd dictionary trained on a series compresses small records much better:
-5.9× against 4.3× without it on real CSV records. It is also faster. Train one
-when a series has enough payloads (10 000 are sampled across the whole series):
-
-```python
-project.payloads.train_dictionary("guests")
-```
-
-A job hands the dictionary to its tasks as a `File`. Executors without the
-project's disk carry it once per job:
-
-```python
-@task()
-def prepare(element: dict) -> dict:
-    csv = build_csv(element["name"])
-    return {"name": element["name"], "structure_payload_id":
-            Payload(csv, series="guests", dictionary=element["dictionary"])}
-
-
-@job(task=prepare, output=table_sink("guests", columns=("name", "structure_payload_id")))
-def import_guests(params, project):
-    dictionary = project.payloads.dictionary("guests")  # None until one is trained
-    return [{"name": name, "dictionary": dictionary} for name in params["names"]]
-```
-
-The dictionary id travels inside each zstd frame, so reading needs nothing
-else. Payloads compressed with an older dictionary stay readable. Compaction
-moves them to the series' current dictionary.
-
 ## Read payloads
 
 ```python

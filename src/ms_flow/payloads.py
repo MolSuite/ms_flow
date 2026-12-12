@@ -7,18 +7,17 @@ next to `project.db`; a row of `ms_payloads` says where. Apps keep only
 
 Volume: a 32-byte header (`MSVOL`, version, volume id, series), then needles.
 Needle: a 16-byte header (crc32, stored length, raw length, codec, flags), then
-the bytes. A volume has one writer and only grows; a sealed volume never changes.
+the bytes. The header keeps the low 32 bits of each length: the row has the whole one. A volume has one writer and only grows; a sealed volume never changes.
 
 Each payload says its codec (`none`, `zlib`, `zstd`), so volumes mix them. A
 `Payload` compresses itself when it is pickled, i.e. in the worker that made it:
 the writer only appends bytes. A `PayloadGroup` stores several payloads as one needle, which
 compresses them better (the outputs of one task, about half); each part keeps its own row and
-id, with its place in the needle's raw bytes (`part_offset`, `part_length`). A zstd frame names its dictionary (`dicts/<id>.zdict`,
-trained per series with `PayloadStore.train_dictionary`), so reading needs no table.
+id, with its place in the needle's raw bytes (`part_offset`, `part_length`).
 
 Maintenance: `check` reports, `release` drops payloads nobody references, `compact`
-copies the live needles of mostly dead volumes to new ones (recompressing them with
-the series' current dictionary) and `repair` clears what crashes leave. Ids never
+copies the live needles of mostly dead volumes to new ones (zlib ones recompressed
+as zstd) and `repair` clears what crashes leave. Ids never
 change: compacting rewrites the location of a row, with compare-and-set (I6).
 
 POSIX only (pread/pwritev). Nothing here imports SQL at module level: tasks
@@ -62,10 +61,9 @@ CODECS = {"none": CODEC_NONE, "zlib": CODEC_ZLIB, "zstd": CODEC_ZSTD}
 DEFAULT_CODEC = "zstd"
 ZLIB_LEVEL = 6
 ZSTD_LEVEL = 3
-DICT_SIZE = 112_640  # zstd's default dictionary size
-DICT_SAMPLES = 10_000
 _VOLUME_HEADER = struct.Struct("<5sBHQ16s")  # magic, version, reserved, volume id, series
 _NEEDLE = struct.Struct("<IIIHH")  # crc32, stored length, raw length, codec, flags
+_LOW32 = 0xFFFF_FFFF  # the needle's lengths are uint32; a longer payload keeps the low bits there
 HEADER = _VOLUME_HEADER.size
 NEEDLE = _NEEDLE.size
 _IOV_MAX = 1024
@@ -98,16 +96,13 @@ class PayloadCorrupt(Exception):
 class Payload:
     """Bytes to store. `series` groups payloads with the same lifetime in the same volumes.
 
-    `codec` is `none`, `zlib` or `zstd`; `dictionary` is the path of a zstd dictionary
-    (`PayloadStore.dictionary(series)`, a `File` a job hands its tasks). `raw_length` is set
-    once `data` holds the compressed bytes: pickling compresses, so it happens in the worker.
+    `codec` is `none`, `zlib` or `zstd`. `raw_length` is set once `data` holds the compressed bytes: pickling compresses, so it happens in the worker.
     """
 
     data: bytes
     kind: str = ""
     series: str = "default"
     codec: str = DEFAULT_CODEC
-    dictionary: str | None = None
     raw_length: int | None = None
 
     def packed(self) -> Payload:
@@ -116,8 +111,7 @@ class Payload:
             return self
         if self.codec not in CODECS:
             raise ValueError(f"unknown codec {self.codec!r}; one of {sorted(CODECS)}")
-        return Payload(_compress(self.codec, self.data, self.dictionary), self.kind, self.series, self.codec,
-                       None, len(self.data))
+        return Payload(_compress(self.codec, self.data), self.kind, self.series, self.codec, len(self.data))
 
     def raw(self) -> bytes:
         """`data` uncompressed, on either side of a pickle (a sink that keeps the bytes elsewhere
@@ -126,7 +120,7 @@ class Payload:
 
     def __reduce__(self):
         packed = self.packed()
-        return Payload, (packed.data, packed.kind, packed.series, packed.codec, None, packed.raw_length)
+        return Payload, (packed.data, packed.kind, packed.series, packed.codec, packed.raw_length)
 
 
 class PayloadGroup:
@@ -137,11 +131,10 @@ class PayloadGroup:
     group once. Pickling compresses the parts as one, in the worker, like a `Payload`.
     """
 
-    __slots__ = ("kind", "series", "codec", "dictionary", "parts", "_packed", "_raw")
+    __slots__ = ("kind", "series", "codec", "parts", "_packed", "_raw")
 
-    def __init__(self, kind: str = "", series: str = "default", codec: str = DEFAULT_CODEC,
-                 dictionary: str | None = None):
-        self.kind, self.series, self.codec, self.dictionary = kind, series, codec, dictionary
+    def __init__(self, kind: str = "", series: str = "default", codec: str = DEFAULT_CODEC):
+        self.kind, self.series, self.codec = kind, series, codec
         self.parts: list[bytes] = []  # raw bytes, until packed
         self._packed: tuple[Payload, list[int]] | None = None
         self._raw: bytes | None = None  # a received group's parts, uncompressed once
@@ -158,7 +151,7 @@ class PayloadGroup:
     def packed(self) -> tuple[Payload, list[int]]:
         """The parts as one compressed `Payload`, and the raw length of each part."""
         if self._packed is None:
-            whole = Payload(b"".join(self.parts), self.kind, self.series, self.codec, self.dictionary)
+            whole = Payload(b"".join(self.parts), self.kind, self.series, self.codec)
             return whole.packed(), [len(part) for part in self.parts]
         return self._packed
 
@@ -216,32 +209,30 @@ def _zstd():
 
 
 def _decompress(codec: str, data: bytes, raw_length: int) -> bytes:
-    """What `_compress` made, back. A frame made with a dictionary is read by its `PayloadStore`."""
+    """What `_compress` made, back."""
     if codec == "none":
         return bytes(data)
     if codec == "zlib":
         return zlib.decompress(data)
-    zstandard = _zstd()
-    if zstandard.get_frame_parameters(data).dict_id:
-        raise ValueError("a payload compressed with a zstd dictionary is read by its PayloadStore")
-    cache = _codecs.__dict__.setdefault("decompressors", {})
-    if None not in cache:
-        cache[None] = zstandard.ZstdDecompressor()
-    return cache[None].decompress(data, max_output_size=raw_length)
+    if _zstd().get_frame_parameters(data).dict_id:  # zstd dictionaries were dropped 2026-12
+        raise ValueError("a payload compressed with a zstd dictionary is no longer supported")
+    return _zstd_decompressor().decompress(data, max_output_size=raw_length)
 
 
-def _compress(codec: str, data: bytes, dictionary: str | None) -> bytes:
+def _zstd_decompressor():
+    if (decompressor := getattr(_codecs, "decompressor", None)) is None:
+        decompressor = _codecs.decompressor = _zstd().ZstdDecompressor()
+    return decompressor
+
+
+def _compress(codec: str, data: bytes) -> bytes:
     if codec == "none":
         return bytes(data)
     if codec == "zlib":
         return zlib.compress(data, ZLIB_LEVEL)
-    cache = _codecs.__dict__.setdefault("compressors", {})
-    key = os.fspath(dictionary) if dictionary else None
-    if key not in cache:
-        zstandard = _zstd()
-        dict_data = zstandard.ZstdCompressionDict(Path(key).read_bytes()) if key else None
-        cache[key] = zstandard.ZstdCompressor(level=ZSTD_LEVEL, dict_data=dict_data)
-    return cache[key].compress(data)
+    if (compressor := getattr(_codecs, "compressor", None)) is None:
+        compressor = _codecs.compressor = _zstd().ZstdCompressor(level=ZSTD_LEVEL)
+    return compressor.compress(data)
 
 
 class _Volume:
@@ -273,12 +264,11 @@ class _Transaction:
 
 @dataclass
 class Report:
-    """What `PayloadStore.check` found. Only `broken` and `missing_dicts` are errors (I5):
+    """What `PayloadStore.check` found. Only `broken` is an error (I5):
     the rest is garbage that `repair` clears."""
 
     broken: dict[int, str] = field(default_factory=dict)  # payload id -> why its bytes cannot be read
     missing_volumes: list[int] = field(default_factory=list)  # with rows; their ids are in `broken`
-    missing_dicts: list[int] = field(default_factory=list)  # zstd dictionaries listed without a file
     unreferenced: list[int] = field(default_factory=list)  # payload rows no app row points to
     empty: list[int] = field(default_factory=list)  # sealed or trash volumes without rows
     orphans: list[int] = field(default_factory=list)  # volume files without a row and without a writer
@@ -287,7 +277,7 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return not (self.broken or self.missing_dicts)
+        return not self.broken
 
     @property
     def clean(self) -> bool:
@@ -425,7 +415,7 @@ class PayloadStore:
                 volume = self._volume_for(tx, cursor, payload.series, NEEDLE + size)
                 crc = zlib.crc32(data)
                 pending.setdefault(volume, [volume.end, []])[1] += (
-                    _NEEDLE.pack(crc, size, payload.raw_length, codec, 0),
+                    _NEEDLE.pack(crc, size & _LOW32, payload.raw_length & _LOW32, codec, 0),
                     data,
                 )
                 row = (volume.id, volume.end, size, payload.raw_length, codec, crc, payload.kind)
@@ -676,13 +666,13 @@ class PayloadStore:
                 return self._stored(payload_id, moved, retry - 1)
             raise PayloadCorrupt(payload_id, f"volume {volume_id} is missing") from None
         try:
-            buffer = os.pread(entry[0], NEEDLE + length, offset)
+            buffer = _pread_all(entry[0], NEEDLE + length, offset)
         finally:
             self._release(entry)
         if len(buffer) != NEEDLE + length:
             raise PayloadCorrupt(payload_id, f"truncated in volume {volume_id}")
         data = memoryview(buffer)[NEEDLE:]
-        if _NEEDLE.unpack_from(buffer)[:4] != (crc, length, raw_length, codec) or zlib.crc32(data) != crc:
+        if _NEEDLE.unpack_from(buffer)[:4] != (crc, length & _LOW32, raw_length & _LOW32, codec) or zlib.crc32(data) != crc:
             raise PayloadCorrupt(payload_id, f"checksum mismatch in volume {volume_id}")
         return data, location
 
@@ -697,78 +687,14 @@ class PayloadStore:
 
     def _decompressor(self, payload_id: int, data) -> Any:
         zstandard = _zstd()
-        dict_id = zstandard.get_frame_parameters(data).dict_id
-        cache = _codecs.__dict__.setdefault("decompressors", {})
-        key = (self.directory, dict_id)
-        if key not in cache:
-            dict_data = None
-            if dict_id:
-                path = self.directory / "dicts" / f"{dict_id}.zdict"
-                try:
-                    dict_data = zstandard.ZstdCompressionDict(path.read_bytes())
-                except FileNotFoundError:
-                    raise PayloadCorrupt(payload_id, f"its zstd dictionary {path} is missing") from None
-            cache[key] = zstandard.ZstdDecompressor(dict_data=dict_data)
-        return cache[key]
-
-    # -- dictionaries ----------------------------------------------------
-
-    def train_dictionary(self, series: str, samples: int = DICT_SAMPLES, size: int = DICT_SIZE):
-        """Train a zstd dictionary on `samples` payloads spread over `series` (the head of a
-        dataset is not like the rest of it) and make it the series' current one: a `File`."""
-        import random
-
-        from ms_flow.engine.files import File
-
-        with self.engine.connect() as conn:
-            if self._has_volumes_table(conn):
-                ids = [r[0] for r in conn.exec_driver_sql(
-                    "SELECT p.id FROM ms_payloads p JOIN ms_volumes v ON v.id = p.volume_id "
-                    "WHERE v.series = ? "
-                    "UNION ALL "
-                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.container_id "
-                    "WHERE c.role = ?",
-                    (series, f"payload:{series}"),
-                )]
-            else:
-                ids = [r[0] for r in conn.exec_driver_sql(
-                    "SELECT p.id FROM ms_payloads p JOIN ms_containers c ON c.id = p.container_id "
-                    "WHERE c.role = ?",
-                    (f"payload:{series}",),
-                )]
-        if len(ids) < 100:
-            raise ValueError(f"series {series!r} has {len(ids)} payloads; a dictionary needs a few thousand")
-        picked = sorted(random.Random(0).sample(ids, min(samples, len(ids))))
-        data = [b for _, b in self.iter_bytes(picked)]
-        with self.engine.begin() as conn:
-            dict_id = conn.exec_driver_sql(
-                "INSERT INTO ms_payload_dicts (series, samples) VALUES (?, ?)",
-                (series, len(data))).lastrowid
-            trained = _zstd().train_dictionary(size, data, dict_id=dict_id)
-            path = self.directory / "dicts" / f"{dict_id}.zdict"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_name(path.name + ".part")
-            with open(part, "wb") as file:
-                file.write(trained.as_bytes())
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(part, path)
-            _fsync_dir(path.parent)
-        return File(path)
-
-    def dictionary(self, series: str):
-        """The current zstd dictionary of `series` as a `File`, or None if it has none yet."""
-        from ms_flow.engine.files import File
-
-        with self.engine.connect() as conn:
-            row = conn.exec_driver_sql(
-                "SELECT max(id) FROM ms_payload_dicts WHERE series = ?", (series,)).scalar()
-        return None if row is None else File(self.directory / "dicts" / f"{row}.zdict")
+        if zstandard.get_frame_parameters(data).dict_id:  # zstd dictionaries were dropped 2026-12
+            raise PayloadCorrupt(payload_id, "it was compressed with a zstd dictionary, no longer supported")
+        return _zstd_decompressor()
 
     # -- maintenance -----------------------------------------------------
 
     def check(self, full: bool = False) -> Report:
-        """What is wrong or left over; `full` also reads every needle (crc32, codec, dictionary)."""
+        """What is wrong or left over; `full` also reads every needle (crc32, codec)."""
         report = Report()
         with self.engine.connect() as conn:
             volumes = (
@@ -784,7 +710,6 @@ class PayloadStore:
             ext_refs = self._external_referenced_ids()
             report.unreferenced = [r[0] for r in conn.exec_driver_sql(
                 f"SELECT id FROM ms_payloads WHERE {self._unreferenced()}") if int(r[0]) not in ext_refs]
-            dicts = [r[0] for r in conn.exec_driver_sql("SELECT id FROM ms_payload_dicts")]
         short = {}  # volume id -> its size on disk, when rows point past it
         for volume_id, (state, size) in volumes.items():
             live, end = stats.get(volume_id, (0, HEADER))
@@ -822,7 +747,6 @@ class PayloadStore:
                             error = str(failure)
                     if error is not None and pid not in report.broken:
                         report.broken[pid] = error
-        report.missing_dicts = [d for d in dicts if not (self.directory / "dicts" / f"{d}.zdict").exists()]
         known = set(volumes)
         report.orphans = sorted(volume_id for volume_id in self._volume_files()
                                 if volume_id not in known and self._unowned(volume_id))
@@ -864,7 +788,7 @@ class PayloadStore:
     def compact(self, min_dead: float = 0.5, small: int | None = None, order_by: str | None = None) -> dict:
         """Copy the live needles of sealed volumes with at least `min_dead` dead bytes (or of two or
         more volumes of a series under `small` bytes, a quarter of VOLUME_SIZE by default) to new volumes, move their rows there and
-        delete the old ones. Needles are recompressed with the series' current dictionary.
+        delete the old ones. zlib needles are recompressed as zstd.
 
         `order_by` is SQL that gives payload ids in the order wanted next to each other on disk
         (`SELECT current_payload_id FROM items ORDER BY score`); the rest keep theirs.
@@ -909,8 +833,6 @@ class PayloadStore:
             if order_by and rows:
                 rank = {r[0]: i for i, r in enumerate(conn.exec_driver_sql(order_by)) if r[0] is not None}
                 rows.sort(key=lambda r: rank.get(r[0], len(rank)))  # stable: the rest stay in location order
-        dictionary = self.dictionary(series)
-        dict_id = int(Path(dictionary).stem) if dictionary else 0
         targets, moved, buffers, volume, offset = [], [], [], None, 0
         copied: dict[tuple, tuple] = {}  # (old volume, old offset) -> its new location: a group moves once
         try:
@@ -924,8 +846,8 @@ class PayloadStore:
                     continue
                 old_volume, old_offset, length, raw_length, codec, crc = location
                 stats["read_mb"] += (NEEDLE + length) / 1e6
-                if codec != CODEC_NONE and (codec != CODEC_ZSTD or _zstd().get_frame_parameters(data).dict_id != dict_id):
-                    data = _compress("zstd", self._decode(pid, data, codec, raw_length), dictionary)  # V5-7
+                if codec == CODEC_ZLIB:
+                    data = _compress("zstd", self._decode(pid, data, codec, raw_length))  # V5-7
                     codec, crc = CODEC_ZSTD, zlib.crc32(data)
                 if volume is None or (volume.end > HEADER and volume.end + NEEDLE + len(data) > VOLUME_SIZE):
                     if buffers:
@@ -935,7 +857,7 @@ class PayloadStore:
                     targets.append(volume)
                 if not buffers:
                     offset = volume.end
-                buffers += (_NEEDLE.pack(crc, len(data), raw_length, codec, 0), data)
+                buffers += (_NEEDLE.pack(crc, len(data) & _LOW32, raw_length & _LOW32, codec, 0), data)
                 copied[(old_volume, old_offset)] = new = (volume.id, volume.end, len(data), raw_length, codec, crc)
                 moved.append((*new, pid, old_volume, old_offset))
                 volume.end += NEEDLE + len(data)
@@ -1206,6 +1128,16 @@ _NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE 
 def _part(raw: bytes, location: tuple) -> bytes:
     start, length = location[6:8]
     return raw if start is None else raw[start : start + length]
+
+
+def _pread_all(fd: int, length: int, offset: int) -> bytes:
+    """`length` bytes at `offset`, fewer only at the end of the file: one pread returns at most
+    about 2 GiB on Linux."""
+    parts, done = [], 0
+    while done < length and (part := os.pread(fd, length - done, offset + done)):
+        parts.append(part)
+        done += len(part)
+    return parts[0] if len(parts) == 1 else b"".join(parts)
 
 
 def _write_all(fd: int, buffers: list, offset: int) -> None:

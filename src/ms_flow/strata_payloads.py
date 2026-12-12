@@ -6,7 +6,7 @@ Design invariants:
   eliminate pre-write SQLite ID allocation.
 - Writes encode and compress (only if not already packed by a worker) outside the SQLite write
   lock; the append and ``fdatasync`` run under it, in the catalog transaction.
-- Worker-packed ``Payload`` and ``PayloadGroup`` frames (including zstd dictionary frames) are
+- Worker-packed ``Payload`` and ``PayloadGroup`` frames are
   stored verbatim without parent decompression/recompression and without Arrow IPC double
   compression (``compress=False``).
 - Reads cache validated ``(.arrows.index, head, fd)`` per container, coalesce multi-shard reads
@@ -593,7 +593,7 @@ def _decode(payload_id: int, data, codec: int, raw_length: int) -> bytes:
     if codec == CODEC_ZSTD:
         zstandard = _zstd()
         if zstandard.get_frame_parameters(data).dict_id:
-            raise PayloadCorrupt(payload_id, "its zstd dictionary does not travel with the container")
+            raise PayloadCorrupt(payload_id, "it was compressed with a zstd dictionary, no longer supported")
         return zstandard.ZstdDecompressor().decompress(data, max_output_size=raw_length)
     raise PayloadCorrupt(payload_id, f"unknown codec {codec}")
 
@@ -701,7 +701,7 @@ def check(store: Any, report, *, full: bool) -> None:
                     report.dead[row.id] = round(dead, 4)
                 if full:
                     committed = index.slice(0, row.n_shards).to_pylist()
-                    # Verify Arrow stream integrity + decode every live row's codec/dictionary.
+                    # Verify Arrow stream integrity + decode every live row's codec.
                     live_rows = conn.exec_driver_sql(
                         "SELECT id, shard, row FROM ms_payloads WHERE container_id=? ORDER BY shard, row",
                         (row.id,),

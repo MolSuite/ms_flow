@@ -38,10 +38,10 @@ def data(key: str) -> bytes:
     return (f"{key}\n" * 40).encode()
 
 
-def add(store, project, keys, codec="none", dictionary=None):
+def add(store, project, keys, codec="none"):
     """Payloads and the app rows that point to them, in one transaction (I2)."""
     with project.get_session() as session:
-        ids = store.put(session, [Payload(data(k), series="guests", codec=codec, dictionary=dictionary) for k in keys])
+        ids = store.put(session, [Payload(data(k), series="guests", codec=codec) for k in keys])
         conn = session.connection()
         for key, pid in zip(keys, ids):
             conn.exec_driver_sql("INSERT INTO app_items (key, payload_id) VALUES (?, ?)", (key, pid))
@@ -138,22 +138,17 @@ def test_compact_follows_order_by(project):
     store.close()
 
 
-def test_compact_recompresses_with_the_series_dictionary(project, monkeypatch):
+def test_compact_recompresses_zlib_as_zstd(project, monkeypatch):
     monkeypatch.setattr(P, "VOLUME_SIZE", 1 << 20)
     store = PayloadStore(project)
     add(store, project, [f"spc{i}" for i in range(400)], codec="zlib")
     add(store, project, [f"x{i}" for i in range(400)], codec="zstd")
-    dictionary = store.train_dictionary("guests", samples=400, size=4096)
     store.release(drop(project, [f"spc{i}" for i in range(0, 400, 2)]))
     with project.engine.begin() as c:  # seal it, as a full volume would be
         c.exec_driver_sql("UPDATE ms_volumes SET state = 'sealed'")
     store.compact(min_dead=0.1)
     codecs = {r[0] for r in rows(project, "SELECT codec FROM ms_payloads")}
     assert codecs == {P.CODEC_ZSTD}
-    zstandard = P._zstd()
-    dict_ids = {zstandard.get_frame_parameters(store._stored(pid, loc)[0]).dict_id
-                for pid, *loc in rows(project, 'SELECT id, volume_id, "offset", length, raw_length, codec, crc32 FROM ms_payloads')}
-    assert dict_ids == {int(os.path.basename(dictionary).split(".")[0])}
     same_bytes(store, project)
     store.close()
 
@@ -213,17 +208,6 @@ def test_corrupt_bytes_are_listed_by_full_check_and_never_returned(project):
     store.compact(min_dead=0.0)  # a corrupt needle is never copied: it stays, and so does its volume
     assert rows(project, "SELECT volume_id FROM ms_payloads WHERE id = ?", (ids["k5"],)) == [(volume,)]
     assert store.path(volume).exists() and list(store.check(full=True).broken) == [ids["k5"]]
-    store.close()
-
-
-def test_missing_dictionary_is_named_by_check(project):
-    store = PayloadStore(project)
-    add(store, project, [f"k{i}" for i in range(200)], codec="zstd")
-    dictionary = store.train_dictionary("guests", samples=200, size=2048)
-    pid = add(store, project, ["new"], codec="zstd", dictionary=dictionary)["new"]
-    os.unlink(dictionary)
-    report = store.check(full=True)
-    assert report.missing_dicts and "dictionary" in report.broken[pid] and not report.ok
     store.close()
 
 

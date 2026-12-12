@@ -29,13 +29,11 @@ parallel: `--workers` loky processes produce the payloads and one parent writes 
       through `iter_bytes` (an export)
 
   PJZ PJ with zstd payloads, compressed in the workers (V5)
-  PJD PJ with zstd and a dictionary per series, trained first on `--sample`'s train.pkl (V5)
   PM  PJZ in volumes of 64 MB, then, cold: check(full), the app deletes half the specimens,
       release, and compact (V4-10)
 
 `--sample DIR` replaces the synthetic payloads with real ones: DIR/bench.pkl is `{"csv": [...], "tsv": [...],
-"layout": [...]}` (original and current are CSV), cycled over the specimens; DIR/train.pkl, the same shape and
-disjoint, trains PJD's dictionaries. Without it the payloads are random hex and compress about 1.8x.
+"layout": [...]}` (original and current are CSV), cycled over the specimens. Without it the payloads are random hex and compress about 1.8x.
 
 `durable_s` is `import_s` plus the `sync` right after it: the time until the import is on the disk. Variants that never
 sync (HT, PSN) otherwise finish in the page cache whenever the data fits in RAM.
@@ -77,8 +75,8 @@ VOL_MAX = 256 << 20
 FLUSH_EVERY = 16  # results per index commit in the parallel import, as ms_flow output_flush_every
 COUPLED_FRACTION = 0.2
 SPARE = 1_500_000_000  # bytes that must stay free after a variant
-VARIANTS = {"serial": ("HT", "H", "RT", "PS", "PSN"), "parallel": ("VP", "VC", "RT", "PJ", "PJZ", "PJD", "PM")}
-JOB_CODECS = {"PJ": "none", "PJZ": "zstd", "PJD": "zstd-dict", "PM": "zstd"}
+VARIANTS = {"serial": ("HT", "H", "RT", "PS", "PSN"), "parallel": ("VP", "VC", "RT", "PJ", "PJZ", "PM")}
+JOB_CODECS = {"PJ": "none", "PJZ": "zstd", "PM": "zstd"}
 PM_VOLUME_MB = 64  # so that 100k specimens fill sealed volumes, the only ones compact touches
 SAMPLE_KIND = {"original": "csv", "current": "csv", "tsv": "tsv", "layout": "layout"}
 # The payloads come from this pool; seeded, so every process (a loky worker, a test) produces the same bytes.
@@ -339,13 +337,12 @@ def verify_store(project, store, n, is_coupled):
 
 def store_rows(start, stop, config=None):
     """PJ, in a worker: the rows of one chunk, each with its `Payload`s, as an DemoApp task would return them.
-    `config`: the sample directory, the codec and the dictionary of each series (PJZ, PJD)."""
+    `config`: the sample directory, and the codec (PJZ)."""
     from ms_flow.payloads import Payload
 
     config = config or {}
     use_sample(config.get("sample"))
     codec = "none" if config.get("codec", "none") == "none" else "zstd"
-    dicts = config.get("dicts") or {}
     rng = random.Random(start)
     rows = []
     for i in range(start, stop):
@@ -355,7 +352,7 @@ def store_rows(start, stop, config=None):
             row[f"{k}_payload_id"] = None
         for k in kinds_for(i, coupled_hash):
             series = "layouts" if k == "layout" else "guests"
-            row[f"{k}_payload_id"] = Payload(payload(i, k), kind=k, series=series, codec=codec, dictionary=dicts.get(series))
+            row[f"{k}_payload_id"] = Payload(payload(i, k), kind=k, series=series, codec=codec)
         rows.append(row)
     return rows
 
@@ -392,7 +389,7 @@ def read_all_job(root, n, dev):
 
 def maintain_job(root, dev):
     """PM, cold: check(full), then the app deletes every other specimen, releases their payloads and
-    compacts. MB/s of compact is of live needles read (and written as they are: no dictionary)."""
+    compacts. MB/s of compact is of live needles read (and written as they are)."""
     from ms_flow.core.database import ProjectStore
     from ms_flow.payloads import PayloadStore
 
@@ -426,25 +423,8 @@ def maintain_job(root, dev):
     return res
 
 
-def train_dictionaries(project, sample):
-    """PJD: each series gets a dictionary trained on train.pkl, stored as payloads first, as an app would."""
-    import pickle
-
-    from ms_flow.payloads import Payload
-
-    with open(Path(sample) / "train.pkl", "rb") as f:
-        train = pickle.load(f)
-    dicts = {}
-    for series, kinds in (("guests", ("csv", "tsv")), ("layouts", ("layout",))):
-        with project.get_session() as session:
-            project.payloads.put(session, [Payload(r, series=series) for k in kinds for r in train[k]])
-            session.commit()
-        dicts[series] = str(project.payloads.train_dictionary(series))
-    return dicts
-
-
 def measure_job(root, n, workers, quick, dev=None, codec="none", sample=None, maintain=False):
-    """PJ: the import as a job of the engine writes it (V2-12); PJZ/PJD with zstd (V5); PM then maintains it (V4)."""
+    """PJ: the import as a job of the engine writes it (V2-12); PJZ with zstd (V5); PM then maintains it (V4)."""
     from ms_flow import payloads
     from ms_flow.engine import Engine, Flow, ProcessExecutor, job, task
     from ms_flow.sinks import table_sink
@@ -453,8 +433,7 @@ def measure_job(root, n, workers, quick, dev=None, codec="none", sample=None, ma
 
     store_chunk = task()(tasks.store_chunk)
     project = store_project(root)
-    config = {"sample": str(sample) if sample else None, "codec": codec,
-              "dicts": train_dictionaries(project, sample) if codec == "zstd-dict" else {}}
+    config = {"sample": str(sample) if sample else None, "codec": codec}
     with project.engine.connect() as c:  # the training payloads stay out of raw_mb/stored_mb
         first = c.exec_driver_sql("SELECT coalesce(max(id), 0) FROM ms_payloads").scalar() + 1
     output = table_sink("specimens", columns=("id", "mw", "logp", "score", *(f"{k}_payload_id" for k in KINDS)))
@@ -935,15 +914,13 @@ def main(argv=None):
     ap.add_argument("--quick", action="store_true", help="small n, and check 200 specimens read back identical; not comparable")
     args = ap.parse_args(argv)
 
-    # PJZ/PJD/PM only on request: the codecs want --sample, the synthetic pool is not statistics
+    # PJZ/PM only on request: the codecs want --sample, the synthetic pool is not statistics
     variants = args.variants.split(",") if args.variants else [v for v in VARIANTS[args.mode]
-                                                               if v not in ("PJZ", "PJD", "PM")]
+                                                               if v not in ("PJZ", "PM")]
     if bad := [v for v in variants if v not in VARIANTS[args.mode]]:
         ap.error(f"{args.mode} has no variant {bad}; choose from {','.join(VARIANTS[args.mode])}")
     if args.sample and (other := [v for v in variants if v not in JOB_CODECS]):
         ap.error(f"--sample is for {','.join(JOB_CODECS)}; not {other}")  # the other variants generate in their own workers
-    if "PJD" in variants and not args.sample:
-        ap.error("PJD trains its dictionaries on <sample>/train.pkl: give --sample")
     use_sample(args.sample)
     n = args.n or (3000 if args.quick else 100_000)
     data_dir = args.data_dir.resolve()
