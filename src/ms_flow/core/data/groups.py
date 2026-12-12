@@ -252,6 +252,14 @@ class GroupedTable:
         entries = self._state(group)[1]
         return sum(1 for cut in self._dead_rows(group, entries, self.deleted()) if cut) + len(self.runs(group))
 
+    def crowding(self) -> int:
+        """The most shards one id range is spread over, in any group: what a read of it opens."""
+        most = 0
+        for group in self.groups:
+            ranges = np.array([entry.k for entry in self._state(group)[1]], dtype=np.int64)
+            most = max(most, int(np.unique(ranges, return_counts=True)[1].max()) if len(ranges) else 0)
+        return most
+
     def version(self) -> tuple:
         """Changes with any write, delete, repack or protocol: comparable, not ordered."""
         protocols = tuple(sorted(int(row.id) for row in _registry(self.db).find(entity_kind=KIND, status=ACTIVE)
@@ -594,12 +602,14 @@ class GroupedTable:
                 covered[(entry.k, name)] = covered.get((entry.k, name), IdSet()) | keys
         return out
 
-    def repack(self, groups: Sequence[str] | None = None) -> list[str]:
+    def repack(self, groups: Sequence[str] | None = None, *, crowded: int | None = None) -> list[str]:
         """Drop the rows no read can see (deleted, or written again later) and keep the write
         structure: each shard stays as it was written, copied as bytes when all its rows live,
         rewritten without the dead ones when some do, gone when none does. Groups with no dead
         rows are left alone. When every group is repacked the tombstones go too. Returns the
-        groups rewritten. Tables with writes of the old layout fold into one shard per range."""
+        groups rewritten. Tables with writes of the old layout fold into one shard per range.
+        ``crowded``: a range spread over more shards than this is joined into one (many small
+        writes of narrow rows); not for heavy columns, whose bytes it rewrites."""
         self.flush()
         groups = list(self.groups) if groups is None else list(groups)
         dead = self.deleted()
@@ -612,12 +622,24 @@ class GroupedTable:
                     continue
                 entries = self._state(group)[1]
                 gone = self._dead_rows(group, entries, dead)
-                if not any(gone):
+                ranges, spread = np.unique(np.array([e.k for e in entries], dtype=np.int64), return_counts=True)
+                joined = set() if crowded is None else {int(k) for k in ranges[spread > crowded]}
+                if not joined and not any(gone):
                     continue
                 new = catalog.create_version(self.db, collection=self._collection(group), step="repack")
                 held, size = [], 0
                 head = zlib.crc32(self._schema(group).serialize())  # raw bytes only under their own schema
+                for k in sorted(joined):
+                    within = IdSet.from_ids(np.arange(k * self.span, (k + 1) * self.span))
+                    for table in self.batches(self.groups[group].names, ids=within):
+                        held += self._encode(group, table, None)
+                        size += table.nbytes
+                    if size >= BUFFER_BYTES:
+                        self._commit(group, new, held)
+                        held, size = [], 0
                 for entry, cut in zip(entries, gone):
+                    if entry.k in joined:
+                        continue
                     if not cut and entry.info["head_crc"] == head:  # every row lives: copied as bytes
                         held.append((dict(entry.row), container.read_raw(entry.path, entry.row)))
                         size += entry.row["length"]

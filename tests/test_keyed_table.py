@@ -100,3 +100,82 @@ def test_sorted_index_answers_isin(tmp_path):
     index = SortedIndex("v", np.array([1, 1, 2, 5, 5, 5, 9]), np.array([10, 3, 4, 7, 1, 2, 8]))
     assert index.answer(col("v").isin([5, 1, 4])).ids().tolist() == [1, 2, 3, 7, 10]
     assert not index.answer(col("v").isin([4]))
+
+
+def test_rows_without_an_id_are_found_by_key_or_new(db):
+    t = table(db)
+    keys = lambda ids, mols, sites: pa.table({"id": pa.array(ids, pa.int64()), "mol": mols, "site": sites})  # noqa: E731
+    a = t.upsert(keys([None, 900, None], [1, 2, 3], ["A", "A", None]))
+    assert a[1] == 900 and len(set(a)) == 3
+    b = t.upsert(keys([None] * 5, [1, 2, 3, 3, 4], ["A", "A", None, None, "B"]))
+    assert b[0] == a[0] and b[1] == 900  # known keys
+    assert len({*a, *b}) == 6  # a key with a null names no row: new each time
+    free = Table(db, "free", {"rows": pa.schema([("v", pa.int64())])})
+    assert len(set(free.upsert(pa.table({"v": [1, 1]})))) == 2
+    assert t.delete([int(a[0]), 123456]) == 1  # only what there was
+
+
+def test_held_columns_follow_every_change(db, monkeypatch):
+    from ms_flow.core.data import container, keyed
+
+    rng = np.random.default_rng(3)
+    t = Table(db, "held", {"main": pa.schema([("run", pa.int64()), ("score", pa.float64())]),
+                           "extra": pa.schema([("note", pa.string())])}, folder="some/held")
+    truth: dict[int, dict] = {}
+
+    def write(ids, **columns):
+        t.upsert(pa.table({"id": pa.array(ids, pa.int64()), **columns}))
+        for at, i in enumerate(ids):
+            truth.setdefault(int(i), {"id": int(i), "run": None, "score": None, "note": None}).update(
+                {k: v[at] for k, v in columns.items()})
+
+    def same():
+        want = [truth[i] for i in sorted(truth)]
+        assert t.read().to_pylist() == want
+        assert t.read(["score"], where=col("run") == 2).to_pylist() == [
+            {"id": r["id"], "score": r["score"]} for r in want if r["run"] == 2]
+        assert len(t.read(ids=t.ids(col("run") == 1))) == sum(r["run"] == 1 for r in want)
+
+    for span in (keyed.SPAN, 0):  # a small table is held whole; of a big one only the tested columns
+        monkeypatch.setattr(keyed, "SPAN", span)
+        keyed._HELD.clear()
+        for step in range(14):
+            ids = np.unique(rng.integers(step * 10, 200, 20))
+            ids = [int(i) for i in ids if int(i) in truth or span]
+            write(ids, run=[int(x) for x in rng.integers(0, 4, len(ids))], score=[float(x) for x in rng.normal(size=len(ids))])
+            write(ids[:3], note=[f"n{step}"] * len(ids[:3]))
+            same()
+            if step == 6 and span:
+                gone = sorted(truth)[:5]
+                assert t.delete(gone) == 5
+                for i in gone:
+                    del truth[i]
+                same()
+    with pytest.raises(RuntimeError), db.publish():  # what a rollback takes back is not held
+        write([5000], run=[2], score=[1.0])
+        assert len(t.read(where=col("run") == 2)) == sum(r["run"] == 2 for r in truth.values())
+        raise RuntimeError
+    del truth[5000]
+    same()
+    t.read()
+    monkeypatch.setattr(container, "read_table", None)  # warm: from memory alone
+    same()
+
+
+def test_tidy_joins_a_crowded_range_and_leaves_the_others(db):
+    from ms_flow.strata import open_table, tidy_tables
+
+    t = Table(db, "many", {"rows": pa.schema([("v", pa.int64())])}, folder="some/many")
+    t.upsert(pa.table({"id": pa.array([1 << 20]), "v": [-1]}))  # another range: one shard
+    for i in range(12):
+        t.upsert(pa.table({"id": pa.array(range(i * 5, i * 5 + 10)), "v": [i] * 10}))
+    t.delete([0])
+    want = t.read()
+    assert t.store.crowding() == 12 and tidy_tables(db, ["many", "never written"]) == ["many"]
+    assert t.store.crowding() == 1 and not t.store.deleted() and tidy_tables(db, ["many"]) == []
+    assert t.read().equals(want)
+    from ms_flow.core.data import keyed
+    keyed._HELD.clear()
+    again = open_table(db, "many")
+    assert again.read().to_pylist() == want.to_pylist() and again.store.folder == t.store.folder
+    assert open_table(db, "never written") is None
