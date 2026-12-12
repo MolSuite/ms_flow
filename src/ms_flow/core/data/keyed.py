@@ -82,6 +82,7 @@ class Table:
         """The id of each row's key: the stored one, or new ones (one per distinct new key)."""
         from ms_flow.strata import allocate
 
+        self.store.flush()  # keys held in a buffered write must be seen
         if missing := [k for k in self.key if k not in table.column_names]:
             raise ValueError(f"{self.name}: the key columns {missing} are missing")
         rows = table.select(list(self.key)).append_column("__row", pa.array(np.arange(table.num_rows)))
@@ -225,6 +226,13 @@ class Table:
         return best.select([KEY, *names])
 
     # -- the rest of GroupedTable --------------------------------------------------------------
+
+    def buffered(self):
+        """`GroupedTable.buffered`: many small upserts committed together."""
+        return self.store.buffered()
+
+    def flush(self) -> None:
+        self.store.flush()
 
     def version(self) -> tuple:
         return self.store.version()

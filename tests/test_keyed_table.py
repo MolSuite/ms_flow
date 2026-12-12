@@ -92,3 +92,11 @@ def test_delete_where(db):
     assert [r["mol"] for r in pa.Table.from_batches([*t.scan(["mol"])]).to_pylist()] == [2]
     assert len(t.upsert(rows([1], ["A"], [-4], [False]))) == 1  # a deleted key comes back with a new id
     assert t.count() == 2
+
+
+def test_sorted_index_answers_isin(tmp_path):
+    from ms_flow.table import SortedIndex, col
+    import numpy as np
+    index = SortedIndex("v", np.array([1, 1, 2, 5, 5, 5, 9]), np.array([10, 3, 4, 7, 1, 2, 8]))
+    assert index.answer(col("v").isin([5, 1, 4])).ids().tolist() == [1, 2, 3, 7, 10]
+    assert not index.answer(col("v").isin([4]))

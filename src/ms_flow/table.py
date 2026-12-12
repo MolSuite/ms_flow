@@ -585,6 +585,18 @@ class SortedIndex:
         if op == "and":
             sides = [self.answer(a) for a in args]
             return None if any(s is None for s in sides) else sides[0] & sides[1]
+        if op == "isin" and args[0].op == "col" and args[0].args[0] == self.column:
+            wanted = np.unique(np.asarray([v for v in args[1] if v is not None]))
+            if not len(wanted):
+                return IdSet()
+            a = np.searchsorted(self.values, wanted, "left")
+            b = np.searchsorted(self.values, wanted, "right")
+            hit = b > a
+            if not hit.any():
+                return IdSet()
+            a, n = a[hit], (b - a)[hit]  # one run [a, a + n) of the sorted ids per value found
+            pos = np.repeat(a, n) + np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n)
+            return IdSet.from_ids(np.sort(self.ids[pos]))
         if op not in _COMPARE or op == "!=" or len(args) != 2:
             return None
         a, b = args

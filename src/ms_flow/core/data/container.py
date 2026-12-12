@@ -6,6 +6,7 @@ import os
 import zlib
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
@@ -24,10 +25,13 @@ _INDEX = pa.schema([
     # A number per shard the app may give (its rows' lowest and highest of one value): a reader
     # skips the shards that cannot hold what it looks for. Null: not given, always read.
     ("stat_min", pa.float64()), ("stat_max", pa.float64()),
+    # Per batch of the shard: (offset in the shard, the app's first value, crc) as int64 triples,
+    # so a reader takes only the batches it needs. Null: read the shard whole.
+    ("batches", pa.binary()),
 ])
 _REQUIRED = ("n_batches", "n_records", "base_id", "slot_count")
 _ATTRS = ("base_id", "slot_count", "n_records", "n_dropped", "scope", "origin", "part", "meta", "present",
-          "stat_min", "stat_max")
+          "stat_min", "stat_max", "batches")
 
 
 class Damaged(ValueError):
@@ -128,9 +132,11 @@ def check_schema(schema) -> None:
         walk(field.type)
 
 
-def encode(schema, batches, attrs: dict, *, compress: bool = True) -> tuple[dict, bytes]:
+def encode(schema, batches, attrs: dict, *, compress: bool = True, batch_min=None) -> tuple[dict, bytes]:
     """One shard as the messages a container holds (no schema, no end of stream), with its
-    attributes completed (`n_batches`). Both go to `Appender.commit`."""
+    attributes completed (`n_batches`). Both go to `Appender.commit`. ``batch_min``: the app's
+    first value of each batch (sorted): the shard then keeps where each batch starts
+    (`read_batches`)."""
     if not batches:
         batches = [pa.RecordBatch.from_arrays([pa.array([], field.type) for field in schema], schema=schema)]
     attrs = {name: attrs.get(name) for name in _ATTRS}
@@ -141,11 +147,21 @@ def encode(schema, batches, attrs: dict, *, compress: bool = True) -> tuple[dict
     stamp = {**attrs, "present": attrs["present"].hex() if attrs["present"] is not None else None}
     out = pa.BufferOutputStream()
     options = _write_options() if compress else ipc.IpcWriteOptions(use_threads=False)
+    ends = []
     with ipc.new_stream(out, schema, options=options) as writer:
         for at, batch in enumerate(batches):
             # on the first batch: what rebuilds the index if it is lost
             writer.write_batch(batch, custom_metadata={SHARD: json.dumps(stamp)} if at == 0 else None)
-    data = out.getvalue().to_pybytes()[schema.serialize().size:-8]  # 8: the end of stream
+            ends.append(out.tell())
+    head = schema.serialize().size
+    data = out.getvalue().to_pybytes()[head:-8]  # 8: the end of stream
+    if batch_min is not None:
+        if len(batch_min) != len(batches):
+            raise ValueError("batch_min needs a value per batch")
+        starts = [0, *(end - head for end in ends[:-1])]
+        stops = [*starts[1:], len(data)]
+        attrs["batches"] = np.array([(a, int(m), zlib.crc32(data[a:b])) for a, m, b in zip(starts, batch_min, stops)],
+                                    np.int64).tobytes()
     if len(data) > SHARD_LIMIT:
         raise ValueError(f"a shard is at most {SHARD_LIMIT >> 20} MiB, this one is {len(data) >> 20} MiB")
     return attrs, data
@@ -306,6 +322,39 @@ def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20, *, head=None
             raise Damaged(f"{path}: not the rows the index says")
         yield table if columns is None else table.select(columns)
         at = end
+
+
+def batch_marks(row) -> np.ndarray | None:
+    """``(offset, first value, crc)`` per batch of a shard, or None (read it whole)."""
+    return None if row.get("batches") is None else np.frombuffer(row["batches"], np.int64).reshape(-1, 3)
+
+
+def read_batches(path, info, row, picks, columns=None, *, head=None) -> pa.Table:
+    """Batches ``picks`` (sorted positions) of one shard, each checked against its own crc: one
+    read per run of neighbours, nothing else of the shard read or decoded."""
+    marks = batch_marks(row)
+    if head is None:
+        head = read_head(path, info)
+    fields = _fields(head, path, columns)
+    starts = marks[:, 0]
+    stops = np.append(starts[1:], row["length"])
+    picks = np.asarray(picks)
+    cut = np.flatnonzero(np.diff(picks) != 1) + 1  # runs of neighbouring batches
+    size = int((stops[picks] - starts[picks]).sum())
+    body = bytearray(len(head) + size)
+    body[:len(head)] = head
+    view, put = memoryview(body), len(head)
+    with open(path, "rb", buffering=0) as file:
+        for run in np.split(picks, cut):
+            a, b = int(starts[run[0]]), int(stops[run[-1]])
+            _fill(file, path, row["offset"] + a, view[put:put + b - a])
+            for j in run:
+                n = int(stops[j] - starts[j])
+                if zlib.crc32(view[put:put + n]) & 0xFFFFFFFF != int(marks[j, 2]):
+                    raise Damaged(f"{path}: shard {row['shard']} batch {int(j)} fails its checksum")
+                put += n
+    table = ipc.open_stream(view, options=_read_options(fields)).read_all()
+    return table if columns is None else table.select(columns)
 
 
 def read_table(path, info, rows, columns=None, *, head=None, fd: int | None = None) -> pa.Table:

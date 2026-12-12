@@ -81,7 +81,7 @@ def test_writes_append_to_a_few_big_files(db, tmp_path):
         t.write("state", {"id": [i % 50], "status": [f"v{i}"]})
     files = [p for p in (tmp_path / "molecules/state").rglob("*") if p.is_file()]
     assert len(files) <= 4, files
-    assert t.read(["status"])["status"].to_pylist()[49] == "v299" and t.deltas("state") == 299
+    assert t.read(["status"])["status"].to_pylist()[49] == "v299" and t.deltas("state") == 250
     assert t.repack(["state"]) == ["state"] and t.deltas("state") == 0
 
 
@@ -159,3 +159,56 @@ def test_places_find_the_latest_bytes_and_reads_skip_entries_out_of_range(db, mo
     monkeypatch.setattr(container, "read_table", lambda *a, **k: reads.append(a[2]) or real(*a, **k))
     assert rows(t.read(["blob"], ids=IdSet.from_ids([5]))) == {5: (b"c5",)}
     assert len(reads) == 1  # only the entry whose key range holds 5
+
+
+def test_point_reads_decode_only_their_batches(db, monkeypatch):
+    """A write is cut into small batches; a read of a few ids decodes only the batches holding them."""
+    from ms_flow.core.data import container, groups
+
+    monkeypatch.setattr(groups, "BATCH_BYTES", 64)  # a few rows per batch
+    t = GroupedTable(db, "mols", GROUPS)
+    t.write("state", {"id": list(range(1000)), "status": [f"s{i}" for i in range(1000)],
+                      "score": [float(i) for i in range(1000)]})
+    entry = t._state("state")[1][0]
+    assert len(entry.marks) > 50
+    seen = []
+    real = container.read_batches
+    monkeypatch.setattr(container, "read_batches", lambda *a, **k: seen.append(len(a[3])) or real(*a, **k))
+    got = t.read(["status"], ids=IdSet.from_ids([5, 6, 700]))
+    assert got["status"].to_pylist() == ["s5", "s6", "s700"] and sum(seen) <= 3
+
+
+def test_buffered_writes_commit_together(db):
+    """Many small writes in `buffered`: one shard per range, the last write of an id wins."""
+    t = GroupedTable(db, "mols", GROUPS)
+    with t.buffered():
+        for i in range(100):
+            t.write("state", {"id": [i, i + 1], "status": [f"a{i}", f"b{i}"], "score": [1.0, 2.0]})
+        t.write("state", {"id": [3], "status": ["partial"]})  # names fewer columns: its own shard
+        assert not t._state("state")[1]  # nothing committed yet
+    assert len(t._state("state")[1]) == 2
+    got = rows(t.read(["status", "score"]))
+    with t.buffered():  # a delete inside refreshes the tombstones it checks against
+        t.write("state", {"id": [200], "status": ["z"], "score": [0.0]})
+        t.delete([200])
+        with pytest.raises(ValueError):
+            t.write("state", {"id": [200], "status": ["again"], "score": [0.0]})
+    assert got[0] == ("a0", 1.0) and got[50] == ("a50", 1.0) and got[100] == ("b99", 2.0) and got[3] == ("partial", 1.0) and len(got) == 101
+
+
+def test_repack_keeps_the_write_structure(db):
+    """A repack drops dead rows only: live shards are copied as bytes, the others lose their dead rows."""
+    t = GroupedTable(db, "mols", GROUPS)
+    for a in range(0, 1000, 100):
+        t.write("state", {"id": list(range(a, a + 100)), "status": ["x"] * 100, "score": [0.0] * 100})
+    t.write("state", {"id": [150], "status": ["y"], "score": [1.0]})
+    t.delete([420, 421])
+    before = [(e.row["crc"], e.row["n_records"]) for e in t._state("state")[1]]
+    assert t.deltas("state") == 2
+    assert t.repack() == ["state"] and t.deltas("state") == 0 and not t.deleted()
+    after = [(e.row["crc"], e.row["n_records"]) for e in t._state("state")[1]]
+    assert len(after) == 11 and after[0] == before[0] and after[2] == before[2]  # untouched: same bytes
+    assert after[1][1] == 99 and after[4][1] == 98
+    got = rows(t.read(["status"]))
+    assert len(got) == 998 and got[150] == ("y",) and 420 not in got
+    assert t.repack() == []
