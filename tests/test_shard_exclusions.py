@@ -33,6 +33,22 @@ def test_cuts_add_up_and_undo(tmp_path):
         db.disconnect()
 
 
+def test_a_job_grows_one_cut_per_reason(tmp_path):
+    db = _project(tmp_path)
+    try:
+        first = exclude(db, {1: [1, 2]}, reason="3d", producer_job_id="j", grow=True)
+        assert exclude(db, {1: [3], 2: [9]}, reason="3d", producer_job_id="j", grow=True) == first
+        other = exclude(db, {1: [4]}, reason="prep", producer_job_id="j", grow=True)
+        mine = exclude(db, {1: [5]}, reason="3d")  # no job: a cut of its own
+        assert len({first, other, mine}) == 3
+        assert len(list((tmp_path / "project" / "exclusions").glob("*.arrow"))) == 3  # the old file went
+        out = active_exclusions(db)
+        assert out.in_range(1, 0, 10).tolist() == [1, 2, 3, 4, 5] and out.in_range(2, 0, 10).tolist() == [9]
+        assert next(c for c in list_exclusions(db) if c["id"] == first)["n"] == 4
+    finally:
+        db.disconnect()
+
+
 def test_narrow_drops_whole_shards_and_lists_partial_ones(tmp_path):
     db = _project(tmp_path)
     try:

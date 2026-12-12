@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import bisect
 import json
-from contextlib import suppress
 import math
 import os
 import re
@@ -303,25 +302,11 @@ def append_entries(project_db, folder: Path, version_id: int, role: str, schema:
     its own, and a rollback takes the tail back."""
     if not entries:
         return
-    tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
-    try:
-        container.Appender.create(part_path, schema, durable=False).commit(entries)
-        with catalog.ContainerWriter(project_db, folder, generation_id=version_id, role=role,
-                                     append_in_publication=True) as writer:
-            receipt = catalog.file_row(part_path, role=role, generation_id=version_id, part=uuid4().hex)
-            for res in writer.commit_parts([receipt]):
-                if res.get("error"):
-                    raise RuntimeError(res["error"])
-                if role_mask and res.get("shards"):
-                    cids = {catalog.split_shard_id(s)[0] for s in res["shards"]}
-                    catalog.or_container_role_mask(project_db, cids, role_mask)
-    finally:
-        for p in (part_path, container.index_path(part_path)):
-            p.unlink(missing_ok=True)
-        with suppress(OSError):
-            tmp_dir.rmdir()
+    with catalog.ContainerWriter(project_db, folder, generation_id=version_id, role=role,
+                                 append_in_publication=True) as writer:
+        shards = writer.commit_shards(schema, entries)
+    if role_mask and shards:
+        catalog.or_container_role_mask(project_db, {catalog.split_shard_id(s)[0] for s in shards}, role_mask)
 
 
 class DeltaCollection:

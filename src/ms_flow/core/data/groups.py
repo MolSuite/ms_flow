@@ -79,6 +79,14 @@ def _union(paths: tuple[str, ...]) -> IdSet:
     return out
 
 
+def _dense(row) -> tuple[int, int] | None:
+    """``(first, last)`` id of a shard holding every id between them (unique keys, its stats), else None."""
+    lo, hi, n = row.get("stat_min"), row.get("stat_max"), row.get("n_records")
+    if lo is None or hi is None or not n or int(hi) - int(lo) + 1 != int(n):
+        return None
+    return int(lo), int(hi)
+
+
 class _Run:
     """A write of the old layout: one file per write, registered as an artifact."""
 
@@ -199,9 +207,12 @@ class GroupedTable:
             path = resolve_path(self.db, path)
             info, rows = container.read_index(path)
             new = [_Entry(path, info, row) for row in rows[first:n_rows] if not row["retired"]]
-            if new:
-                keys = container.read_table(path, info, [e.row for e in new], [KEY])[KEY]
+            dense = [_dense(e.row) for e in new]
+            if sparse := [e.row for e, d in zip(new, dense) if d is None]:
+                keys = container.read_table(path, info, sparse, [KEY])[KEY]
                 ids = ids | IdSet.from_ids(keys.to_numpy())
+            if ranges := [d for d in dense if d is not None]:  # no read: the stats say every id
+                ids = ids | IdSet.from_ids(np.concatenate([np.arange(lo, hi + 1) for lo, hi in ranges]))
             entries += new
         out = (sig, entries, ids)
         if self.db.publication is None:  # a catalog seen inside one may still roll back
@@ -229,11 +240,12 @@ class GroupedTable:
                                  if row.artifact_kind.startswith(f"{self.name}:")))
         return (protocols, *(self._containers(group) for group in (*self.groups, DELETED)))
 
-    def written_since(self, version: tuple, columns: Sequence[str]) -> IdSet | None:
+    def written_since(self, version: tuple, columns: Sequence[str], *, deletes: bool = False) -> IdSet | None:
         """The ids written to any of ``columns`` since ``version``, when everything since is
-        appended writes; None when anything else changed (a delete, a repack, a protocol)."""
+        appended writes; None when anything else changed (a delete, a repack, a protocol).
+        ``deletes=True``: deletes since are allowed too (the caller drops `deleted` itself)."""
         now = self.version()
-        if now[0] != version[0] or len(now) != len(version) or now[-1] != version[-1]:
+        if now[0] != version[0] or len(now) != len(version) or (now[-1] != version[-1] and not deletes):
             return None
         out = IdSet()
         for group, (old_ver, old), (new_ver, new) in zip(self.groups, version[1:-1], now[1:-1]):

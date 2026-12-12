@@ -747,7 +747,8 @@ class ContainerWriter:
                             lambda: container.Appender(path).discard_unpublished(committed))
                 self._head = self._appender.head
                 self._app = _header(self._appender.info.get("app"))
-                recount(self.db, self._file_id)
+                if not self.append_in_publication:  # appended: the catalog already says what is committed
+                    recount(self.db, self._file_id)
         except BaseException:
             self.close()
             raise
@@ -876,6 +877,28 @@ class ContainerWriter:
         _step(9)
         return receipts
 
+
+    def commit_shards(self, schema, entries) -> list[int]:
+        """Encoded shards (`container.encode`) of ``schema`` straight into the open container, with
+        no part file between (the caller is the parent, inside its publication): their shard ids."""
+        entries = list(entries)
+        if not entries:
+            return []
+        if self._lock is None:
+            self._open()
+        head = schema.serialize().to_pybytes()
+        if self._appender is not None:
+            length = sum(len(data) for _, data in entries)
+            if (self._head != head or self._app != {}
+                    or self._appender.index.num_rows + len(entries) > MAX_SHARDS
+                    or self._appender.end + length > MAX_BYTES):
+                seal(self.db, self._file_id)
+                self._appender = None
+        if self._appender is None:
+            self._create(head, {})
+        shards = [shard_id(self._file_id, s) for s in self._appender.commit(entries)]
+        recount(self.db, self._file_id, index_summary=self._index_summary)
+        return shards
 
     def retire(self, shards: Iterable[int]) -> list[int]:
         """Out of every read: those of ``shards`` (shard ids) in the container being appended to.
@@ -1014,6 +1037,8 @@ def _excluded(path, groups, exclusions, project_db, *, scopes=None) -> tuple[int
 
     from ms_flow.core.data.shard import file_groups, usable_ids
 
+    if scopes is not None and not scopes:
+        return 0, 0  # cuts are per scope: a file of none has nothing to cut
     if exclusions is None:
         from ms_flow.core.data.exclusions import active_exclusions
 

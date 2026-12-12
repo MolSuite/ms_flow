@@ -36,6 +36,7 @@ from ms_flow.collection_schema import (
 from ms_flow.core.data import catalog, container as ipc, shard as shard_mod
 from ms_flow.core.data.idset import IdSet
 from ms_flow.core.data.groups import GroupedTable, compare as compare_protocols
+from ms_flow.core.data.keyed import Table
 from ms_flow.core.data.overlays import (
     DeltaCollection,
     active_role_overrides,
@@ -827,6 +828,7 @@ class _Scanned:
 
 __all__ = [
     "GroupedTable",
+    "Table",
     "IdSet",
     "compare_protocols",
     "CONTAINER_SHIFT",

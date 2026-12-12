@@ -61,36 +61,74 @@ def exclude(
     producer_job_id: str = "",
     metadata: Mapping[str, Any] | None = None,
     refresh: bool = True,
+    grow: bool = False,
 ) -> int | None:
     """Leave out ``{scope: ids or IdSet}``; the artifact id of the cut, or None when it is empty.
     ``metadata``: the app's own, kept with the cut. ``refresh=False``: the catalog's active counts
-    are not recomputed (a project whose cuts hit no sharded dataset)."""
+    are not recomputed (a project whose cuts hit no sharded dataset).
+
+    ``grow=True`` with a ``producer_job_id``: the ids join that job's active cut of the same
+    ``reason`` (its file rewritten, the old one deleted at commit) instead of making a new cut, so
+    a job that cuts once per chunk leaves one cut per reason, not one file per chunk."""
     import pyarrow as pa
 
     from ms_flow.core.data.idset import IdSet
 
     sets = {int(scope): ids if isinstance(ids, IdSet) else IdSet.from_ids(ids) for scope, ids in sorted(keys.items())}
     sets = {scope: ids for scope, ids in sets.items() if ids}
-    n = int(sum(len(ids) for ids in sets.values()))
-    if not n:
+    if not sets:
         return None
     root = _root(project_db)
     rel = Path(FOLDER) / f"{uuid4().hex}.arrow"
     (root / FOLDER).mkdir(parents=True, exist_ok=True)
-    tables = [ids.to_table() for ids in sets.values()]
-    table = pa.concat_tables(tables).append_column("scope", pa.array(list(sets), type=pa.uint64()))
     with project_db.publish():
+        registry = _registry(project_db)
+        same = _job_cut(registry, producer_job_id, reason) if grow and producer_job_id else None
+        if same is not None:
+            # ponytail: the whole cut is rewritten per call (a bitset over its id range, small);
+            # an append-only file per cut if a huge id range makes that cost show.
+            old = _read_sets(root / same.path)
+            sets = {scope: old.get(scope, IdSet()) | sets.get(scope, IdSet()) for scope in sorted(old.keys() | sets.keys())}
+        n = int(sum(len(ids) for ids in sets.values()))
+        table = pa.concat_tables([ids.to_table() for ids in sets.values()]).append_column(
+            "scope", pa.array(list(sets), type=pa.uint64()))
         _write_ipc(root / rel, table)
-        if active := project_db.publication:  # a rollback removes the file
+        active = project_db.publication
+        if active:  # a rollback removes the file
             active.created.append(root / rel)
-        row = _registry(project_db).register(
-            entity_kind=KIND, artifact_kind=KIND, path=str(rel), format="arrow", status=ACTIVE,
-            producer_job_id=producer_job_id,
-            metadata={**dict(metadata or {}), "reason": reason, "n": n, "scopes": len(sets)},
-        )
+        if same is not None:
+            registry.update_artifact(int(same.id), path=str(rel), metadata={"n": n, "scopes": len(sets)})
+            if active:  # the file it replaces goes once the commit is in
+                active.retired.append(root / same.path)
+            row = same
+        else:
+            row = registry.register(
+                entity_kind=KIND, artifact_kind=KIND, path=str(rel), format="arrow", status=ACTIVE,
+                producer_job_id=producer_job_id,
+                metadata={**dict(metadata or {}), "reason": reason, "n": n, "scopes": len(sets)},
+            )
     if refresh:
         _refresh(project_db)
     return int(row.id)
+
+
+def _job_cut(registry, producer_job_id: str, reason: str):
+    """The active cut ``producer_job_id`` made with ``reason``, if any."""
+    for row in registry.find(entity_kind=KIND, status=ACTIVE):
+        if row.producer_job_id == producer_job_id and json.loads(row.metadata_json or "{}").get("reason", "") == reason:
+            return row
+    return None
+
+
+def _read_sets(path) -> dict:
+    """``{scope: IdSet}`` of one cut file (one row per scope)."""
+    import pyarrow as pa
+
+    from ms_flow.core.data.idset import IdSet
+
+    with pa.memory_map(str(path), "r") as source:
+        table = pa.ipc.open_file(source).read_all()
+    return {int(scope): IdSet.from_table(table.slice(at, 1)) for at, scope in enumerate(table["scope"].to_pylist())}
 
 
 def _refresh(project_db) -> None:
@@ -242,8 +280,6 @@ _KNOWN: dict = {}  # (project root, the active cuts and their files) -> their un
 def active_exclusions(project_db) -> Exclusions:
     """What is out now: the union of every active cut, read again only when a cut or its file
     changed (every read of the dataset asks for it)."""
-    import pyarrow as pa
-
     from ms_flow.core.data.idset import IdSet
 
     # Newest first; a cut rewritten by `restore` keeps the place of the one it replaced.
@@ -254,15 +290,14 @@ def active_exclusions(project_db) -> Exclusions:
     root = _root(project_db)
     files = [(int(row.id), root / row.path) for row in rows]
     metadata = {int(row.id): json.loads(row.metadata_json or "{}") for row in rows}
-    key = (str(root), tuple((cut, path.stat().st_mtime_ns, path.stat().st_size) for cut, path in files))
+    # The path too: a grown cut keeps its id but moves to a new file.
+    key = (str(root), tuple((cut, str(path), path.stat().st_mtime_ns, path.stat().st_size) for cut, path in files))
     if key in _KNOWN:
         return _KNOWN[key]
     union: dict[int, IdSet] = {}
     parts = []
     for cut, path in files:  # one row (scope, base, bits) per scope
-        with pa.memory_map(str(path), "r") as source:
-            table = pa.ipc.open_file(source).read_all()
-        sets = {int(scope): IdSet.from_table(table.slice(at, 1)) for at, scope in enumerate(table["scope"].to_pylist())}
+        sets = _read_sets(path)
         parts.append((cut, metadata[cut], sets))
         for scope, bits in sets.items():
             union[scope] = union[scope] | bits if scope in union else bits
