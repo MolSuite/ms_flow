@@ -1,4 +1,5 @@
 """Codecs of payloads: each needle says its own, compression happens in the worker (V5); the size limits."""
+import os
 import pickle
 import random
 import sqlite3
@@ -131,3 +132,22 @@ def test_a_read_cut_short_by_the_kernel_is_finished(project, monkeypatch):
     real = os.pread
     monkeypatch.setattr(payloads.os, "pread", lambda fd, n, offset: real(fd, min(n, 7), offset))
     assert ProjectStore.open_at(project.db_path).payloads.get(pid) == data
+
+
+def test_back_to_back_needles_come_in_one_read_and_a_damaged_one_is_still_named(project, monkeypatch):
+    from ms_flow import payloads
+    data = [specimen(n) for n in range(50)]
+    ids = put(project, [Payload(d) for d in data])
+    reads = []
+    real = os.pread
+    monkeypatch.setattr(payloads.os, "pread", lambda fd, n, at: reads.append(n) or real(fd, n, at))
+    assert project.payloads.get_many(ids) == dict(zip(ids, data)) and len(reads) == 1
+
+    with closing(sqlite3.connect(project.db_path)) as conn:
+        volume_id, offset = conn.execute('SELECT volume_id, "offset" FROM ms_payloads WHERE id = ?', (ids[25],)).fetchone()
+    with open(project.payloads.path(volume_id), "r+b") as f:
+        f.seek(offset + payloads.NEEDLE)
+        f.write(b"\xff")
+    with pytest.raises(payloads.PayloadCorrupt, match="checksum"):
+        project.payloads.get_many(ids)
+    assert project.payloads.get_many(ids[:25] + ids[26:]) == dict(zip(ids[:25] + ids[26:], data[:25] + data[26:]))

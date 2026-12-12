@@ -52,6 +52,7 @@ MAX_OPEN_FDS = 256  # volumes a reader keeps open
 LOCATE_CHUNK = 900  # ids per location query, under SQLite's variable limit
 ORPHAN_GRACE = 60  # seconds before a volume file without a row or a writer counts as an orphan
 READ_WINDOW = 500  # ids read at once by `with_payloads` and `iter_bytes`
+READ_RUN = 4 << 20  # bytes of back-to-back needles read with one pread
 
 MAGIC = b"MSVOL"
 VERSION = 1
@@ -572,11 +573,14 @@ class PayloadStore:
                 in_volumes.append(i)
             else:
                 strata.setdefault(location[8], []).append((i, (*location[9:11], *location[6:8])))
-        for i in sorted(in_volumes, key=lambda i: located[i][:2]):
-            location = located[i]
-            if location[:2] != needle:  # the parts of a group: one read, one decompression
-                needle, raw = location[:2], self._read(i, location)
-            found[i] = _part(raw, location)
+        for run in _runs(sorted(in_volumes, key=lambda i: located[i][:2]), located):
+            stored = self._stored_run(run, located)
+            for i in run:
+                location = located[i]
+                if location[:2] != needle:  # the parts of a group: one read, one decompression
+                    needle, data = location[:2], stored.get(location[:2])
+                    raw = self._read(i, location) if data is None else self._decode(i, data, location[4], location[3])
+                found[i] = _part(raw, location)
         if strata:
             from ms_flow import strata_payloads
 
@@ -599,6 +603,29 @@ class PayloadStore:
         from ms_flow import strata_payloads
 
         return strata_payloads.references(self, ids)
+
+    def _stored_run(self, run: list[int], located: dict) -> dict:
+        """The checked stored bytes of a run of back-to-back needles, read with one pread, by
+        (volume, offset). A needle that does not check out is left out: `_read` takes it alone
+        (it follows a compaction, or names the damage)."""
+        first, last = located[run[0]], located[run[-1]]
+        try:
+            entry = self._open(first[0])
+        except FileNotFoundError:
+            return {}
+        try:
+            buffer = memoryview(_pread_all(entry[0], last[1] + NEEDLE + last[2] - first[1], first[1]))
+        finally:
+            self._release(entry)
+        stored = {}
+        for i in run:
+            volume_id, offset, length, raw_length, codec, crc = located[i][:6]
+            start = offset - first[1]
+            data = buffer[start + NEEDLE : start + NEEDLE + length]
+            if (len(data) == length and _NEEDLE.unpack_from(buffer, start)[:4] == (crc, length & _LOW32, raw_length & _LOW32, codec)
+                    and zlib.crc32(data) == crc):
+                stored[(volume_id, offset)] = data
+        return stored
 
     def kinds(self, ids: Iterable[int]) -> dict[int, str]:
         """The `kind` each payload was stored with (a format: `csv`, `json`...), by id; unknown ids are left out."""
@@ -1128,6 +1155,23 @@ _NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE 
 def _part(raw: bytes, location: tuple) -> bytes:
     start, length = location[6:8]
     return raw if start is None else raw[start : start + length]
+
+
+def _runs(order: list[int], located: dict):
+    """`order` cut into runs of back-to-back needles in one volume, up to READ_RUN bytes each:
+    what one pread brings in."""
+    run, end = [], None
+    for i in order:
+        volume_id, offset, length = located[i][:3]
+        start = (volume_id, offset)
+        if run and not (start[0] == end[0] and (offset == located[run[-1]][1] or offset == end[1])
+                        and offset + NEEDLE + length - located[run[0]][1] <= READ_RUN):
+            yield run
+            run = []
+        run.append(i)
+        end = (volume_id, offset + NEEDLE + length)
+    if run:
+        yield run
 
 
 def _pread_all(fd: int, length: int, offset: int) -> bytes:

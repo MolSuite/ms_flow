@@ -105,7 +105,7 @@ once, without copying anything.
 
 | Call | What it does |
 |---|---|
-| `check(full=False)` | Returns a `Report`: missing volumes, references past a file's end, unreferenced payloads, empty volumes, dead share per volume, missing dictionaries, orphan files. `full=True` also reads and verifies every payload. `report.ok` means every referenced payload is readable; `report.clean` also means there is nothing to clean up. |
+| `check(full=False)` | Returns a `Report`: missing volumes, references past a file's end, unreferenced payloads, empty volumes, dead share per volume, orphan files. `full=True` also reads and verifies every payload. `report.ok` means every referenced payload is readable; `report.clean` also means there is nothing to clean up. |
 | `compact(min_dead=0.5, order_by=None)` | Copies the live payloads of sealed volumes that are at least half dead (or small) into new volumes, then deletes the old ones. Ids do not change. `order_by` is SQL that returns payload ids in the order you want them next to each other on disk (`SELECT structure_payload_id FROM guests ORDER BY score`). |
 | `repair()` | Clears what crashes leave behind: unreferenced payloads, orphan volume files, empty volumes. Never deletes a referenced payload. Returns a new `check()`. |
 
