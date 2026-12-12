@@ -736,7 +736,7 @@ class PayloadStore:
                 f" FROM {_NEEDLES} GROUP BY volume_id")}
             ext_refs = self._external_referenced_ids()
             report.unreferenced = [r[0] for r in conn.exec_driver_sql(
-                f"SELECT id FROM ms_payloads WHERE {self._unreferenced()}") if int(r[0]) not in ext_refs]
+                f"SELECT id FROM ms_payloads WHERE {self._unreferenced(scan=True)}") if int(r[0]) not in ext_refs]
         short = {}  # volume id -> its size on disk, when rows point past it
         for volume_id, (state, size) in volumes.items():
             live, end = stats.get(volume_id, (0, HEADER))
@@ -972,8 +972,13 @@ class PayloadStore:
             out.update(int(pid) for pid in provider(self) if pid is not None)
         return out
 
-    def _unreferenced(self) -> str:
+    def _unreferenced(self, *, scan: bool = False) -> str:
         refs = self.referencing_columns()
+        if scan:
+            # For a full check, materialize each reference column once, even without an index.
+            return " AND ".join(
+                f'ms_payloads.id NOT IN (SELECT "{c}" FROM "{t}" WHERE "{c}" IS NOT NULL)' for t, c in refs
+            ) or "1"
         return " AND ".join(f'NOT EXISTS (SELECT 1 FROM "{t}" WHERE "{c}" = ms_payloads.id)' for t, c in refs) or "1"
 
     @classmethod
