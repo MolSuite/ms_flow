@@ -700,7 +700,7 @@ class RemoteExecutor:
             "ls $d/results 2>/dev/null | awk -v d=$d -v n=$n -F'[-.]' "
             "'/^part-/ && $2 + 0 > n {print d \"/results/\" $0}'; "
             "for f in $d/progress.json $d/errors.jsonl; do [ -f $f ] && echo $f; done; done >> $t; "
-            "tar cf - -T $t 2>/dev/null; rm -f $t $t.alive", timeout=self.poll_timeout))
+            "tar czf - -T $t 2>/dev/null; rm -f $t $t.alive", timeout=self.poll_timeout))
         in_queue = set(next(data for name, data in files.items() if name.endswith(".alive")).decode().split())
         for queued in jobs:
             self._read(queued, files, queued.id in in_queue)

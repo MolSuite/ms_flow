@@ -542,7 +542,7 @@ class Campaign:
                 f"for a in {asked}; do s=${{a%:*}}; n=${{a#*:}}; ls stages/$s/results 2>/dev/null | "
                 "awk -v d=stages/$s/results -v n=$n -F'[-.]' '/^part-/ && $2 + 0 > n {print d \"/\" $0}'; done >> $t; "
                 f"for f in stages/*/errors.jsonl {' '.join(f'stages/{name}/reduced.json' for name in sorted(reduced))}; "
-                "do [ -f \"$f\" ] && echo \"$f\"; done >> $t; tar cf - -T $t 2>/dev/null; rm -f $t $t.told $t.alive")
+                "do [ -f \"$f\" ] && echo \"$f\"; done >> $t; tar czf - -T $t 2>/dev/null; rm -f $t $t.told $t.alive")
             files = self._patiently(lambda: _untar(self._run(command, timeout=self.remote.poll_timeout)))
             told = json.loads(next((data for name, data in files.items() if name.endswith(".told")), b"") or b"{}")
             said = next((data for name, data in files.items() if name.endswith(".alive")), b"")
