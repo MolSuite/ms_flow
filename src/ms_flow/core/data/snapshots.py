@@ -9,7 +9,7 @@ from uuid import uuid4
 import pyarrow as pa
 
 from ms_flow.core.data import catalog
-from ms_flow.core.data.library import _TableFile, write_part
+from ms_flow.core.data.versioned import _TableFile, write_part
 from ms_flow.core.database import resolve_project_store
 
 

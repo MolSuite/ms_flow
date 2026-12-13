@@ -12,11 +12,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data.idset import IdSet
-from ms_flow.core.data.library import _TableFile
+from ms_flow.core.data.versioned import _TableFile
 
 
-# A shard's meta as `molecule_schema.write_part` dumps it, cut at ", " into these three fields; a meta
-# written otherwise is parsed as JSON.
+# Parse the common layout in Arrow. Other JSON layouts go through the object parser.
 _META_FIELDS = ('{"first_id": ', '"last_id": ', '"facets": ')
 
 

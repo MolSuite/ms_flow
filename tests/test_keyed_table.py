@@ -182,7 +182,7 @@ def test_tidy_joins_a_crowded_range_and_leaves_the_others(db):
 
 
 def test_library_publishes_committed_parts_by_version(db, tmp_path):
-    library = Table.library(db, "library")
+    library = Table.versioned(db, "library")
     assert list(library.files()) == []
     first = library.declare(directory="data/library", policy_json="{}", step="import")
     second = library.new_version(step="repack")

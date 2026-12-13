@@ -1,4 +1,4 @@
-"""Strata's versioned libraries and the indexed Arrow parts their workers write."""
+"""Versioned Strata tables and the indexed Arrow parts their workers write."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -53,7 +53,7 @@ def write_part(path, schema, shards, *, app=None):
     writer.commit(container.encode(schema, table.to_batches(), attrs) for table, attrs in shards)
 
 
-class _LibraryWriter(catalog.ContainerWriter):
+class _PartPublisher(catalog.ContainerWriter):
     def commit(self, receipts, *, role_mask=0):
         """Commit worker receipts idempotently and record the roles on each destination file."""
         done = self.commit_parts(receipts)
@@ -64,7 +64,7 @@ class _LibraryWriter(catalog.ContainerWriter):
         return done
 
 
-class _LibraryTable:
+class _VersionedTable:
     def __init__(self, project, name):
         self.db = resolve_project_store(project)
         self.name = name
@@ -73,7 +73,7 @@ class _LibraryTable:
         return catalog.active_version_id(self.db, self.name)
 
     def declare(self, *, directory, policy_json, step) -> int:
-        """Declare the library and return its active version, creating it on first use."""
+        """Declare the table and return its active version, creating it on first use."""
         with self.db.publish():
             catalog.ensure_collection(self.db, self.name, domain="dataset", mode="strata",
                                       directory=directory, policy_json=policy_json, immutable=True)
@@ -97,7 +97,7 @@ class _LibraryTable:
             catalog.activate_version(self.db, version)
 
     def files(self, *, version=_ACTIVE, role_mask_any=None, summary=False):
-        """File metadata, defaulting to this library's active version."""
+        """File metadata, defaulting to the table's active version."""
         if version is _ACTIVE:
             version = self.version()
             if version is None:
@@ -118,7 +118,7 @@ class _LibraryTable:
 
     def part_writer(self, folder, *, version, prefix="", index_summary=None):
         """Open a writer that publishes completed worker parts to `version`."""
-        return _LibraryWriter(self.db, folder, role=self.name, generation_id=version,
+        return _PartPublisher(self.db, folder, role=self.name, generation_id=version,
                               prefix=prefix, index_summary=index_summary)
 
 

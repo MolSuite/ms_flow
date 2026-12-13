@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
-from ms_flow.core.data import library as _library
+from ms_flow.core.data.versioned import _TableFile, _VersionedTable, merge_files, part_writer, write_part
 from ms_flow.core.data.plan import _TablePlan, cached_read
 from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
@@ -90,14 +90,14 @@ class Table:
     declare = classmethod(lambda cls, *args, **kwargs: cls(*args, **kwargs))
 
     @staticmethod
-    def library(project, name):
+    def versioned(project, name):
         """Open a versioned table of immutable Arrow shards."""
-        return _library._LibraryTable(project, name)
+        return _VersionedTable(project, name)
 
     @staticmethod
     def file(path):
         """Open an indexed Arrow part or a committed table file."""
-        return _library._TableFile(path)
+        return _TableFile(path)
 
     @staticmethod
     def names(project):
@@ -116,10 +116,10 @@ class Table:
 
     cached_read = staticmethod(cached_read)
     stage_snapshot = staticmethod(stage_snapshot)
-    part_writer = staticmethod(_library.part_writer)
-    write_part = staticmethod(_library.write_part)
+    part_writer = staticmethod(part_writer)
+    write_part = staticmethod(write_part)
     part_receipt = staticmethod(catalog.file_row)
-    merge_files = staticmethod(_library.merge_files)
+    merge_files = staticmethod(merge_files)
 
     @property
     def schema(self) -> pa.Schema:
