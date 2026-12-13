@@ -151,6 +151,13 @@ def configure_project(
         strata_payloads.configure(project_db, payloads, directory=directory, version=version)
 
 
+MAX_PART_RECORDS = shard_mod.MAX_RECORDS
+MAX_FILE_SHARDS = catalog.MAX_SHARDS
+PART_SUFFIX = shard_mod.SUFFIX
+pack_table = ipc.pack_table
+unpack_table = ipc.unpack_table
+split_shard_id = catalog.split_shard_id
+
 configure_layout = strata_layout.configure
 layout_for = strata_layout.for_project
 ensure_collection = catalog.ensure_collection
@@ -833,6 +840,12 @@ __all__ = [
     "ShardLookup",
     "decode_shard",
     "encode_shard",
+    "MAX_FILE_SHARDS",
+    "MAX_PART_RECORDS",
+    "PART_SUFFIX",
+    "pack_table",
+    "split_shard_id",
+    "unpack_table",
     "IdSet",
     "compare_protocols",
     "CONTAINER_SHIFT",

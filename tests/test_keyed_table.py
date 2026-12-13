@@ -179,3 +179,24 @@ def test_tidy_joins_a_crowded_range_and_leaves_the_others(db):
     again = open_table(db, "many")
     assert again.read().to_pylist() == want.to_pylist() and again.store.folder == t.store.folder
     assert open_table(db, "never written") is None
+
+
+def test_library_publishes_committed_parts_by_version(db, tmp_path):
+    library = Table.library(db, "library")
+    assert list(library.files()) == []
+    first = library.declare(directory="data/library", policy_json="{}", step="import")
+    second = library.new_version(step="repack")
+    data = pa.table({"id": [3, 4]})
+    part = tmp_path / "worker.arrows"
+    Table.write_part(part, data.schema, [(data, {"base_id": 0, "slot_count": 2, "n_records": 2})])
+    receipt = Table.part_receipt(part, role="library", generation_id=second, part="chunk-1")
+    folder = tmp_path / "committed"
+    with library.part_writer(folder, version=second) as writer:
+        [result] = writer.commit([receipt], role_mask=2)
+        assert writer.commit([receipt])[0]["shards"] == result["shards"]
+    assert library.version() == first and library.count() == 0
+    library.publish(second, replace_parent=True)
+    assert library.version() == second and library.count() == 2
+    [row] = library.files(role_mask_any=2)
+    file = Table.file(row["path"])
+    assert file.read(file.index.to_pylist()).equals(data)

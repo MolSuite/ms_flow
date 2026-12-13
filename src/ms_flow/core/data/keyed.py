@@ -20,6 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
+from ms_flow.core.data import library as _library
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
 from ms_flow.core.data.idset import IdSet
 from ms_flow.table import Expr, Order, SortedIndex, ValueIndex, all_of, sort_indices
@@ -85,6 +86,26 @@ class Table:
                 raise ValueError(f"index of {name_!r}: {kind!r} is not one of {sorted(KINDS)}")
 
     declare = classmethod(lambda cls, *args, **kwargs: cls(*args, **kwargs))
+
+    @staticmethod
+    def library(project, name):
+        """Open a versioned table of immutable Arrow shards."""
+        return _library._LibraryTable(project, name)
+
+    @staticmethod
+    def file(path):
+        """Open an indexed Arrow part or a committed table file."""
+        return _library._TableFile(path)
+
+    @staticmethod
+    def names(project):
+        """Names of the keyed tables with committed storage in the project."""
+        return sorted({row["name"].split(":", 1)[0] for row in catalog.list_collections(project, domain=DOMAIN)})
+
+    part_writer = staticmethod(_library.part_writer)
+    write_part = staticmethod(_library.write_part)
+    part_receipt = staticmethod(catalog.file_row)
+    merge_files = staticmethod(_library.merge_files)
 
     @property
     def schema(self) -> pa.Schema:
