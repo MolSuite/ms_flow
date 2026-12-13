@@ -92,7 +92,7 @@ class StrataCollection(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str = Field(index=True)
     domain: str = Field(default="dataset", index=True)  # dataset | payload | table | snapshot
-    mode: str = Field(default="strata", index=True)  # strata | ipc | sqlite | sqlite+volumes
+    mode: str = Field(default="strata", index=True)  # strata | sqlite | sqlite+volumes
     directory: str = ""  # project-relative POSIX folder
     spec_json: str = "{}"
     schema_version: int = 1

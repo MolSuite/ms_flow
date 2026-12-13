@@ -1,6 +1,7 @@
 """Versioned Arrow table snapshots published from staged worker parts."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +59,17 @@ class _Snapshots:
     def exists(self, name) -> bool:
         return self._role(name) is not None
 
-    def publish(self, name, parts) -> None:
+    def publish(self, name, data: pa.Table | Iterable[Path]) -> None:
+        """Publish an Arrow table or the paths of staged worker parts."""
+        if isinstance(data, pa.Table):
+            scratch = Path(self.db.db_path).parent / "tmp"
+            scratch.mkdir(exist_ok=True)
+            with TemporaryDirectory(dir=scratch) as folder:
+                self._publish_parts(name, stage_snapshot(folder, data))
+        else:
+            self._publish_parts(name, data)
+
+    def _publish_parts(self, name, parts) -> None:
         parts = [Path(path) for path in parts]
         if not parts:
             raise ValueError("A snapshot needs at least one part.")
@@ -84,12 +95,6 @@ class _Snapshots:
             raise
         if previous:
             catalog.remove(self.db, previous)
-
-    def write(self, name, table: pa.Table) -> None:
-        scratch = Path(self.db.db_path).parent / "tmp"
-        scratch.mkdir(exist_ok=True)
-        with TemporaryDirectory(dir=scratch) as folder:
-            self.publish(name, stage_snapshot(folder, table))
 
     def read(self, name, columns=None) -> pa.Table | None:
         for _ in range(3):

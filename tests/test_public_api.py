@@ -14,8 +14,6 @@ def test_public_api_module_exports_recommended_runtime_surface():
         "AppRegistry",
         "AppRuntime",
         "ArtifactRegistry",
-        "CollectionStore",
-        "DeltaCollection",
         "JobSnapshot",
         "ProjectCatalog",
         "ProjectCatalogBackend",
@@ -24,6 +22,7 @@ def test_public_api_module_exports_recommended_runtime_surface():
         "ProjectResource",
         "ProjectResourceContract",
         "ProjectResourceSpec",
+        "Table",
         "Workspace",
         "configure_strata",
         "file_sink",
@@ -69,7 +68,7 @@ def test_top_level_package_is_a_minimal_entrypoint():
     assert set(ms_flow.__all__) == {
         "AppRuntime", "BaseRuntime", "MultipleResultsFound", "NoResultFound", "Selection", "Workspace",
         "chain", "cleanup", "file_sink", "graph_sink", "job", "report", "table_sink", "task",
-        "Collection", "CollectionStore", "RecordRange", "RecordRanges", "TableSnapshot",
+        "RecordRange", "RecordRanges", "Table",
         "configure_strata", "is_entity_id", "pack_entity_id", "unpack_entity_id",
     }
     assert all(getattr(ms_flow, name) is not None for name in ms_flow.__all__)

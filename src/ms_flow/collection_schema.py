@@ -62,22 +62,3 @@ def arrow_schema(columns: tuple[Column, ...]):
     import pyarrow as pa
 
     return pa.schema([pa.field(c.name, pa.type_for_alias(c.kind), nullable=c.nullable) for c in columns])
-
-
-def sql_table(name, columns: tuple[Column, ...], key=()):
-    import sqlalchemy as sa
-
-    types = dict(int32=sa.Integer, uint32=sa.Integer, int64=sa.BigInteger, string=sa.Text,
-                 binary=sa.LargeBinary, float64=sa.Float, bool=sa.Boolean)
-    names = {c.name: c for c in columns}
-    if len(set(key)) != len(key) or any(n not in names or names[n].nullable for n in key):
-        raise ValueError("a collection key needs distinct, non-nullable columns")
-    table = sa.Table(name, sa.MetaData(),
-                     *(sa.Column(c.name, types[c.kind], nullable=c.nullable) for c in columns))
-    if key:
-        table.append_constraint(sa.PrimaryKeyConstraint(*(table.c[n] for n in key)))
-    for c in columns:
-        if c.kind in ("int32", "uint32"):
-            lo, hi = (-(1 << 31), (1 << 31) - 1) if c.kind == "int32" else (0, (1 << 32) - 1)
-            table.append_constraint(sa.CheckConstraint(table.c[c.name].between(lo, hi)))
-    return table

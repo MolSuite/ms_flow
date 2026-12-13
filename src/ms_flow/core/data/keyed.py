@@ -23,6 +23,7 @@ from ms_flow.core.data import catalog, container
 from ms_flow.core.data.versioned import _TableFile, _VersionedTable, merge_files, part_writer, write_part
 from ms_flow.core.data.plan import _TablePlan, cached_read
 from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
+from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode, _SQLiteTable, open_sql_table
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
 from ms_flow.core.data.idset import IdSet
 from ms_flow.table import Expr, Order, SortedIndex, ValueIndex, all_of, sort_indices
@@ -87,7 +88,22 @@ class Table:
             if kind not in KINDS:
                 raise ValueError(f"index of {name_!r}: {kind!r} is not one of {sorted(KINDS)}")
 
-    declare = classmethod(lambda cls, *args, **kwargs: cls(*args, **kwargs))
+    @classmethod
+    def declare(cls, project, name, groups, *, mode: StorageMode = "strata", key=(), indexes=None, folder=None):
+        """Declare an Arrow table on Strata, SQLite, or SQLite with binary columns in volumes."""
+        if mode == "strata":
+            return cls(project, name, groups, key=key, indexes=indexes, folder=folder)
+        if mode not in STORAGE_MODES:
+            raise ValueError(f"unsupported storage mode {mode!r}; expected one of {STORAGE_MODES}")
+        if folder is not None:
+            raise ValueError("folder is only used by Strata tables")
+        layout = GroupedTable(project, name, groups)
+        return _SQLiteTable(layout.db, layout.name, layout.schema, mode=mode, key=key, indexes=indexes)._declare()
+
+    @staticmethod
+    def grouped(project, name, groups, *, folder=None, span=SPAN):
+        """Open a Strata table for explicit writes to its declared column groups."""
+        return GroupedTable(project, name, groups, folder=folder, span=span)
 
     @staticmethod
     def versioned(project, name):
@@ -102,7 +118,13 @@ class Table:
     @staticmethod
     def names(project):
         """Names of the keyed tables with committed storage in the project."""
-        return sorted({row["name"].split(":", 1)[0] for row in catalog.list_collections(project, domain=DOMAIN)})
+        from ms_flow.core.database import resolve_project_store
+
+        with resolve_project_store(project).engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT name, domain FROM ms_collections WHERE domain IN (?, 'table')", (DOMAIN,)
+            ).all()
+        return sorted({name.split(":", 1)[0] if domain == DOMAIN else name for name, domain in rows})
 
     @staticmethod
     def snapshots(project, *, key_prefix, role_prefix):
@@ -419,9 +441,8 @@ class Table:
         return []
 
 
-def open_table(project_db, name: str) -> Table | None:
-    """The table ``name`` as it was written (groups and columns from its containers, no natural key
-    nor indexes: those are the app's declaration); None when it holds nothing yet."""
+def open_table(project_db, name: str) -> Table | _SQLiteTable | None:
+    """Open a declared SQLite table or a Strata table with committed groups."""
     import pyarrow.ipc as ipc
 
     from ms_flow.strata_layout import resolve_path
@@ -433,6 +454,12 @@ def open_table(project_db, name: str) -> Table | None:
         found = conn.exec_driver_sql(
             "SELECT name, directory FROM ms_collections WHERE domain=? AND substr(name, 1, ?)=? ORDER BY id",
             (DOMAIN, len(prefix), prefix)).all()
+        if not found:
+            row = conn.exec_driver_sql(
+                "SELECT mode, spec_json FROM ms_collections WHERE name=? AND domain='table'"
+                " AND mode IN ('sqlite', 'sqlite+volumes')", (name,)
+            ).mappings().first()
+            return open_sql_table(project_db, name, row) if row is not None else None
     for role, directory in found:
         group, version = role[len(prefix):], catalog.active_version_id(project_db, role)
         if group.startswith("#") or version is None:
@@ -452,7 +479,7 @@ def open_table(project_db, name: str) -> Table | None:
 def tidy_tables(project_db, names: Sequence[str]) -> list[str]:
     """`Table.tidy` of each of ``names`` that holds something. Returns the tables rewritten."""
     tables = ((name, open_table(project_db, name)) for name in names)
-    return [name for name, table in tables if table is not None and table.tidy()]
+    return [name for name, table in tables if isinstance(table, Table) and table.tidy()]
 
 
 def _first(index: SortedIndex, n: int, descending: bool, within: IdSet | None) -> tuple[np.ndarray, np.ndarray]:

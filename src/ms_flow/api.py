@@ -36,8 +36,8 @@ from ms_flow.specs import (
 )
 
 _STRATA_EXPORTS = {
-    "Collection", "CollectionStore", "DeltaCollection", "IdSet", "RecordRange", "RecordRanges",
-    "STORAGE_MODES", "StorageMode", "TableSnapshot", "active_role_overrides", "configure_strata",
+    "IdSet", "RecordRange", "RecordRanges",
+    "STORAGE_MODES", "StorageMode", "Table", "active_role_overrides", "configure_strata",
     "format_entity_id", "is_entity_id", "pack_entity_id", "read_entity_set", "read_entity_set_bits", "set_role_overrides",
     "strata", "unpack_entity_id", "write_entity_set",
 }
@@ -60,11 +60,8 @@ __all__ = [
     "AppRuntime",
     "AppSettingSpec",
     "ArtifactRegistry",
-    "Collection",
-    "CollectionStore",
     "CollectionVersion",
     "ConfigurationEntry",
-    "DeltaCollection",
     "FileArtifact",
     "FileInputSpec",
     "IdSet",
@@ -84,7 +81,7 @@ __all__ = [
     "StorageMode",
     "StrataCollection",
     "StrataContainer",
-    "TableSnapshot",
+    "Table",
     "Workspace",
     "active_role_overrides",
     "configure_strata",

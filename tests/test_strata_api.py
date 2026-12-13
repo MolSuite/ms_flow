@@ -6,12 +6,10 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from pydantic import BaseModel
 
 from ms_flow.api import (
-    CollectionStore,
     STORAGE_MODES,
-    TableSnapshot,
+    Table,
     configure_strata,
     format_entity_id,
     is_entity_id,
@@ -23,45 +21,21 @@ from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import Payload
 
 
-class SampleEntity(BaseModel):
-    name: str
-    score: float
-    blob: bytes | None
-
-
-def test_collection_append_reports_a_rejected_receipt(tmp_path, monkeypatch):
-    with CollectionStore(tmp_path) as store:
-        collection = store.create_collection("items", model=SampleEntity)
-        batch = pa.Table.from_pylist([{"name": "first", "score": 1, "blob": None}], schema=collection.schema)
-        read_index = container.read_index
-
-        def unreadable_part(path, *args, **kwargs):
-            if Path(path).name == "part.arrows":
-                raise OSError("could not read the staged index")
-            return read_index(path, *args, **kwargs)
-
-        monkeypatch.setattr(container, "read_index", unreadable_part)
-        with pytest.raises(OSError, match="staged index"):
-            collection.append(batch)
-        assert collection.count() == 0 and collection.read().num_rows == 0
-
-
-def test_delta_compaction_serializes_a_new_write(tmp_path, monkeypatch):
-    from ms_flow.strata import DeltaCollection
-
+def test_repack_serializes_a_concurrent_write(tmp_path, monkeypatch):
     project = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
-    schema = pa.schema([("id", pa.int64())])
-    delta = DeltaCollection(project, "items", schema=schema, key=("id",))
-    delta.upsert([{"id": 1}])
-    snapshot, allow_swap, trying_write, wrote = (threading.Event() for _ in range(4))
+    groups = {"main": pa.schema([("v", pa.string())])}
+    table = Table.declare(project, "items", groups)
+    table.upsert(pa.table({"id": [1], "v": ["first"]}))
+    table.upsert(pa.table({"id": [1], "v": ["second"]}))
+    reading, resume, trying_write, wrote = (threading.Event() for _ in range(4))
     errors = []
-    read_latest = delta.read_latest
+    dead_rows = table.store._dead_rows
 
-    def pause_after_snapshot():
-        table = read_latest()
-        snapshot.set()
-        assert allow_swap.wait(10)
-        return table
+    def pause(*args):
+        result = dead_rows(*args)
+        reading.set()
+        assert resume.wait(10)
+        return result
 
     def run(action):
         try:
@@ -71,64 +45,61 @@ def test_delta_compaction_serializes_a_new_write(tmp_path, monkeypatch):
 
     def write():
         trying_write.set()
-        delta.upsert([{"id": 2}])
+        table.upsert(pa.table({"id": [2], "v": ["third"]}))
         wrote.set()
 
-    monkeypatch.setattr(delta, "read_latest", pause_after_snapshot)
-    compactor = threading.Thread(target=run, args=(delta.compact,))
+    monkeypatch.setattr(table.store, "_dead_rows", pause)
+    compactor = threading.Thread(target=run, args=(table.repack,))
     writer = threading.Thread(target=run, args=(write,))
     compactor.start()
     try:
-        assert snapshot.wait(10)
+        assert reading.wait(10)
         writer.start()
         assert trying_write.wait(10)
         assert not wrote.wait(0.1)
     finally:
-        allow_swap.set()
+        resume.set()
         compactor.join(10)
         if writer.ident is not None:
             writer.join(10)
+    try:
+        assert not errors and wrote.is_set()
+        assert Table.declare(project, "items", groups).read()["v"].to_pylist() == ["second", "third"]
+    finally:
         project.disconnect()
-    assert not errors
-    assert wrote.is_set()
-    with CollectionStore(tmp_path) as store:
-        reopened = DeltaCollection(store.db, "items", schema=schema, key=("id",))
-        assert reopened.read_latest()["id"].to_pylist() == [1, 2]
 
 
 def test_process_exit_during_publication_hides_the_rows_and_receipt(tmp_path):
-    from ms_flow.strata import DeltaCollection
-
     path = tmp_path / "project.db"
     child = """
 import os
 import sys
 import pyarrow as pa
 from ms_flow.core.database import ProjectStore
-from ms_flow.strata import DeltaCollection
+from ms_flow.strata import Table
 
 db = ProjectStore.open_at(sys.argv[1], storage_mode="strata")
-delta = DeltaCollection(db, "items", schema=pa.schema([("id", pa.int64())]), key=("id",))
+table = Table.declare(db, "items", {"main": [pa.field("v", pa.string())]})
 
 def crash(results):
-    delta.upsert(results)
+    table.upsert(pa.Table.from_pylist(results))
     os._exit(27)
 
-db.publish_results("job", [("chunk", {"id": 1})], crash)
+db.publish_results("job", [("chunk", {"id": 1, "v": "new"})], crash)
 """
     assert subprocess.run([sys.executable, "-c", child, str(path)]).returncode == 27
     db = ProjectStore.open_at(path)
     try:
-        delta = DeltaCollection(db, "items", schema=pa.schema([("id", pa.int64())]), key=("id",))
-        assert delta.read_latest().num_rows == 0
-        results = [("chunk", {"id": 1})]
-        db.publish_results("job", results, delta.upsert)
+        table = Table.declare(db, "items", {"main": [pa.field("v", pa.string())]})
+        assert table.count() == 0
+        results = [("chunk", {"id": 1, "v": "new"})]
+        db.publish_results("job", results, lambda rows: table.upsert(pa.Table.from_pylist(rows)))
 
         def unexpected_replay(_):
             pytest.fail("the committed chunk was replayed")
 
         db.publish_results("job", results, unexpected_replay)
-        assert delta.read_latest()["id"].to_pylist() == [1]
+        assert table.read()["id"].to_pylist() == [1]
     finally:
         db.disconnect()
 
@@ -157,59 +128,6 @@ def test_physical_entity_id_roundtrip_and_bounds():
         unpack_entity_id(123)
 
 
-@pytest.mark.parametrize("mode", STORAGE_MODES)
-def test_collection_store_all_four_storage_modes(tmp_path, mode):
-    root = tmp_path / mode.replace("+", "_")
-    with CollectionStore(root, mode=mode) as store:
-        col = store.create_collection("items", model=SampleEntity, records_per_shard=4, immutable=True)
-        batch = pa.table(
-            {
-                "name": [f"mol_{i}" for i in range(10)],
-                "score": [float(i) * -0.5 for i in range(10)],
-                "blob": [f"pdb-{i}".encode() if i % 2 == 0 else None for i in range(10)],
-            },
-            schema=col.schema,
-        )
-        assert col.append(batch) == 10
-        assert col.count() == 10
-        out = col.read()
-        assert out.to_pydict() == batch.to_pydict()
-        sub = col.read(columns=["name", "score"])
-        assert sub.column_names == ["name", "score"]
-        assert sub["name"].to_pylist() == batch["name"].to_pylist()
-
-        # Verify sqlite+volumes actually stored blobs in PayloadStore .vol files
-        if mode == "sqlite+volumes":
-            assert any((root / "volumes").glob("*.vol"))
-        # Verify strata stored relative paths under data/items/v1/...
-        if mode == "strata":
-            with store.db.engine.connect() as conn:
-                raw_paths = [r[0] for r in conn.exec_driver_sql("SELECT path FROM ms_containers WHERE NOT role LIKE 'payload:%'").all()]
-            assert raw_paths and all(not Path(p).is_absolute() and p.startswith("data/items/v1/") for p in raw_paths)
-
-
-def test_table_snapshot_publish_read_replace_and_clear(tmp_path):
-    db = ProjectStore.open_at(tmp_path / "project.db")
-    try:
-        configure_strata(db, collections={"snapshots": "analysis/snapshots"})
-        snap = TableSnapshot(db, role="snapshots", meta_key="test_snapshot")
-        assert snap.read() is None
-
-        t1 = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "label": ["a", "b", "c"]})
-        d1 = snap.publish(t1, meta={"version": 1})
-        assert d1["n_rows"] == 3 and d1["version"] == 1
-        assert snap.read().to_pydict() == t1.to_pydict()
-
-        t2 = pa.table({"id": pa.array([10, 20], pa.int64()), "label": ["x", "y"]})
-        snap.publish(t2, meta={"version": 2})
-        assert snap.read(columns=["label"]).to_pydict() == {"label": ["x", "y"]}
-
-        assert snap.clear() >= 1
-        assert snap.read() is None
-    finally:
-        db.disconnect()
-
-
 def test_project_relative_paths_survive_directory_move(tmp_path):
     orig = tmp_path / "proj_a"
     moved = tmp_path / "proj_b"
@@ -221,9 +139,9 @@ def test_project_relative_paths_survive_directory_move(tmp_path):
             payloads={"default": ("receptors", 16, 1 << 20)},
             directory="data",
         )
-        snap = TableSnapshot(db, role="source", meta_key="test_rel")
+        snap = Table.snapshots(db, role_prefix="source", key_prefix="test:")
         t = pa.table({"x": pa.array([1, 2, 3], pa.int64())})
-        snap.publish(t)
+        snap.publish("rel", t)
         with db.get_session() as session:
             (pid,) = db.payloads.put(session, [Payload(b"portable-receptor", "pdb")])
             session.commit()
@@ -238,9 +156,7 @@ def test_project_relative_paths_survive_directory_move(tmp_path):
     db2 = ProjectStore.open_at(moved / "project.db")
     try:
         assert db2.payloads.get(pid) == b"portable-receptor"
-        files = list(catalog.files(db2, catalog.shard_spec(role="source", generation_id=None)))
-        assert len(files) == 1 and Path(files[0]["path"]).is_file()
-        assert TableSnapshot(db2, role="source", meta_key="test_rel").read().to_pydict() == t.to_pydict()
+        assert Table.snapshots(db2, role_prefix="source", key_prefix="test:").read("rel").equals(t)
     finally:
         db2.disconnect()
 
@@ -387,52 +303,6 @@ def test_role_overrides_container_mask_pruning_and_entity_sets(tmp_path):
         db.disconnect()
 
 
-def test_delta_collection_upsert_delete_compact_and_storage_mode_reopen(tmp_path):
-    from ms_flow.core.database.project import ProjectStore
-    from ms_flow.strata import DeltaCollection
-
-    db_path = tmp_path / "delta_proj" / "project.db"
-    db = ProjectStore.open_at(db_path, storage_mode="strata")
-    try:
-        schema = pa.schema([
-            ("receptor_id", pa.uint64()),
-            ("site_name", pa.string()),
-            ("cx", pa.float64()),
-        ])
-        dc = DeltaCollection(db, "binding_sites", schema=schema, key=("receptor_id", "site_name"), records_per_shard=2)
-        assert dc.upsert([
-            {"receptor_id": 100, "site_name": "p1", "cx": 1.0},
-            {"receptor_id": 100, "site_name": "p2", "cx": 2.0},
-            {"receptor_id": 200, "site_name": "p1", "cx": 3.0},
-        ]) == 3
-        # Update p1 on receptor 100 and delete p2
-        dc.upsert([{"receptor_id": 100, "site_name": "p1", "cx": 9.5}])
-        dc.delete([(100, "p2")])
-        latest = dc.read_latest()
-        assert latest.num_rows == 2
-        rows = {(r["receptor_id"], r["site_name"]): r["cx"] for r in latest.to_pylist()}
-        assert rows == {(100, "p1"): 9.5, (200, "p1"): 3.0}
-        # Filter query
-        only_100 = dc.read_latest(filters={"receptor_id": 100})
-        assert only_100.to_pylist() == [{"receptor_id": 100, "site_name": "p1", "cx": 9.5}]
-        # Compact into clean version
-        assert dc.compact() == 2
-        assert {(r["receptor_id"], r["site_name"]): r["cx"] for r in dc.read_latest().to_pylist()} == {
-            (100, "p1"): 9.5, (200, "p1"): 3.0
-        }
-    finally:
-        db.disconnect()
-
-    # Reopening WITHOUT passing storage_mode must preserve storage_mode="strata" (no ms_volumes created)
-    db2 = ProjectStore.open_at(db_path)
-    try:
-        with db2.engine.connect() as conn:
-            tables = {r[0] for r in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert "ms_volumes" not in tables
-    finally:
-        db2.disconnect()
-
-
 def test_overlay_writes_roll_back_and_after_commit_waits(tmp_path):
     from ms_flow.core.data import catalog, container
     from ms_flow.core.database.project import ProjectStore
@@ -484,103 +354,67 @@ def test_overlay_writes_roll_back_and_after_commit_waits(tmp_path):
         db.dispose()
 
 
-def test_delta_read_latest_cache_pruning_and_unpublished_tail(tmp_path, monkeypatch):
-    """Warm, incremental, pruned and in-publication reads all equal a brute-force latest-wins."""
-    import random
+@pytest.mark.parametrize("mode", STORAGE_MODES)
+def test_declared_table_reads_writes_and_rolls_back_in_every_mode(tmp_path, mode):
+    from ms_flow.strata import IdSet, open_table
+    from ms_flow.table import col
 
-    from ms_flow.core.data import overlays
-    from ms_flow.strata import DeltaCollection
-
-    db = ProjectStore.open_at(tmp_path / "p" / "project.db", storage_mode="strata")
+    path = tmp_path / "project.db"
+    db = ProjectStore.open_at(path, storage_mode=mode)
+    groups = {
+        "data": [
+            pa.field("name", pa.string(), nullable=False),
+            pa.field("score", pa.float64()),
+            pa.field("flag", pa.bool_()),
+        ],
+        "content": [pa.field("blob", pa.binary())],
+    }
     try:
-        schema = pa.schema([("id", pa.int64()), ("v", pa.string())])
-        dc = DeltaCollection(db, "things", schema=schema, key=("id",), records_per_shard=4)
-        truth: dict[int, str] = {}
-        rng = random.Random(7)
+        items = Table.declare(db, "items", groups, key=("name",), mode=mode)
+        names = [f"item_{i}" for i in range(10)]
+        assert items.upsert(pa.table({
+            "id": list(range(10)),
+            "name": names,
+            "score": [None if i in (2, 7) else (i % 4) * -1.5 for i in range(10)],
+            "flag": [i % 2 == 0 for i in range(10)],
+            "blob": [f"data-{i}".encode() if i % 2 == 0 else None for i in range(10)],
+        })).tolist() == list(range(10))
+        where = (col("score") < -1) | col("name").contains("ITEM_9")
+        found = items.scan(["blob", "flag"], where=where).read_all()
+        assert found["id"].to_pylist() == [1, 3, 5, 6, 9]
+        assert found["blob"].to_pylist()[3] == b"data-6"
+        assert found["flag"].to_pylist() == [False, False, False, True, False]
+        ids = IdSet.from_ids([1, 2, 3, 9])
+        assert items.ids(where, ids=ids).ids().tolist() == [1, 3, 9]
+        assert items.count(where, ids=ids) == 3
+        order = [("score", "ascending"), ("id", "ascending")]
+        assert items.top(order, 5, []).slice(1)["id"].to_pylist() == [7, 3, 6, 1]
+        assert items.top([("id", "descending")], 2, [], ids=ids)["id"].to_pylist() == [9, 3]
 
-        def check():
-            want = sorted(truth.items())
-            assert sorted((r["id"], r["v"]) for r in dc.read_latest().to_pylist()) == want
-            probe = rng.sample(range(60), 5)
-            got = sorted((r["id"], r["v"]) for r in dc.read_latest(filters={"id": probe}).to_pylist())
-            assert got == [(k, truth[k]) for k in sorted(probe) if k in truth]
-
-        for step in range(25):
-            ids = rng.sample(range(60), 6)
-            if step % 4 == 3:
-                dc.delete([(i,) for i in ids])
-                for i in ids:
-                    truth.pop(i, None)
-            else:
-                dc.upsert([{"id": i, "v": f"{step}-{i}"} for i in ids])
-                truth.update({i: f"{step}-{i}" for i in ids})
-            if step % 3 == 0:
-                overlays._LIVE.clear()  # cold: key lookups take the pruned path
-            check()
-
-        # A key lookup on a cold cache opens only the shards whose range holds the key.
-        overlays._LIVE.clear()
-        opened = []
-        real = container.read_table
-        monkeypatch.setattr(container, "read_table", lambda p, i, rows, *a, **k: opened.append(len(rows)) or real(p, i, rows, *a, **k))
-        key = next(iter(truth))
-        assert dc.read_latest(filters={"id": key})["v"].to_pylist() == [truth[key]]
-        total = sum(c[2] for c in dc._containers(catalog.active_version_id(db, "things")))
-        assert 0 < sum(opened) < total
-
-        # A warm read opens nothing.
-        dc.read_latest()
-        opened.clear()
-        dc.read_latest()
-        assert dc.read_latest(filters={"id": key})["v"].to_pylist() == [truth[key]]
-        assert opened == []
-
-        # Rolled back: neither the cache nor a later read sees it.
-        try:
+        assert items.upsert(pa.table({"name": ["item_6"], "blob": [b"replacement"]})).tolist() == [6]
+        assert items.upsert(pa.table({"id": [6], "flag": [False]})).tolist() == [6]
+        assert items.read(["blob"], where=col("blob") == b"replacement")["id"].to_pylist() == [6]
+        with pytest.raises(RuntimeError, match="abort"):
             with db.publish():
-                dc.upsert([{"id": 999, "v": "ghost"}])
-                assert 999 in dc.read_latest()["id"].to_pylist()
-                raise RuntimeError("boom")
-        except RuntimeError:
-            pass
-        assert 999 not in dc.read_latest()["id"].to_pylist()
-        check()
+                items.upsert(pa.table({"id": [6], "blob": [b"rolled back"]}))
+                raise RuntimeError("abort")
+        assert items.read(["blob", "flag"], ids=IdSet.from_ids([6])).to_pylist() == [
+            {"id": 6, "blob": b"replacement", "flag": False}
+        ]
+        if mode == "sqlite+volumes":
+            assert list(tmp_path.rglob("*.vol"))
+            with db.engine.connect() as conn:
+                payload_id = conn.exec_driver_sql("SELECT blob FROM table_items WHERE id=6").scalar_one()
+            assert db.payloads.get(payload_id) == b"replacement"
+            assert payload_id not in db.payloads.check().unreferenced
+        assert items.delete(col("name") == "item_6") == 1
     finally:
         db.disconnect()
 
-
-class KeyedEntity(BaseModel):
-    id: int
-    name: str | None
-    score: float | None
-    blob: bytes | None
-
-
-@pytest.mark.parametrize("mode", STORAGE_MODES)
-def test_collection_table_protocol_is_the_same_in_every_mode(tmp_path, mode):
-    """F5: scan / query answer alike whether SQLite runs the predicate (to_sql) or Arrow does."""
-    from ms_flow.core.data.idset import IdSet
-    from ms_flow.table import col
-
-    with CollectionStore(tmp_path / mode.replace("+", "_"), mode=mode) as store:
-        items = store.create_collection("items", model=KeyedEntity, key=("id",), records_per_shard=3)
-        items.append(pa.table({
-            "id": list(range(10)),
-            "name": [None if i == 4 else f"mol_{i}" for i in range(10)],
-            "score": [None if i in (2, 7) else (i % 4) * -1.5 for i in range(10)],
-            "blob": [f"pdb-{i}".encode() if i % 2 == 0 else None for i in range(10)],
-        }, schema=items.schema))
-        where = (col("score") < -1) | col("name").contains("MOL_9")
-        found = pa.concat_tables(list(items.scan(["id", "blob"], where=where)))
-        assert sorted(found["id"].to_pylist()) == [1, 3, 5, 6, 9]
-        assert dict(zip(found["id"].to_pylist(), found["blob"].to_pylist()))[6] == b"pdb-6"
-        ids = IdSet.from_ids([1, 2, 3, 9])
-        assert sorted(pa.concat_tables(list(items.scan(["id"], where=where, ids=ids)))["id"].to_pylist()) == [1, 3, 9]
-        page = items.query(["id"], order=[("score", "ascending"), ("id", "ascending")], limit=4, offset=1)
-        assert page["id"].to_pylist() == [7, 3, 6, 1]  # nulls (2, 7) first ascending
-        page = items.query(["id", "name"], where=col("score").is_valid(), order=[("score", "descending")],
-                           limit=3)
-        assert page["id"].to_pylist() == [0, 4, 8]
-        assert page["name"].to_pylist() == ["mol_0", None, "mol_8"]
-        assert items.query(["id"], ids=ids, order=[("id", "descending")], limit=2)["id"].to_pylist() == [9, 3]
-        assert items.query(["id"], where=col("id") > 100).num_rows == 0
+    reopened = ProjectStore.open_at(path)
+    try:
+        items = open_table(reopened, "items")
+        assert items is not None and items.count() == 9
+        assert items.read(["blob"], ids=IdSet.from_ids([0]))["blob"].to_pylist() == [b"data-0"]
+    finally:
+        reopened.disconnect()

@@ -205,7 +205,7 @@ def test_library_publishes_committed_parts_by_version(db, tmp_path):
 def test_snapshot_failed_replace_keeps_previous_table(db, tmp_path):
     snapshots = Table.snapshots(db, key_prefix="test:plot:", role_prefix="plot")
     data = pa.table({"id": [1], "label": ["saved"]}).replace_schema_metadata({b"method": b"test"})
-    snapshots.write("run", data)
+    snapshots.publish("run", data)
     [part] = Table.stage_snapshot(tmp_path, pa.table({"id": [2], "label": ["failed"]}))
     [bad] = Table.stage_snapshot(tmp_path, pa.table({"unknown_column": [2]}))
     with pytest.raises(RuntimeError, match="another schema"):
@@ -214,7 +214,7 @@ def test_snapshot_failed_replace_keeps_previous_table(db, tmp_path):
     assert snapshots.read("run", ["label"]).equals(data.select(["label"]), check_metadata=True)
 
     empty = data.slice(0, 0)
-    snapshots.write("run", empty)
+    snapshots.publish("run", empty)
     assert snapshots.read("run").equals(empty, check_metadata=True)
     snapshots.clear("run")
     assert snapshots.read("run") is None

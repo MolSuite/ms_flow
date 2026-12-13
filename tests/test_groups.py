@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute  # noqa: F401  (pa.compute in the old-layout test)
 import pytest
 
 from ms_flow.core.data.groups import GroupedTable, compare
@@ -97,38 +96,14 @@ def test_written_since_names_the_ids_of_appended_writes(db):
     assert t.written_since(before, ["pains"]) is None  # not only appends since
 
 
-def test_a_table_written_a_file_per_write_is_read_and_folded(db, tmp_path):
-    """The old layout (a file per write, artifacts) is read as older than any shard, and repack
-    folds it into the containers."""
-    from ms_flow.artifacts import ArtifactRegistry
-
-    t = GroupedTable(db, "mols", GROUPS, span=8)
-    for i, (ids, status) in enumerate([([1, 2, 9], ["a", "b", "c"]), ([2], ["b2"])]):
-        rel = Path("tables/mols/state") / f"old{i}.arrow"
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        table = pa.table({"id": pa.array(ids, pa.int64()), "status": pa.array(status)})
-        shards = sorted({k // 8 for k in ids})
-        with pa.ipc.new_file(str(tmp_path / rel), table.schema) as writer:
-            for k in shards:
-                writer.write_table(table.filter(pa.compute.equal(pa.compute.divide(table["id"], 8), k)))
-        IdSet.from_ids(ids).write(tmp_path / rel.with_suffix(".ids.arrow"))
-        ArtifactRegistry(db).register(entity_kind="grouped_table", artifact_kind="mols:state", path=str(rel),
-                                      format="arrow", status="active",
-                                      metadata={"columns": ["status"], "shards": shards, "n": len(ids)})
-    t.write("state", {"id": [9], "status": ["new"]})
-    assert rows(t.read(["status"])) == {1: ("a",), 2: ("b2",), 9: ("new",)}
-    assert t.repack(["state"]) == ["state"] and t.runs("state") == [] and t.deltas("state") == 0
-    assert rows(t.read(["status"])) == {1: ("a",), 2: ("b2",), 9: ("new",)}
-
-
-def test_a_read_holds_one_run_file_open_however_many_runs(db):
+def test_a_read_holds_bounded_files_across_many_writes(db):
     """A busy project collects runs faster than it repacks them: reading (and repacking) must not
     hold a file per run, or the OS limit on open files (often 1024) fails every reader."""
     import os
     import resource
 
     t = GroupedTable(db, "mols", GROUPS, span=8)
-    for i in range(120):  # every run touches the same shard
+    for i in range(120):  # every write touches the same shard
         t.write("state", {"id": [1], "status": [f"v{i}"]})
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 60, hard))
