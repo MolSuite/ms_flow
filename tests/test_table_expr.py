@@ -155,6 +155,33 @@ def test_sort_matches_sqlite_order_by(order):
     assert got == _sqlite(f"SELECT id FROM t ORDER BY {', '.join(terms)}, id")
 
 
+@pytest.mark.parametrize("direction", ["ascending", "descending"])
+@pytest.mark.parametrize("kind", ["float", "nan", "nulls", "ties", "text", "constant", "bool"])
+def test_first_rows_are_the_head_of_the_full_sort(kind, direction):
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=400)
+    values = {
+        "float": pa.array(x), "nan": pa.array(np.where(x > 1, np.nan, x)),
+        "nulls": pa.array(x, mask=x > 0), "ties": pa.array(rng.integers(0, 4, 400)),
+        "text": pa.array([f"m{v}" for v in rng.integers(0, 50, 400)]),
+        "constant": pa.array(np.ones(400)), "bool": pa.array(x > 0),
+    }[kind]
+    table = pa.table({"id": pa.array(np.arange(400)), "x": pa.chunked_array([values[:150], values[150:]])})
+    for order in ([("x", direction)], [("x", direction), ("id", "descending")], [("x", direction), ("id", "ascending")]):
+        full = sort_indices(table, order).to_pylist()
+        assert sorted(full) == list(range(400))
+        if order[-1] != ("id", "descending"):  # stable: a tie keeps its stored order
+            assert full == sort_indices(table, [("x", direction), ("id", "ascending")]).to_pylist()
+        for n in (0, 1, 7, 99, 250, 500):
+            assert sort_indices(table, order, n=n).to_pylist() == full[:n]
+
+
+def test_a_lookup_of_few_keys_in_a_big_table_takes_the_first_match():
+    big = pa.table({"key": pa.array([None, *range(1000), 5], pa.int64()), "v": pa.array([-1, *range(1000), 77], pa.int64())})
+    few = pa.table({"k": pa.array([5, 2000, 0], pa.int64())})
+    assert lookup(col("k"), "big", "key", "v").evaluate(few, {"big": big}).to_pylist() == [5, None, 0]
+
+
 def test_top_over_a_stream_is_the_head_of_the_full_sort():
     order = [("mw", "descending"), ("id", "ascending")]
     full = ROWS.take(sort_indices(ROWS, order))["id"].to_pylist()

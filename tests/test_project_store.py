@@ -456,3 +456,25 @@ def test_deferred_indexes_drop_for_a_big_insert_and_come_back(tmp_path):
     store.ensure_indexes(table, {"ix_t_name": "(name)"}, retired=("ix_t_selected",))
     assert store.indexes_ready(table, ["ix_t_name"]) and not store.indexes_ready(table, ["ix_t_selected"])
     store.dispose()
+
+
+def test_change_stamp_moves_with_every_commit_of_anyone(tmp_path):
+    store, other = (ProjectStore.open_at(tmp_path, tables=[_TestSpecimen]) for _ in range(2))
+
+    def write(to):
+        with to.get_session() as session:
+            session.add(_TestSpecimen(name="a"))
+            session.commit()
+
+    seen = [store.change_stamp()]
+    assert store.change_stamp() == seen[0]  # a read changes nothing
+    for writer in (store, other):
+        write(writer)
+        assert store.change_stamp() not in seen
+        seen.append(store.change_stamp())
+    with store.publish():
+        assert store.change_stamp() is None
+    store.reconnect()
+    assert store.change_stamp() not in seen  # a new connection counts from the start
+    store.dispose()
+    other.dispose()

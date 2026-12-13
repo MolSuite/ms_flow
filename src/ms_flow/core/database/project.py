@@ -5,6 +5,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+import itertools
+import sqlite3
 import threading
 
 from sqlalchemy import column as sql_column, text as sql_text
@@ -29,6 +31,8 @@ _PROJECT_STORE_CACHE: "OrderedDict[str, ProjectStore]" = OrderedDict()
 _PROJECT_STORE_CACHE_LOCK = threading.Lock()
 _PROJECT_STORE_CACHE_MAX = 8
 _PAYLOADS_LOCK = threading.Lock()
+_STAMP_LOCK = threading.Lock()
+_STAMP_SERIAL = itertools.count()
 ModelT = TypeVar("ModelT", bound=SQLModel)
 _PUBLICATION = ContextVar("project_publication", default=None)
 
@@ -336,6 +340,28 @@ class ProjectStore:
         for job in active.on_commit:
             job()
 
+    def change_stamp(self) -> tuple[int, int] | None:
+        """A value that is another one after any commit to the project, by any process: what was
+        read at a stamp still holds while the stamp is the same. None inside a publication, whose
+        reads see what may still roll back.
+
+        Comparable only between calls on this store while it stays open.
+        """
+        if self.publication is not None:
+            return None
+        with _STAMP_LOCK:
+            kept = self.__dict__.get("_stamp")
+            if kept is None or kept[0] != self.db_path:
+                self._close_stamp()
+                # Its own connection, never written through: `data_version` counts the others' commits.
+                kept = self._stamp = (self.db_path, next(_STAMP_SERIAL),
+                                      sqlite3.connect(self.db_path, check_same_thread=False))
+            return kept[1], kept[2].execute("PRAGMA data_version").fetchone()[0]
+
+    def _close_stamp(self):
+        if (kept := self.__dict__.pop("_stamp", None)) is not None:
+            kept[2].close()
+
     def after_commit(self, job: Callable[[], None]) -> None:
         """Run ``job`` once the current publication commits (now, outside one; never on rollback).
 
@@ -404,6 +430,8 @@ class ProjectStore:
 
     def disconnect(self):
         self._close_payloads()
+        with _STAMP_LOCK:
+            self._close_stamp()
         self._sqlite.dispose()
         self._sqlite.db_path = None
         self.project_dir = None
@@ -414,10 +442,14 @@ class ProjectStore:
         return self._sqlite.get_session()
 
     def reconnect(self):
+        with _STAMP_LOCK:
+            self._close_stamp()
         self._sqlite.reconnect()
 
     def dispose(self):
         self._close_payloads()
+        with _STAMP_LOCK:
+            self._close_stamp()
         self._sqlite.dispose()
 
     def setup(self):

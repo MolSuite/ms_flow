@@ -294,6 +294,9 @@ def _lookup(keys, table: pa.Table, key_col: str, value_col: str):
     values = table[key_col]
     if keys.type != values.type:
         keys = pc.cast(keys, values.type)
+    if len(keys) < len(values) // 16:  # a page of a big table: hash the few keys, not every value
+        table = table.select([key_col, value_col]).filter(pc.is_in(values, value_set=pc.unique(keys)))
+        values = table[key_col]
     return pc.take(table[value_col], pc.index_in(keys, value_set=values))
 
 
@@ -390,23 +393,65 @@ def scan(source: Source, columns: Sequence[str], *, where: Expr | None = None, i
 Order = Sequence[tuple[Any, str]]  # (column name or Expr, "ascending" | "descending")
 
 
-def sort_indices(table: pa.Table, order: Order, tables: Mapping[str, pa.Table] | None = None) -> pa.Array:
-    """The row order of ``table`` by ``order``, stable (ties keep their stored order). Nulls go
-    first ascending and last descending, SQL's default in either direction: ``ORDER BY x`` and
-    ``ORDER BY x DESC`` list them where SQLite does."""
-    keys, sort_keys = {}, []
-    for n, (expr, direction) in enumerate(order):
-        expr = col(expr) if isinstance(expr, str) else expr
+def sort_indices(table: pa.Table, order: Order, tables: Mapping[str, pa.Table] | None = None,
+                 n: int | None = None) -> pa.Array:
+    """The row order of ``table`` by ``order``, stable (ties keep their stored order); ``n``: its
+    first ``n`` rows only, without sorting the others. Nulls go first ascending and last descending,
+    SQL's default in either direction: ``ORDER BY x`` and ``ORDER BY x DESC`` list them where SQLite does."""
+    keys: list[tuple[pa.Array, str]] = []
+    for expr, direction in order:
         if direction not in ("ascending", "descending"):
             raise ValueError(f"direction must be 'ascending' or 'descending', not {direction!r}")
-        value = expr.evaluate(table, tables)
-        if isinstance(value, pa.Scalar):  # a constant orders nothing
+        value = (col(expr) if isinstance(expr, str) else expr).evaluate(table, tables)
+        if isinstance(value, pa.Scalar) or value.null_count == len(value):  # a constant orders nothing
             continue
-        keys[f"__v{n}"], keys[f"__n{n}"] = value, pc.is_valid(value)
-        sort_keys += [(f"__n{n}", direction), (f"__v{n}", direction)]  # valid=false sorts nulls first ascending
-    if not sort_keys:
-        return pa.array(np.arange(table.num_rows))
-    return pc.sort_indices(pa.table(keys), sort_keys=sort_keys)
+        if isinstance(value, pa.ChunkedArray):  # contiguous: sorted in half the time
+            value = value.combine_chunks()
+        if pa.types.is_boolean(value.type):
+            value = value.cast(pa.uint8())
+        if not value.null_count and pa.types.is_primitive(value.type):
+            low, high = pc.min_max(value).values()
+            if low.equals(high):
+                continue
+        keys.append((value, direction))
+    if keys and not keys[-1][0].null_count and keys[-1][1] == "ascending" and pa.types.is_integer(keys[-1][0].type):
+        tail = keys[-1][0].to_numpy()  # the rows come in this order (an id): a stable sort keeps it
+        if (tail[1:] >= tail[:-1]).all():
+            keys.pop()
+    stop = table.num_rows if n is None else max(0, min(int(n), table.num_rows))
+    if not keys or not stop:
+        return pa.array(np.arange(stop))
+    rows = _first_rows(*keys[0], stop) if stop < table.num_rows // 4 else None
+    if rows is not None:
+        keys = [(value.take(rows), direction) for value, direction in keys]
+    if len(keys) == 1 and not keys[0][0].null_count:
+        at = pc.sort_indices(keys[0][0], sort_keys=[("", keys[0][1])])
+    else:
+        named, sort_keys = {}, []
+        for i, (value, direction) in enumerate(keys):
+            if value.null_count:  # valid=false sorts nulls first ascending
+                named[f"__n{i}"] = pc.is_valid(value)
+                sort_keys.append((f"__n{i}", direction))
+            named[f"__v{i}"] = value
+            sort_keys.append((f"__v{i}", direction))
+        at = pc.sort_indices(pa.table(named), sort_keys=sort_keys)
+    return (at if rows is None else rows.take(at))[:stop]
+
+
+def _first_rows(value: pa.Array, direction: str, n: int) -> pa.Array | None:
+    """The rows that can be among the first ``n`` by ``value`` (ties of the last one included), in
+    stored order; None when that is not known cheaply."""
+    nulls = value.null_count
+    if direction == "ascending" and nulls >= n:
+        return pc.indices_nonzero(pc.is_null(value))
+    known, k = value.drop_null(), n - nulls if direction == "ascending" else n
+    if k >= len(known):
+        return None
+    last = known[pc.select_k_unstable(known, k, sort_keys=[("", direction)])[-1].as_py()]
+    if pa.types.is_floating(value.type) and last.as_py() != last.as_py():  # NaN compares with nothing
+        return None
+    hit = pc.less_equal(value, last) if direction == "ascending" else pc.greater_equal(value, last)
+    return pc.indices_nonzero(pc.fill_null(hit, direction == "ascending"))
 
 
 def top(tables: Iterable[pa.Table], order: Order, n: int, *,
@@ -419,7 +464,7 @@ def top(tables: Iterable[pa.Table], order: Order, n: int, *,
             return table.slice(0, 0)
         best = table if best is None else pa.concat_tables([best, table], promote_options="default")
         if best.num_rows > n:
-            best = best.take(sort_indices(best, order, lookups)[:n])
+            best = best.take(sort_indices(best, order, lookups, n))
     return None if best is None else best.take(sort_indices(best, order, lookups))
 
 

@@ -22,11 +22,13 @@ between two protocols, so the app can warn that results may be recalculated.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import zlib
 from collections import OrderedDict
-from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -46,6 +48,7 @@ DELETED = "#deleted"
 SPAN = 1 << 16  # ids per shard: shard k holds ids [k * span, (k + 1) * span)
 BATCH_BYTES = 64 << 10  # of raw data per batch inside a shard: what one point read decodes
 BATCH_ROWS = 4096  # most rows per batch (narrow columns)
+_READERS = min(8, os.cpu_count() or 1)  # shards `read` decodes at once
 BUFFER_BYTES = 64 << 20  # a buffered writer commits when it holds this much
 
 _CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()  # (root, collection) -> (signature, entries, IdSet)
@@ -495,18 +498,22 @@ class GroupedTable:
                         add(container.read_table(entry.path, entry.info, [entry.row], [KEY, *wanted]), wanted)
                     elif len(picks):
                         add(container.read_batches(entry.path, entry.info, entry.row, picks, [KEY, *wanted]), wanted)
-        out = {}
+        out: dict[str, tuple] = {}
+        merged: dict[tuple, tuple] = {}
         for name, (keys, values) in parts.items():
             if not keys:
                 out[name] = (np.zeros(0, np.int64), None)
             elif len(keys) == 1:
                 out[name] = (keys[0], values[0])
             else:
-                keys, values = np.concatenate(keys), pa.concat_arrays(values)
-                order = np.argsort(keys, kind="stable")  # oldest first: the last of each key is the newest
-                keys = keys[order]
-                last = np.append(keys[1:] != keys[:-1], True)
-                out[name] = (keys[last], values.take(pa.array(order[last])))
+                same = tuple(map(id, keys))  # columns written together: one merge of their keys
+                if same not in merged:
+                    joined = np.concatenate(keys)
+                    order = np.argsort(joined, kind="stable")  # oldest first: the last of each key is the newest
+                    joined = joined[order]
+                    last = np.append(joined[1:] != joined[:-1], True)
+                    merged[same] = joined[last], pa.array(order[last])
+                out[name] = (merged[same][0], pa.concat_arrays(values).take(merged[same][1]))
         return out
 
     def batches(self, columns: Sequence[str] | None = None, *, ids: IdSet | None = None,
@@ -514,6 +521,11 @@ class GroupedTable:
         """One table per shard in id order: ``id`` and ``columns`` (all by default), a row per id
         some group of those columns holds (any group when ``columns`` is empty), null where a
         column has no value. ``ids`` narrows the rows and skips the shards it does not touch."""
+        for read in self._reads(columns, ids, deleted):
+            yield read()
+
+    def _reads(self, columns: Sequence[str] | None, ids: IdSet | None, deleted: bool = False) -> list:
+        """What `batches` yields, not read yet: one call per shard, which needs no catalog."""
         columns = [name for name in (self.schema.names[1:] if columns is None else columns) if name != KEY]
         if unknown := [name for name in columns if name not in self.group_of]:
             raise ValueError(f"{unknown} are not columns of {self.name}")
@@ -529,26 +541,39 @@ class GroupedTable:
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
         shards = sorted({e.k for _, entries in sources.values() for e in entries}
                         | {k for runs, _ in sources.values() for run in runs for k in run.shards})
-        for k in shards:
-            rows = present.ids(k * self.span, (k + 1) * self.span)
-            if not len(rows):
-                continue
+
+        def read(k: int, rows: np.ndarray) -> pa.Table:
             arrays = [pa.array(rows, pa.int64())]
             shard = self._shard(sources, k, columns, rows[0], rows[-1], rows if ids is not None else None)
+            places: dict[int, pa.Array | None] = {}  # the columns of a write share their keys
             for name in columns:
                 keys, values = shard[name]
                 if values is None:
                     arrays.append(pa.nulls(len(rows), schema.field(name).type))
                     continue
-                at = np.searchsorted(keys, rows)
-                found = at < len(keys)
-                found[found] = keys[at[found]] == rows[found]
-                arrays.append(values.take(pa.array(np.where(found, at, 0), mask=~found)))
-            yield pa.Table.from_arrays(arrays, schema=schema)
+                if id(keys) not in places:
+                    if len(keys) == len(rows) and np.array_equal(keys, rows):
+                        places[id(keys)] = None  # every row, in order
+                    else:
+                        at = np.searchsorted(keys, rows)
+                        found = at < len(keys)
+                        found[found] = keys[at[found]] == rows[found]
+                        places[id(keys)] = pa.array(np.where(found, at, 0), mask=~found)
+                at = places[id(keys)]
+                arrays.append(values if at is None else values.take(at))
+            return pa.Table.from_arrays(arrays, schema=schema)
+
+        return [partial(read, k, rows) for k in shards
+                if len(rows := present.ids(k * self.span, (k + 1) * self.span))]
 
     def read(self, columns: Sequence[str] | None = None, *, ids: IdSet | None = None) -> pa.Table:
-        """`batches` as one table (small reads)."""
-        tables = [*self.batches(columns, ids=ids)]
+        """`batches` as one table (small reads), several shards at a time."""
+        reads = self._reads(columns, ids)
+        if len(reads) > 1:  # reading and decompressing release the GIL
+            with ThreadPoolExecutor(min(_READERS, len(reads))) as pool:
+                tables = list(pool.map(lambda read: read(), reads))
+        else:
+            tables = [read() for read in reads]
         if tables:
             return pa.concat_tables(tables)
         names = self.schema.names[1:] if columns is None else [name for name in columns if name != KEY]
