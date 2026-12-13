@@ -34,9 +34,10 @@ from ms_flow.collection_schema import (
     sql_table,
 )
 from ms_flow.core.data import catalog, container as ipc, shard as shard_mod
-from ms_flow.core.data.idset import IdSet
+from ms_flow.core.data.idset import IdSet, is_dense
 from ms_flow.core.data.groups import GroupedTable, compare as compare_protocols
 from ms_flow.core.data.keyed import Table, open_table, tidy_tables
+from ms_flow.core.data.pages import ShardPages
 from ms_flow.core.data.shard_lookup import ShardLookup, decode_shard, encode_shard
 from ms_flow.core.data.overlays import (
     DeltaCollection,
@@ -838,6 +839,7 @@ __all__ = [
     "GroupedTable",
     "Table",
     "ShardLookup",
+    "ShardPages",
     "decode_shard",
     "encode_shard",
     "MAX_FILE_SHARDS",
@@ -847,6 +849,7 @@ __all__ = [
     "split_shard_id",
     "unpack_table",
     "IdSet",
+    "is_dense",
     "compare_protocols",
     "CONTAINER_SHIFT",
     "Column",

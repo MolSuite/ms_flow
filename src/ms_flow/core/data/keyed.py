@@ -21,6 +21,7 @@ import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
 from ms_flow.core.data import library as _library
+from ms_flow.core.data.plan import _TablePlan, cached_read
 from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
 from ms_flow.core.data.idset import IdSet
@@ -108,6 +109,12 @@ class Table:
         """Open named versioned snapshots in the given namespace."""
         return _Snapshots(project, key_prefix=key_prefix, role_prefix=role_prefix)
 
+    @staticmethod
+    def query_plan(load, *, by_id, lookup=None, narrow=()):
+        """Build Arrow query plans over an application's table loader."""
+        return _TablePlan(load, by_id=by_id, lookup=lookup, narrow=narrow)
+
+    cached_read = staticmethod(cached_read)
     stage_snapshot = staticmethod(stage_snapshot)
     part_writer = staticmethod(_library.part_writer)
     write_part = staticmethod(_library.write_part)
