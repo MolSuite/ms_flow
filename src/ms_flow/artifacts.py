@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from typing import Any, Mapping
 
 from sqlmodel import select
@@ -11,6 +13,7 @@ from ms_flow.core.database.project_models import (
     ProjectArtifactCapability,
     ProjectOperationRun,
 )
+from ms_flow.strata_layout import project_root, resolve_path, store_path
 
 
 def _json_text(payload: Mapping[str, Any] | None) -> str:
@@ -25,6 +28,27 @@ class ArtifactRegistry:
             raise RuntimeError("ArtifactRegistry requires an active project store.")
         self.project_store = resolve_project_store(project_source)
         self.app_id = str(app_id or "").strip()
+
+    def write_file(self, path: str | Path, data: bytes) -> str:
+        """Write a new project-owned file before registering its reference. Roll back with publish()."""
+        db = self.project_store
+        root = project_root(db)
+        target = Path(resolve_path(db, str(path))).resolve()
+        if root is None or not target.is_relative_to(root):
+            raise ValueError("Artifact file must be inside the project.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        stream = target.open("xb")
+        try:
+            with stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        if publication := db.publication:
+            publication.created.append(target)
+        return store_path(db, target)
 
     def register(
         self,

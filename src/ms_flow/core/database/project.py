@@ -9,7 +9,8 @@ import itertools
 import sqlite3
 import threading
 
-from sqlalchemy import column as sql_column, text as sql_text
+from sqlalchemy import column as sql_column, inspect, text as sql_text
+from sqlalchemy.exc import NoSuchTableError
 from sqlmodel import Session, SQLModel, func, select as sql_select
 
 from ms_flow.core.database.base import BaseSQLiteDB, ProjectTablesDB
@@ -115,6 +116,26 @@ class ProjectStore:
         from ms_flow.core.database.base import ensure_project_tables
 
         ensure_project_tables(self.engine, *models_or_tables)
+
+    def table_columns(self, name: str) -> set[str]:
+        """Names of the columns in a catalog table, or an empty set for a missing table."""
+        with self.engine.connect() as conn:
+            try:
+                return {column["name"] for column in inspect(conn).get_columns(name)}
+            except NoSuchTableError:
+                return set()
+
+    def allocate_sequence(self, name: str, count: int = 1) -> int:
+        """Reserve a contiguous range and return its first positive ID."""
+        count = max(1, int(count))
+        with self.engine.begin() as conn:
+            end = conn.exec_driver_sql(
+                "INSERT INTO ms_project_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value "
+                "RETURNING value",
+                (f"seq:{name}", count),
+            ).scalar_one()
+        return int(end) - count + 1
 
     @classmethod
     def open_at(cls, db_path: Path | str, *, tables=None, storage_mode: str | None = None) -> "ProjectStore":

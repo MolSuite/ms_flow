@@ -2,8 +2,29 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ms_flow.artifacts import ArtifactRegistry
 from ms_flow.core.database import ProjectStore
+
+
+def test_artifact_file_rolls_back_with_its_catalog_reference(tmp_path):
+    project_db = ProjectStore()
+    project_db.connect(tmp_path)
+    try:
+        registry = ArtifactRegistry(project_db)
+        with pytest.raises(RuntimeError, match="abort"), project_db.publish():
+            path = registry.write_file("artifacts/model.bin", b"old")
+            registry.register(entity_kind="model", entity_id=1, path=path)
+            raise RuntimeError("abort")
+        assert not (tmp_path / "artifacts/model.bin").exists()
+        assert registry.find(entity_kind="model") == []
+        assert registry.write_file("artifacts/model.bin", b"new") == "artifacts/model.bin"
+        with pytest.raises(FileExistsError):
+            registry.write_file("artifacts/model.bin", b"other")
+        assert (tmp_path / "artifacts/model.bin").read_bytes() == b"new"
+    finally:
+        project_db.disconnect()
 
 
 def test_artifact_registry_registers_and_finds_capabilities(tmp_path):
