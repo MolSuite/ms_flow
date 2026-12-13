@@ -21,6 +21,7 @@ import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
 from ms_flow.core.data import library as _library
+from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
 from ms_flow.core.data.idset import IdSet
 from ms_flow.table import Expr, Order, SortedIndex, ValueIndex, all_of, sort_indices
@@ -102,6 +103,12 @@ class Table:
         """Names of the keyed tables with committed storage in the project."""
         return sorted({row["name"].split(":", 1)[0] for row in catalog.list_collections(project, domain=DOMAIN)})
 
+    @staticmethod
+    def snapshots(project, *, key_prefix, role_prefix):
+        """Open named versioned snapshots in the given namespace."""
+        return _Snapshots(project, key_prefix=key_prefix, role_prefix=role_prefix)
+
+    stage_snapshot = staticmethod(stage_snapshot)
     part_writer = staticmethod(_library.part_writer)
     write_part = staticmethod(_library.write_part)
     part_receipt = staticmethod(catalog.file_row)
