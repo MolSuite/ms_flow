@@ -525,26 +525,37 @@ class GroupedTable:
             yield read()
 
     def _reads(self, columns: Sequence[str] | None, ids: IdSet | None, deleted: bool = False) -> list:
-        """What `batches` yields, not read yet: one call per shard, which needs no catalog."""
+        reads, _presence, _dead = self.read_plan(columns, deleted=deleted)
+        return list(reads(ids))
+
+    def read_plan(self, columns: Sequence[str] | None = None, *, deleted: bool = False):
+        """Plan repeated reads of one projection at the currently committed version.
+
+        Returns a function producing one read per selected shard, the presence by group and the
+        tombstones. Under concurrent writes, rebuild the plan when the project stamp changes.
+        """
         columns = [name for name in (self.schema.names[1:] if columns is None else columns) if name != KEY]
         if unknown := [name for name in columns if name not in self.group_of]:
             raise ValueError(f"{unknown} are not columns of {self.name}")
         groups = list(dict.fromkeys(self.group_of[name] for name in columns)) or list(self.groups)
-        sources = {group: (self.runs(group), self._state(group)[1]) for group in groups}
+        sources, presence = {}, {}
         present = IdSet()
         for group in groups:
-            present = present | self.presence(group)
+            runs = self.runs(group)
+            _, entries, bits = self._state(group)
+            sources[group] = runs, entries
+            presence[group] = bits | _union(tuple(str(run.ids_path) for run in runs))
+            present = present | presence[group]
+        dead = self.deleted()
         if not deleted:
-            present = present - self.deleted()
-        if ids is not None:
-            present = present & ids
+            present = present - dead
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
         shards = sorted({e.k for _, entries in sources.values() for e in entries}
                         | {k for runs, _ in sources.values() for run in runs for k in run.shards})
 
-        def read(k: int, rows: np.ndarray) -> pa.Table:
+        def read(k: int, rows: np.ndarray, scoped: bool) -> pa.Table:
             arrays = [pa.array(rows, pa.int64())]
-            shard = self._shard(sources, k, columns, rows[0], rows[-1], rows if ids is not None else None)
+            shard = self._shard(sources, k, columns, rows[0], rows[-1], rows if scoped else None)
             places: dict[int, pa.Array | None] = {}  # the columns of a write share their keys
             for name in columns:
                 keys, values = shard[name]
@@ -563,8 +574,15 @@ class GroupedTable:
                 arrays.append(values if at is None else values.take(at))
             return pa.Table.from_arrays(arrays, schema=schema)
 
-        return [partial(read, k, rows) for k in shards
-                if len(rows := present.ids(k * self.span, (k + 1) * self.span))]
+        def reads(ids: IdSet | None):
+            selected = present if ids is None else present & ids
+            for k in shards:
+                lo = k * self.span
+                rows = selected.ids(lo, lo + self.span)
+                if len(rows):
+                    yield partial(read, k, rows, ids is not None)
+
+        return reads, presence, dead
 
     def read(self, columns: Sequence[str] | None = None, *, ids: IdSet | None = None) -> pa.Table:
         """`batches` as one table (small reads), several shards at a time."""
