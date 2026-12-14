@@ -127,15 +127,18 @@ def part(element: dict) -> dict:
             if shard["keep"] is not None:  # what the cuts leave; a drop stays a drop
                 kept = pa.array(np.asarray(shard["keep"], dtype=np.uint64)).cast(table["id"].type)
                 table = table.filter(pc.or_(pc.is_in(table["id"], value_set=kept), pc.is_null(table["record"])))
-            ids = table["id"].to_pylist()
-            data = table["record"].cast(pa.binary()).to_pylist()  # as `Shard.open` reads it
-            sources = table["source_index"].to_pylist() if "source_index" in columns else [None] * len(ids)
-            reasons = table["reason"].to_pylist() if "reason" in columns else [None] * len(ids)
-            for id_, blob, source, reason in zip(ids, data, sources, reasons):
-                if blob is None:
-                    writer.drop(id_, reason or "")
-                else:
-                    writer.add(id_, blob, source)
+            schema = writer._schema()
+            data = table["record"].cast(schema.field("record").type)
+            dropped = pc.is_null(data)
+            reasons = table["reason"] if "reason" in columns else pa.scalar(None, pa.string())
+            sources = table["source_index"] if "source_index" in columns else pa.scalar(None, pa.uint64())
+            shaped = pa.Table.from_arrays([
+                table["id"], data,
+                pc.if_else(dropped, pc.fill_null(reasons, ""), pa.scalar(None, pa.string())),
+                pc.if_else(dropped, pa.scalar(None, pa.uint64()), sources),
+            ], schema=schema)
+            for batch in shaped.to_batches():
+                writer._append_batch(batch)
     return catalog.file_row(out, role=catalog.SOURCE, generation_id=element["generation_id"], part=element["part"])
 
 

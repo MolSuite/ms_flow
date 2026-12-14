@@ -143,23 +143,35 @@ class ShardPages:
         self.total = int(self.ends[-1]) if len(self.ends) else 0
 
     def ids(self, keep=None, columns=(), predicate=None, progress=None) -> IdSet:
-        """The ids passing the filters (and ``predicate`` over ``columns``), from the shards ``keep``
-        (an IdSet) touches. A shard whose every row passes and whose ids are dense is a range: it
+        """The ids passing the filters, ``keep``, and the optional ``predicate`` over ``columns``.
+        A shard whose every row passes and whose ids are dense is a range: it
         is not read unless ``predicate`` needs its columns. ``progress(done, total, found)``: rows
         read, and ``found()`` the ids that passed so far (an IdSet, built when called)."""
         shards = self._shards
         first, last, n = shards["first"], shards["last"], shards["n_records"]
         if not len(first):
             return IdSet()
+        if self._keep is not None:
+            keep = self._keep if keep is None else keep & self._keep
         hit = np.ones(len(first), dtype=bool) if keep is None else keep.counts(first, last + 1) > 0
         whole = hit & (predicate is None) & (shards["n_dropped"] == 0) & (last - first + 1 == n) & (shards["count"] == n)
+        read = np.flatnonzero(hit & ~whole)
+        if keep is not None and len(keep) <= 4096 and progress is None:
+            picked = keep.ids()
+            positions = np.searchsorted(last, picked)
+            valid = positions < len(first)
+            picked, positions = picked[valid], positions[valid]
+            matches = [picked[whole[positions] & (first[positions] <= picked)]]
+            for table in self._filtered(self._sources(read), columns=columns):
+                if predicate is not None:
+                    table = table.filter(predicate(table))
+                ids = table["id"].to_numpy()
+                matches.append(ids[keep.contains(ids)])
+            return IdSet.from_ids(np.concatenate(matches))
         lo = int(first[0])
         mask = np.zeros(int(last[-1]) + 1 - lo, dtype=bool)
-        edges = np.zeros(len(mask) + 1, dtype=np.int32)
-        np.add.at(edges, first[whole] - lo, 1)
-        np.add.at(edges, last[whole] + 1 - lo, -1)
-        mask |= np.cumsum(edges[:-1]) > 0
-        read = np.flatnonzero(hit & ~whole)
+        for start, stop in zip(first[whole], last[whole]):
+            mask[start - lo:stop - lo + 1] = True
         total, done = int(shards["count"][read].sum()), 0
         for table in self._filtered(self._sources(read), columns=columns):
             done += table.num_rows
@@ -168,7 +180,8 @@ class ShardPages:
             mask[table["id"].to_numpy() - lo] = True
             if progress is not None:
                 progress(done, total, lambda: IdSet.from_mask(mask.copy(), lo))
-        return IdSet.from_mask(mask, lo)
+        found = IdSet.from_mask(mask, lo)
+        return found if keep is None else found & keep
 
     def batches(self, columns):
         """Every row of the index (``id`` + ``columns``), as Arrow batches in shard order."""
@@ -208,7 +221,7 @@ class ShardPages:
         out._drop = drop if self._drop is None else self._drop | drop
         shards = dict(self._shards)
         # Only the shards ``drop`` touches are looked at; a shard whose rows all pass is a range.
-        gone = (self.ids(keep=drop) & drop).counts(shards["first"], shards["last"] + 1)
+        gone = self.ids(keep=drop).counts(shards["first"], shards["last"] + 1)
         shards["count"] = shards["count"] - gone
         out._set_shards(shards)
         return out

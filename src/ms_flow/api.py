@@ -24,7 +24,9 @@ from ms_flow.core.project.resources import (
 )
 from ms_flow.runtime import AppRuntime
 from ms_flow.sinks import file_sink, graph_sink, table_sink
-from ms_flow.core.database import ensure_project_tables, register_lazy_tables
+from ms_flow.core.database import (
+    LayoutMismatch, ProjectStore, ensure_project_tables, register_lazy_tables, resolve_project_store,
+)
 from ms_flow.core.database.project_models import CollectionVersion, StrataCollection, StrataContainer
 from ms_flow.specs import (
     inline_items,
@@ -66,6 +68,7 @@ __all__ = [
     "FileInputSpec",
     "IdSet",
     "JobSnapshot",
+    "LayoutMismatch",
     "ProjectCatalog",
     "ProjectCatalogBackend",
     "ProjectCatalogEditor",
@@ -74,6 +77,7 @@ __all__ = [
     "ProjectResource",
     "ProjectResourceContract",
     "ProjectResourceSpec",
+    "ProjectStore",
     "PydanticConfiguration",
     "RecordRange",
     "RecordRanges",
@@ -102,6 +106,7 @@ __all__ = [
     "read_entity_set_bits",
     "register_lazy_tables",
     "report",
+    "resolve_project_store",
     "set_role_overrides",
     "strata",
     "table_sink",

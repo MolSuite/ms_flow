@@ -151,6 +151,11 @@ def db_rows(
     return backend.read_rows(_as_project_read_query(spec))
 
 
+def db_arrow(source: Any, spec: QuerySpec, *, decode: bool = False):
+    """Read a catalog query as Arrow, optionally decoding declared column converters."""
+    return resolve_project_store(source).read_arrow(_as_project_read_query(spec), decode=decode)
+
+
 def db_count(
     source: Any,
     table: str | QuerySpec = "",
@@ -298,15 +303,18 @@ class Rows:
 
 
 def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] | None = None,
-                 subquery=None):
+                 subquery=None, table: str | None = None):
     """A ``QuerySpec``'s ``filters`` as a :class:`ms_flow.table.Expr` (None: no filter), with the
-    meaning ``compile_filters`` gives them in SQL. ``types``: the ``converting_types`` filter values
-    are bound through. ``subquery(spec)``: the values the one-field ``spec`` of an
-    ``__in_subquery`` / ``__not_in_subquery`` selects (an ``IdSet`` or a sequence of values);
+    meaning ``compile_filters`` gives them in SQL. ``types`` defaults to the converters registered
+    for ``table``. ``subquery(spec)`` returns an ``IdSet`` or the values selected by a one-field
+    ``__in_subquery`` / ``__not_in_subquery`` spec;
     without it those filters raise. JSON paths (``a->b``) raise."""
-    from ms_flow.core.database.sqlite_utils import _bind
+    from ms_flow.core.database.sqlite_utils import _bind, converting_types
     from ms_flow.core.data.idset import IdSet
     from ms_flow.table import all_of, col, lit
+
+    if types is None and table is not None:
+        types = converting_types(table)
 
     def member(field_expr, values):
         if isinstance(values, IdSet):
@@ -359,4 +367,4 @@ def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] 
     return all_of(parts) if parts else None
 
 
-__all__ = ["QuerySpec", "Rows", "db_input_for", "filters_expr", "db_count", "db_pages", "db_rows", "db_stream"]
+__all__ = ["QuerySpec", "Rows", "db_input_for", "filters_expr", "db_arrow", "db_count", "db_pages", "db_rows", "db_stream"]

@@ -23,12 +23,15 @@ def encode_shard(table, *, base_id=0, meta=None):
     })
 
 
-_END_OF_STREAM = b"\xff\xff\xff\xff\x00\x00\x00\x00"
-
-
-def decode_shard(schema, data):
-    """The table of an `encode_shard` result: its messages, after ``schema``'s, read as a stream."""
-    return pa.ipc.open_stream(schema.serialize().to_pybytes() + bytes(data) + _END_OF_STREAM).read_all()
+def decode_shard(schema, data, columns=None):
+    """Read encoded shard messages, decompressing only the requested columns."""
+    head = schema.serialize()
+    fields = container._fields(head, "encoded shard", columns)
+    stream = bytearray(head)
+    stream.extend(data)
+    with pa.ipc.open_stream(stream, options=container._read_options(fields)) as reader:
+        table = reader.read_all()
+    return table if columns is None else table.select(columns)
 
 
 class ShardLookup:

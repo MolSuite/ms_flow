@@ -9,7 +9,8 @@ import itertools
 import sqlite3
 import threading
 
-from sqlalchemy import column as sql_column, inspect, text as sql_text
+from sqlalchemy import column as sql_column, inspect, insert as sql_insert, text as sql_text, update as sql_update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import NoSuchTableError
 from sqlmodel import Session, SQLModel, func, select as sql_select
 
@@ -83,6 +84,10 @@ def subquery_clause(spec: Any, *, null_safe: bool):
     return sql_text(rendered).bindparams(**binds).columns(sql_column(col))
 
 
+class LayoutMismatch(ValueError):
+    """The project already contains data written with a different layout."""
+
+
 class ProjectStore:
     """SQLite store for project data and artifacts.
 
@@ -124,6 +129,17 @@ class ProjectStore:
                 return {column["name"] for column in inspect(conn).get_columns(name)}
             except NoSuchTableError:
                 return set()
+
+    def claim_layout(self, app: str, layout: str) -> None:
+        """Claim an empty Strata project, or verify its existing layout mark."""
+        key = f"{app}.layout"
+        with self.publish(), self.engine.connect() as conn:
+            found = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (key,)).scalar()
+            if found == layout:
+                return
+            if found is not None or next(Path(self.db_path).parent.rglob("*.arrows"), None) is not None:
+                raise LayoutMismatch(f"Project layout for {app!r} is {found!r}, expected {layout!r}.")
+            conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES (?, ?)", (key, layout))
 
     def allocate_sequence(self, name: str, count: int = 1) -> int:
         """Reserve a contiguous range and return its first positive ID."""
@@ -217,6 +233,10 @@ class ProjectStore:
 
     def read_rows(self, query: ProjectReadQuery) -> list[dict[str, Any]]:
         return self._ops.read_rows(query)
+
+    def read_arrow(self, query: ProjectReadQuery, *, decode: bool = False):
+        """Read a catalog query as Arrow, optionally decoding declared column converters."""
+        return self._ops.read_arrow(query, decode=decode)
 
     def count_rows(self, query: ProjectReadQuery) -> int:
         return self._ops.count_rows(query)
@@ -600,6 +620,30 @@ class ProjectStore:
                 session.commit()
             return rows_list
 
+    def insert_rows(self, model: type[ModelT], rows, *, returning: str = "", ignore_conflicts: bool = False) -> list:
+        """Insert catalog rows in bulk, optionally returning one field in input order."""
+        data = list(rows)
+        if not data:
+            return []
+        statement = sqlite_insert(model).on_conflict_do_nothing() if ignore_conflicts else sql_insert(model)
+        if returning:
+            statement = statement.returning(self._resolve_model_field(model, returning), sort_by_parameter_order=True)
+        with self.get_session() as session:
+            result = session.execute(statement, data)
+            values = list(result.scalars()) if returning else []
+            session.commit()
+        return values
+
+    def update_where(self, model: type[ModelT], *, filters: Mapping[str, Any], values: Mapping[str, Any]) -> int:
+        """Update matching catalog rows without reading them back."""
+        if not values:
+            return 0
+        statement = sql_update(model).where(*self._model_filter_expressions(model, filters)).values(**values)
+        with self.get_session() as session:
+            result = session.execute(statement)
+            session.commit()
+            return int(result.rowcount)
+
     def select(
         self,
         model: type[ModelT],
@@ -859,6 +903,7 @@ class _ProjectSQLiteHandle(ProjectTablesDB):
 
 
 def resolve_project_store(source: Any) -> ProjectStore:
+    """Resolve a project store from a runtime, workspace, project handle or bound session."""
     def _store_from_candidate(candidate: Any) -> ProjectStore | None:
         if candidate is None:
             return None
@@ -882,6 +927,12 @@ def resolve_project_store(source: Any) -> ProjectStore:
         return None
 
     store = _store_from_candidate(source)
-    if store is None:
-        raise ValueError("Could not resolve project store from source.")
-    return store
+    if store is not None:
+        return store
+    bind = getattr(source, "get_bind", None)
+    if callable(bind):
+        engine = bind()
+        db_path = getattr(getattr(engine, "url", None), "database", None)
+        if db_path:
+            return ProjectStore.open_cached(db_path)
+    raise ValueError("Could not resolve project store from source.")

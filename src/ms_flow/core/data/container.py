@@ -154,7 +154,8 @@ def encode(schema, batches, attrs: dict, *, compress: bool = True, batch_min=Non
             writer.write_batch(batch, custom_metadata={SHARD: json.dumps(stamp)} if at == 0 else None)
             ends.append(out.tell())
     head = schema.serialize().size
-    data = out.getvalue().to_pybytes()[head:-8]  # 8: the end of stream
+    stream = out.getvalue()
+    data = stream.slice(head, stream.size - head - 8).to_pybytes()  # 8: the end of stream
     if batch_min is not None:
         if len(batch_min) != len(batches):
             raise ValueError("batch_min needs a value per batch")
@@ -270,11 +271,15 @@ def _fields(head, path, columns):
 def _fill_fd(fd: int, path, offset: int, view) -> None:
     got = 0
     while got < len(view):
-        chunk = os.pread(fd, len(view) - got, offset + got)
-        if not chunk:
+        if hasattr(os, "preadv"):
+            n = os.preadv(fd, [view[got:]], offset + got)
+        else:
+            chunk = os.pread(fd, len(view) - got, offset + got)
+            n = len(chunk)
+            view[got:got + n] = chunk
+        if not n:
             raise Damaged(f"{path}: committed data is missing at {offset + got}")
-        view[got:got + len(chunk)] = chunk
-        got += len(chunk)
+        got += n
 
 
 def iter_tables(path, info, rows, columns=None, max_bytes=64 << 20, *, head=None, fd: int | None = None):
@@ -559,11 +564,11 @@ def rebuild_index(path, app: dict | None = None, *, cut_tail: bool = False) -> i
     return len(rows)
 
 
-def pack_table(table: pa.Table) -> bytes:
+def pack_table(table: pa.Table, *, max_chunksize=None) -> bytes:
     """Encode a PyArrow table into an in-memory Arrow IPC stream."""
     buffer = pa.BufferOutputStream()
     with ipc.new_stream(buffer, table.schema) as writer:
-        writer.write_table(table)
+        writer.write_table(table, max_chunksize=max_chunksize)
     return buffer.getvalue().to_pybytes()
 
 

@@ -220,6 +220,28 @@ def read_entity_set_bits(project_db, set_key: str) -> IdSet:
     return IdSet() if table is None else IdSet.from_table(table)
 
 
+_UNIONS: dict = {}
+
+
+def read_entity_set_union(project_db, *, prefix: str = "") -> IdSet:
+    """Union of the active sets whose keys start with `prefix`."""
+    root = _root(project_db)
+    paths = tuple(sorted({row.artifact_kind: row.path for row in sorted(
+        _registry(project_db).find(entity_kind=ENTITY_SET_KIND, status=ACTIVE), key=lambda row: row.id,
+    ) if row.artifact_kind.startswith(prefix)}.values()))
+    key = (root, paths)
+    if (members := _UNIONS.get(key)) is not None:
+        return members
+    members = IdSet()
+    for path in paths:
+        source = root / path
+        if source.is_file():
+            members = members | IdSet.from_table(_read_ipc_table(source))
+    _UNIONS.clear()
+    _UNIONS[key] = members
+    return members
+
+
 def read_entity_set(project_db, set_key: str) -> np.ndarray:
     """Return sorted unique ``uint64`` entity_ids for ``set_key`` (empty array if absent)."""
     table = _entity_set_table(project_db, set_key)
@@ -279,6 +301,7 @@ __all__ = [
     "list_entity_sets",
     "read_entity_set",
     "read_entity_set_bits",
+    "read_entity_set_union",
     "remove_from_entity_set",
     "set_role_overrides",
     "write_entity_set",

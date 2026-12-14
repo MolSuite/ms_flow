@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
-from ms_flow.core.data.versioned import _TableFile, _VersionedTable, merge_files, part_writer, write_part
+from ms_flow.core.data.versioned import _TableFile, _VersionedTable, merge_files, part_writer, write_batches, write_part
 from ms_flow.core.data.plan import _TablePlan, cached_read
 from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode, _SQLiteTable, open_sql_table
@@ -111,9 +111,9 @@ class Table:
         return _VersionedTable(project, name)
 
     @staticmethod
-    def file(path):
+    def file(path, *, sidecar=None):
         """Open an indexed Arrow part or a committed table file."""
-        return _TableFile(path)
+        return _TableFile(path, sidecar)
 
     @staticmethod
     def names(project):
@@ -140,6 +140,7 @@ class Table:
     stage_snapshot = staticmethod(stage_snapshot)
     part_writer = staticmethod(part_writer)
     write_part = staticmethod(write_part)
+    write_batches = staticmethod(write_batches)
     part_receipt = staticmethod(catalog.file_row)
     merge_files = staticmethod(merge_files)
 
@@ -480,6 +481,27 @@ def tidy_tables(project_db, names: Sequence[str]) -> list[str]:
     """`Table.tidy` of each of ``names`` that holds something. Returns the tables rewritten."""
     tables = ((name, open_table(project_db, name)) for name in names)
     return [name for name, table in tables if isinstance(table, Table) and table.tidy()]
+
+
+def tidy_groups(tables, *, min_deltas: int = 9) -> list[str]:
+    """Fold grouped tables once a column group has enough published increments."""
+    return [f"{table.name}:{group}" for table in tables for group in
+            table.repack([name for name in table.groups if table.deltas(name) >= min_deltas])]
+
+
+def container_usage(project_db) -> tuple[int, int]:
+    """Files and bytes occupied by Strata containers in a project."""
+    from ms_flow.core.database import resolve_project_store
+
+    root = Path(resolve_project_store(project_db).db_path).parent
+    files = size = 0
+    for path in root.rglob("*.arrows"):
+        try:
+            size += path.stat().st_size
+        except FileNotFoundError:
+            continue
+        files += 1
+    return files, size
 
 
 def _first(index: SortedIndex, n: int, descending: bool, within: IdSet | None) -> tuple[np.ndarray, np.ndarray]:

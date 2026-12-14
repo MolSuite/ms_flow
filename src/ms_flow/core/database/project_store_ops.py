@@ -561,6 +561,45 @@ class _ProjectStoreSqliteOps:
             result = session.connection().exec_driver_sql(sql, params)
             return list(self._decoded(query, self._rows_from_result(result, batch_size=None)))
 
+    def read_arrow(self, query: ProjectReadQuery, *, decode: bool = False):
+        import pyarrow as pa
+
+        sql, params = self._compile_query(query)
+        with self.get_session() as session:
+            conn = session.connection()
+            info = conn.exec_driver_sql("SELECT name, type FROM pragma_table_info(?)", (query.table,)).all()
+            if query.table and not info:
+                return pa.table({})
+            result = conn.exec_driver_sql(sql, params)
+            names = list(result.keys())
+            rows = result.fetchall()
+        types = {name: kind.upper() for name, kind in info}
+        converters = converting_types(query.table) if decode else {}
+        arrays = []
+        for index, name in enumerate(names):
+            values = [row[index] for row in rows]
+            declared = types.get(name)
+            arrow_type = None
+            if name in converters:
+                values = [converters[name].process_result_value(value, None) for value in values]
+            elif declared is not None:
+                arrow_type = pa.string()
+                if "INT" in declared:
+                    arrow_type = pa.int64()
+                elif any(kind in declared for kind in ("REAL", "FLOA", "DOUB")):
+                    arrow_type = pa.float64()
+                elif "BOOL" in declared:
+                    arrow_type = pa.bool_()
+                elif "BLOB" in declared:
+                    arrow_type = pa.binary()
+                else:
+                    values = [None if value is None else str(value) for value in values]
+            try:
+                arrays.append(pa.array(values, type=arrow_type))
+            except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
+                arrays.append(pa.array([None if value is None else str(value) for value in values]))
+        return pa.Table.from_arrays(arrays, names=names)
+
     def stream_rows(self, query: ProjectReadQuery) -> Iterator[dict[str, Any]]:
         sql, params = self._compile_query(query)
         with self.get_session() as session:

@@ -57,6 +57,7 @@ def test_query_module_exports_query_surface():
         "Rows",
         "db_input_for",
         "filters_expr",
+        "db_arrow",
         "db_count",
         "db_pages",
         "db_rows",

@@ -5,7 +5,7 @@ from ms_flow.core.database.base import (
     register_lazy_tables,
 )
 from ms_flow.core.database.master import MasterDB
-from ms_flow.core.database.project import ProjectStore, resolve_project_store, subquery_clause
+from ms_flow.core.database.project import LayoutMismatch, ProjectStore, resolve_project_store, subquery_clause
 from ms_flow.core.database.project_records import (
     ProjectBulkInsertRequest,
     ProjectBulkInsertResult,
@@ -19,6 +19,7 @@ from ms_flow.core.database.project_records import (
 __all__ = [
     "BaseSQLiteDB",
     "MasterDB",
+    "LayoutMismatch",
     "ProjectStore",
     "ensure_project_tables",
     "register_lazy_tables",

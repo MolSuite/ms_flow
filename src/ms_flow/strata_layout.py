@@ -8,6 +8,8 @@ import re
 
 _KEY = "strata_layout"
 _BUCKET_SIZE = 128
+SHARD_SUFFIX = ".arrows"
+MAX_SHARD_RECORDS = 1 << 20
 
 
 def project_root(project_db) -> Path | None:

@@ -4,7 +4,9 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import pyarrow as pa
 from sqlmodel import select
 
 from ms_flow.core.data import catalog, container
@@ -17,15 +19,18 @@ _ACTIVE = object()
 class _TableFile:
     """One indexed Arrow file. A handle reads its index once."""
 
-    def __init__(self, path):
+    def __init__(self, path, sidecar=None):
         self.path = Path(path)
+        self._sidecar = Path(sidecar) if sidecar is not None else container.index_path(self.path)
 
     @property
     def sidecar(self) -> Path:
-        return container.index_path(self.path)
+        return self._sidecar
 
     @cached_property
     def _indexed(self):
+        if self.sidecar != container.index_path(self.path):
+            return container.parse_index(self.sidecar.read_bytes(), self.path)
         return container.read_index_table(self.path)
 
     @property
@@ -39,6 +44,27 @@ class _TableFile:
     def read(self, entries, columns=None):
         return container.read_table(self.path, self._indexed[0], entries, columns)
 
+    def read_encoded(self, entry):
+        """Read one shard's checksummed IPC messages without decoding them."""
+        return container.read_raw(self.path, entry)
+
+    def batches(self, columns=None):
+        """Read live data in file order, in bounded segments."""
+        entries = (entry for entry in self.index.to_pylist() if not entry["retired"])
+        for table in container.iter_tables(self.path, self._indexed[0], entries, columns):
+            yield from table.to_batches()
+
+    def move(self, path) -> None:
+        """Publish this file and its index at a new path on the same filesystem."""
+        if self.sidecar != container.index_path(self.path):
+            raise ValueError("Move requires the index beside its Strata file.")
+        container.move(self.path, Path(path))
+
+    def unlink(self) -> None:
+        """Remove a staged file and its index."""
+        self.sidecar.unlink(missing_ok=True)
+        self.path.unlink(missing_ok=True)
+
 
 def part_writer(path, schema=None, *, app=None, durable=True):
     """Create a part for encoded shards, or continue writing one if no schema is supplied."""
@@ -51,6 +77,31 @@ def write_part(path, schema, shards, *, app=None):
     """Write a worker part from (Arrow table, shard metadata) pairs."""
     writer = part_writer(path, schema, app=app, durable=False)
     writer.commit(container.encode(schema, table.to_batches(), attrs) for table, attrs in shards)
+
+
+def write_batches(path, schema, batches):
+    """Store a stream of batches as a self-indexed Strata file and return the row count."""
+    path = Path(path)
+    count = 0
+
+    def shards():
+        nonlocal count
+        for batch in batches:
+            n = batch.num_rows
+            if n:
+                records = batch.to_batches() if isinstance(batch, pa.Table) else [batch]
+                yield container.encode(schema, records, dict(base_id=count, slot_count=n, n_records=n))
+                count += n
+
+    sidecar = container.index_path(path)
+    if sidecar.exists():
+        raise FileExistsError(sidecar)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        part_writer(staged, schema).commit(shards())
+        container.move(staged, path)
+    return count
 
 
 class _PartPublisher(catalog.ContainerWriter):

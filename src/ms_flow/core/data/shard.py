@@ -46,6 +46,8 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
+from ms_flow.strata_layout import MAX_SHARD_RECORDS as MAX_RECORDS, SHARD_SUFFIX as SUFFIX
+
 __all__ = [
     "Codec",
     "MAX_RECORDS",
@@ -69,10 +71,8 @@ __all__ = [
 
 FORMAT = "ms_flow-shard-arrows-v1"
 TABLE_FORMAT = "ms_flow-table-arrows-v1"  # a container of an app's own rows (`write_table`)
-SUFFIX = ".arrows"
 # ponytail: `Shard.open` decodes a whole shard into memory, so the id range stays capped; a
 # reader that maps batches lifts this if shards ever need more.
-MAX_RECORDS = 1 << 20
 # The open shard turns its records into a batch once this many bytes wait as Python objects.
 _BATCH_BYTES = 16 << 20
 # Encoded shards wait for one commit (an fsync of data, index and folder) up to this many bytes.
@@ -456,6 +456,27 @@ class ShardWriter:
             self._discard()
             raise
         self._ids, self._records, self._reasons, self._sources, self._buffered = [], [], [], [], 0
+
+    def _append_batch(self, batch) -> None:
+        """Append an already shaped Arrow batch to the current shard."""
+        if self._closed or batch.schema != self._schema():
+            raise ValueError(f"{self.path}: closed shard or incompatible batch schema")
+        if not batch.num_rows:
+            return
+        ids = batch.column(0).to_numpy()
+        first, last = int(ids[0]), int(ids[-1])
+        if (first < self.base_id or last >= self.base_id + self.slot_count
+                or (self._last is not None and first <= self._last) or (ids[1:] <= ids[:-1]).any()):
+            raise ValueError(f"{self.path}: batch ids must be in range and strictly increasing")
+        self._batch()
+        self._batches.append(batch)
+        if self._group_first is None:
+            self._group_first = first
+        dropped = batch.column(1).null_count
+        self._group_count += batch.num_rows - dropped
+        self._count += batch.num_rows - dropped
+        self._group_dropped += dropped
+        self._last = self._top = last
 
     def _commit(self) -> None:
         """The waiting shards into the ``.tmp``; the first call creates it."""

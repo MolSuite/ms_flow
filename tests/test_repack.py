@@ -77,6 +77,25 @@ def test_repack_keeps_every_record_id(tmp_path):
         db.disconnect()
 
 
+def test_repacked_part_keeps_binary_data_source_indices_and_drops(tmp_path):
+    source = tmp_path / "source.arrows"
+    with PartWriter(source, kind=PayloadKind.GENERIC_BYTES, serializer=Serializer.RAW, scope=1) as writer:
+        writer.add(10, b"\x00\xff", source_index=44)
+        writer.drop(11, "unreadable")
+        writer.add(12, b"cut", source_index=46)
+    receipt = repack.part({
+        "out": str(tmp_path), "scope": 1, "base_id": 10, "slot_count": 3,
+        "generation_id": 1, "part": "repack:1:1:10",
+        "shards": [{"path": str(source), "shard": 0, "keep": [10]}],
+    })
+    info, rows = container.read_index(receipt["path"])
+    assert (rows[0]["slot_count"], rows[0]["n_records"], rows[0]["n_dropped"]) == (3, 1, 1)
+    assert container.read_table(receipt["path"], info, rows).to_pylist() == [
+        {"id": 10, "record": b"\x00\xff", "reason": None, "source_index": 44},
+        {"id": 11, "record": None, "reason": "unreadable", "source_index": None},
+    ]
+
+
 def test_repack_is_not_offered_under_later_steps(tmp_path):
     db, gen = _dataset(tmp_path)
     try:

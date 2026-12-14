@@ -19,9 +19,10 @@ from ms_flow.collection_schema import (
     compile_columns,
 )
 from ms_flow.core.data import catalog, container as ipc
+from ms_flow.core.data.exclusions import active_exclusions, exclude, restore
 from ms_flow.core.data.idset import IdSet, is_dense
 from ms_flow.core.data.groups import compare as compare_protocols, read_places
-from ms_flow.core.data.keyed import Table, open_table, tidy_tables
+from ms_flow.core.data.keyed import Table, container_usage, open_table, tidy_groups, tidy_tables
 from ms_flow.core.data.pages import ShardPages
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode
 from ms_flow.core.data.shard_lookup import ShardLookup, decode_shard, encode_shard
@@ -33,6 +34,7 @@ from ms_flow.core.data.overlays import (
     list_entity_sets,
     read_entity_set,
     read_entity_set_bits,
+    read_entity_set_union,
     remove_from_entity_set,
     set_role_overrides,
     write_entity_set,
@@ -298,17 +300,23 @@ __all__ = [
     "declare_relations",
     "open_table",
     "tidy_tables",
+    "tidy_groups",
+    "container_usage",
     "orphans",
     "relations",
     "active_role_overrides",
+    "active_exclusions",
     "add_to_entity_set",
     "compact_role_overrides",
     "delete_entity_set",
+    "exclude",
     "list_entity_sets",
     "or_container_role_mask",
     "read_entity_set",
     "read_entity_set_bits",
+    "read_entity_set_union",
     "remove_from_entity_set",
+    "restore",
     "set_role_overrides",
     "write_entity_set",
     "Int32",

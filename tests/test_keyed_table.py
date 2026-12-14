@@ -29,6 +29,31 @@ def rows(mols, sites, scores, pains):
                      "score": pa.array(scores, pa.float64()), "pains": pains})
 
 
+def test_staged_batches_can_be_read_with_a_transferred_index(tmp_path):
+    path = tmp_path / "data.arrows"
+    schema = pa.schema([("id", pa.int64()), ("bits", pa.binary(2))], metadata={"format": "test"})
+    batches = [pa.record_batch([[1, 5], [b"aa", b"bb"]], schema=schema),
+               pa.record_batch([[8], [b"cc"]], schema=schema)]
+    assert Table.write_batches(path, schema, iter(batches)) == 3
+    index = Table.file(path).sidecar.rename(tmp_path / "transferred.index")
+    source = Table.file(path, sidecar=index)
+    assert source.schema.equals(schema, check_metadata=True)
+    assert pa.Table.from_batches(source.batches()).equals(pa.Table.from_batches(batches))
+
+
+def test_failed_staging_does_not_publish_a_partial_file(tmp_path):
+    path = tmp_path / "data.arrows"
+    batch = pa.record_batch({"id": [1]})
+
+    def broken():
+        yield batch
+        raise ValueError("input interrupted")
+
+    with pytest.raises(ValueError, match="input interrupted"):
+        Table.write_batches(path, batch.schema, broken())
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_key_resolves_ids_and_partial_writes_keep_values(db):
     t = table(db)
     a = t.upsert(rows([1, 1, 2], ["A", "B", "A"], [-7, -8, -9], [False, True, False]))

@@ -648,18 +648,10 @@ class PayloadStore:
         """The payload as the file `<directory>/<id><suffix>`, written once: what a job hands its
         tasks as a `File` (a shared input), which executors without the disk carry once per job.
         Without `suffix`, the payload's kind is the extension (`.json`)."""
-        from ms_flow.engine.files import File
-
         if suffix is None:
             kind = self.kinds([payload_id]).get(int(payload_id))
             suffix = f".{kind}" if kind else ""
-        path = Path(directory) / f"{int(payload_id)}{suffix}"
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
-            part.write_bytes(self.get(payload_id))
-            os.replace(part, path)
-        return File(path)
+        return materialize_file(Path(directory) / f"{int(payload_id)}{suffix}", lambda: self.get(payload_id))
 
     def _locate(self, ids: list[int]) -> dict[int, tuple]:
         found = {}
@@ -1133,6 +1125,38 @@ def compaction(min_dead: float = 0.5, order_by: str | None = None):
 
     return job(task=nothing, name="compact payloads", output=Compactor, reads=("ms_payloads",))(
         lambda params, project: [None])
+
+
+def materialize_file(path, read):
+    """Publish a reusable native file whose path identifies its immutable contents."""
+    from ms_flow.engine.files import File
+
+    path = Path(path)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as part:
+                part.write(read())
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+    return File(path)
+
+
+def prune_materialized(directory, candidates, live) -> None:
+    """Remove cached files named by a resource ID that no longer exists."""
+    cached = {}
+    with suppress(OSError):
+        for path in Path(directory).iterdir():
+            identifier = path.name.partition(".")[0]
+            if identifier.isdigit() and int(identifier) in candidates and path.is_file():
+                cached.setdefault(int(identifier), []).append(path)
+    if cached:
+        for identifier in cached.keys() - set(live(cached)):
+            for path in cached[identifier]:
+                with suppress(OSError):
+                    path.unlink()
 
 
 @contextmanager
