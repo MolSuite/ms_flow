@@ -1,4 +1,6 @@
 """IdSet against Python sets, and the stores that use it."""
+from weakref import ref
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -39,6 +41,11 @@ def test_from_mask_and_storage(tmp_path):
     assert is_dense(range(1000)) and not is_dense([0, 1 << 40])
 
 
+def test_batches_preserve_order_across_empty_and_unaligned_windows():
+    ids = IdSet.from_ids([48, 23, 18, 16, 17, 56])
+    assert [batch.tolist() for batch in ids.batches(width=9)] == [[16, 17, 18, 23], [48], [56]]
+
+
 def test_entity_sets_and_cuts_use_bitsets(tmp_path):
     from ms_flow import strata
     from ms_flow.core.data import exclusions
@@ -61,8 +68,12 @@ def test_entity_sets_and_cuts_use_bitsets(tmp_path):
     union = exclusions.active_exclusions(db)
     assert union.ids(0).count() == 10 and union.in_range(0, 15, 100).tolist() == list(range(15, 20))
     assert len(union) == 11
+    previous = ref(union)
+    del union
+    assert previous() is not None
     exclusions.set_exclusion_active(db, cut, False)
     assert not len(exclusions.active_exclusions(db))
+    assert previous() is None
 
 
 def _project(tmp_path):

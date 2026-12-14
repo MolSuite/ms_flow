@@ -283,17 +283,23 @@ def active_exclusions(project_db) -> Exclusions:
     from ms_flow.core.data.idset import IdSet
 
     # Newest first; a cut rewritten by `restore` keeps the place of the one it replaced.
-    rows = sorted(_registry(project_db).find(entity_kind=KIND, status=ACTIVE),
+    registry = _registry(project_db)
+    rows = sorted(registry.find(entity_kind=KIND, status=ACTIVE),
                   key=lambda r: -int(json.loads(r.metadata_json or "{}").get("order", r.id)))
     if not rows:
+        if (db_path := registry.project_store.db_path) is not None:
+            root_key = str(Path(db_path).parent)
+            for key in tuple(_KNOWN):
+                if key[0] == root_key:
+                    _KNOWN.pop(key, None)
         return Exclusions()
     root = _root(project_db)
     files = [(int(row.id), root / row.path) for row in rows]
     metadata = {int(row.id): json.loads(row.metadata_json or "{}") for row in rows}
     # The path too: a grown cut keeps its id but moves to a new file.
     key = (str(root), tuple((cut, str(path), path.stat().st_mtime_ns, path.stat().st_size) for cut, path in files))
-    if key in _KNOWN:
-        return _KNOWN[key]
+    if (cached := _KNOWN.get(key)) is not None:
+        return cached
     union: dict[int, IdSet] = {}
     parts = []
     for cut, path in files:  # one row (scope, base, bits) per scope

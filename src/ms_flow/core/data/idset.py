@@ -10,7 +10,7 @@ nearly contiguous. Bit ``k`` of byte ``i`` stands for id ``base + 8*i + k``.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import numpy as np
 import pyarrow as pa
@@ -160,6 +160,14 @@ class IdSet:
         """The ids in ``lo <= id < hi``, sorted, as int64."""
         chunk, start = self._window(lo, hi)
         return np.flatnonzero(np.unpackbits(chunk, bitorder=_ORDER)).astype(np.int64) + start
+
+    def batches(self, width: int = 8192) -> Iterator[np.ndarray]:
+        """Sorted IDs in bounded windows of the bitset's ID range."""
+        width = max(8, int(width))
+        for start in range(self.base, self.end, width):
+            ids = self.ids(start, start + width)
+            if len(ids):
+                yield ids
 
     def contains(self, ids: Iterable[int] | np.ndarray | pa.Array) -> np.ndarray:
         """A bool per id: whether it is in this set."""

@@ -87,6 +87,15 @@ class _TablePlan:
             base = base.filter(where.mask(base, lookups))
         return base, lookups
 
+    def scan(self, project_db, tables, columns, *, where=None):
+        """Filter and project an iterable of Arrow tables without combining its batches."""
+        for table in tables:
+            if where is not None and table.num_rows:
+                lookups = self._lookups(project_db, (where,), table)
+                table = table.filter(where.mask(table, lookups))
+            if table.num_rows:
+                yield table.select(columns)
+
     def _ids(self, project_db, table: str, where=None, order=()) -> np.ndarray:
         """The ids of the rows of ``table`` where ``where`` holds, by ``order``: what the count of a
         table view and every page of it share."""
