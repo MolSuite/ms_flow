@@ -3,6 +3,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
+from ms_flow.core.data import catalog
 from ms_flow.core.data.groups import GroupedTable, compare
 from ms_flow.core.data.idset import IdSet
 from ms_flow.core.database import ProjectStore
@@ -24,6 +25,53 @@ GROUPS = {"state": [pa.field("status", pa.string()), pa.field("score", pa.float6
 
 def rows(table):
     return {r["id"]: tuple(v for k, v in r.items() if k != "id") for r in table.to_pylist()}
+
+
+def test_segment_compaction_keeps_other_files_and_existing_locations(db):
+    from ms_flow.core.data.groups import read_places
+    from ms_flow.core.data.keyed import tidy_groups
+    from ms_flow.strata import release_retained_segments
+
+    table = GroupedTable(db, "mols", GROUPS)
+    table.write("flags", {"id": [1], "pains": [False]})
+    table.write("flags", {"id": [2], "pains": [True]}, segment="job")
+    old_place = table.places("pains", IdSet.from_ids([2]))
+    planned_reads, _, _ = table.read_plan(["pains"])
+    old_plan = list(planned_reads(IdSet.from_ids([2])))
+    table.write("flags", {"id": [3], "pains": [False]})
+    table.write("flags", {"id": [4], "pains": [True]}, segment="job")
+    other_ids = IdSet.from_ids([1, 3])
+    other_places = table.places("pains", other_ids)
+    assert table.compact_segments("flags") == 0  # still open
+    assert rows(table.read(["pains"])) == {1: (False,), 2: (True,), 3: (False,), 4: (True,)}
+
+    table.seal_segment("flags", "job")
+    assert tidy_groups([table]) == ["mols:flags"]
+    assert table.places("pains", other_ids) == other_places
+    new_places = table.places("pains", IdSet.from_ids([2, 4]))
+    assert new_places[2][0] == new_places[4][0] != old_place[2][0]
+    assert table.compact_segments("flags") == 0
+    assert old_plan[0]()["pains"].to_pylist() == [True]
+    assert read_places(old_place, "pains") == {2: True}
+    catalog.sweep(db, Path(old_place[2][0]).parent)
+    assert read_places(old_place, "pains") == {2: True}
+    retired_path = Path(old_place[2][0])
+    del old_plan, planned_reads, old_place
+    assert release_retained_segments(db) == 1
+    assert not retired_path.exists()
+    assert table.read(["pains"]).num_rows == 4
+
+
+def test_sealed_segment_cannot_shadow_a_later_update(db):
+    table = GroupedTable(db, "mols", GROUPS)
+    table.write("flags", {"id": [1], "pains": [True]}, segment="job")
+    table.write("flags", {"id": [2], "pains": [True]}, segment="job")
+    table.seal_segment("flags", "job")
+    table.write("flags", {"id": [1], "pains": [False]})
+    before = table.version()
+    assert table.compact_segments("flags") == 0
+    assert table.version() == before
+    assert rows(table.read(["pains"])) == {1: (False,), 2: (True,)}
 
 
 def test_groups_merge_latest_wins_and_repack(db):

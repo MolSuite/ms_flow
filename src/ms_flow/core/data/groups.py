@@ -24,6 +24,7 @@ import threading
 import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -32,7 +33,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.core.data import catalog, container
+from ms_flow.core.data import catalog, container, segments
 from ms_flow.core.data.idset import IdSet
 
 KIND = "grouped_table"
@@ -301,20 +302,57 @@ class GroupedTable:
 
     # -- writes --------------------------------------------------------------------------------
 
-    def _append(self, group: str, version_id: int, table: pa.Table, columns: Sequence[str] | None) -> None:
+    def _append(self, group: str, version_id: int, table: pa.Table, columns: Sequence[str] | None,
+                *, segment: str = "") -> None:
         """``table`` (sorted, unique keys, the group's full schema) as one shard per id range."""
-        self._commit(group, version_id, self._encode(group, table, columns))
+        self._commit(group, version_id, self._encode(group, table, columns, sizes=bool(segment)), segment=segment)
 
-    def _commit(self, group: str, version_id: int, entries: list) -> None:
+    def _version_folder(self, group: str, version_id: int) -> Path:
+        return _root(self.db) / self.folder / group.lstrip("#") / f"v{int(version_id)}"
+
+    def _segment_files(self, group: str, segment: str = "") -> list[dict]:
+        version = self._version(group)
+        if version is None:
+            return []
+        folder = self._version_folder(group, version)
+        owner = segments.segment_folder(folder, segment) if segment else None
+        spec = replace(catalog.shard_spec(role=self._collection(group), generation_id=version),
+                       fields=(*catalog.FIELDS, "summary_json"))
+        return [row for row in catalog.files(self.db, spec)
+                if not row["location"] and segments.is_segment(folder, Path(row["path"]))
+                and (owner is None or Path(row["path"]).parent == owner)]
+
+    def has_segments(self, group: str) -> bool:
+        """Whether a group's active version has isolated files awaiting local maintenance."""
+        return any(row["summary_json"] != segments.CHECKED for row in self._segment_files(group))
+
+    def seal_segment(self, group: str, segment: str) -> None:
+        """Freeze the job's published files. A later write to this segment starts a new file."""
+        if not segment:
+            raise ValueError("a segment owner is required")
+        with self.db.publish():
+            for row in self._segment_files(group, segment):
+                if row["status"] == catalog.READY:
+                    catalog.seal(self.db, row["id"])
+
+    def compact_segments(self, group: str) -> int:
+        """Replace compactable sealed files, retaining the original paths for existing readers."""
+        self._check(group)
+        return segments.compact(self, group)
+
+    def _commit(self, group: str, version_id: int, entries: list, *, segment: str = "") -> None:
         if not entries:
             return
-        folder = _root(self.db) / self.folder / group.lstrip("#") / f"v{int(version_id)}"
+        folder = self._version_folder(group, version_id)
+        if segment:
+            folder = segments.segment_folder(folder, segment)
         folder.mkdir(parents=True, exist_ok=True)
         with catalog.ContainerWriter(self.db, folder, generation_id=version_id, role=self._collection(group),
-                                     append_in_publication=True) as writer:
-            writer.commit_shards(self._schema(group), entries)
+                                     append_in_publication=True, isolated=bool(segment)) as writer:
+            writer.commit_shards(self._schema(group), entries,
+                                 max_bytes=segments.SEGMENT_BYTES if segment else catalog.MAX_BYTES)
 
-    def _encode(self, group: str, table: pa.Table, columns: Sequence[str] | None) -> list:
+    def _encode(self, group: str, table: pa.Table, columns: Sequence[str] | None, *, sizes: bool = False) -> list:
         """``table`` as encoded shards, one per id range, each in batches of about BATCH_BYTES."""
         keys = table[KEY].to_numpy()
         shard = keys // self.span
@@ -327,19 +365,25 @@ class GroupedTable:
         step = int(min(BATCH_ROWS, max(1, BATCH_BYTES // per_row)))
         for a, b in zip(bounds[:-1], bounds[1:]):
             chunk = table.slice(int(a), int(b - a)).combine_chunks()
-            meta = json.dumps({"k": int(shard[a]), "columns": meta_columns})
+            meta = {"k": int(shard[a]), "columns": meta_columns}
+            if sizes:
+                meta["raw_bytes"] = chunk.nbytes
             entries.append(container.encode(schema, chunk.to_batches(max_chunksize=step), dict(
-                base_id=int(keys[a]), slot_count=int(b - a), n_records=int(b - a), meta=meta,
+                base_id=int(keys[a]), slot_count=int(b - a), n_records=int(b - a), meta=json.dumps(meta),
                 stat_min=float(keys[a]), stat_max=float(keys[b - 1])), batch_min=keys[a:b:step]))
         return entries
 
-    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, producer_job_id: str = "") -> int:
+    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, producer_job_id: str = "",
+              segment: str = "") -> int:
         """Append ``table`` to ``group``: the key and any of its columns (the others keep their
-        values). A key given twice keeps its last row. Returns the rows written."""
+        values). A key given twice keeps its last row. Returns the rows written.
+        A segment is for full rows with freshly allocated IDs, written without buffering."""
         self._check(group)
         schema = self.groups[group]
         table = table if isinstance(table, pa.Table) else pa.table(dict(table))
         columns = [name for name in table.column_names if name != KEY]
+        if segment and (self._pending is not None or set(columns) != set(schema.names)):
+            raise ValueError("a segment requires complete, unbuffered rows with fresh IDs")
         if unknown := set(columns) - set(schema.names):
             raise ValueError(f"{sorted(unknown)} are not columns of {self.name}:{group}")
         if not table.num_rows:
@@ -379,7 +423,7 @@ class GroupedTable:
             return table.num_rows
         with self.db.publish():
             version_id = self._version(group, create=True)
-            self._append(group, version_id, table, named)
+            self._append(group, version_id, table, named, segment=segment)
         return table.num_rows
 
     def buffered(self):

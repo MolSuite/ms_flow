@@ -150,7 +150,7 @@ class Table:
 
     # -- writes --------------------------------------------------------------------------------
 
-    def upsert(self, data: pa.Table | pa.RecordBatch) -> np.ndarray:
+    def upsert(self, data: pa.Table | pa.RecordBatch, *, segment: str = "") -> np.ndarray:
         """Write ``data``'s columns (any subset; the others keep their values). A row names its id
         in ``id``; one that does not (no such column, or null) is found by the natural key, and is
         a new row when the key is unknown, has a null, or the table has none. Returns the ids, in order."""
@@ -161,6 +161,8 @@ class Table:
         ids = (table[KEY].cast(pa.int64()).fill_null(-1).to_numpy().copy() if given
                else np.full(table.num_rows, -1, np.int64))
         new = ids < 0
+        if segment and (self.key or not new.all() or set(table.column_names) - {KEY} != set(self.schema.names) - {KEY}):
+            raise ValueError("a segment requires complete rows and newly allocated IDs")
         if new.any() and self.key:
             self.store.flush()  # keys held in a buffered write must be seen
             self._held(self.key)  # kept: the read below is inside the publication, which keeps nothing
@@ -172,7 +174,7 @@ class Table:
             for group, schema in self.store.groups.items():
                 names = [n for n in table.column_names if n in schema.names]
                 if names:
-                    self.store.write(group, table.select([KEY, *names]))
+                    self.store.write(group, table.select([KEY, *names]), segment=segment)
         return ids
 
     def _resolve(self, table: pa.Table) -> np.ndarray:
@@ -436,7 +438,11 @@ class Table:
 
     def tidy(self, shards: int = 8) -> list[str]:
         """For idle time: `repack` when an id range is spread over more than ``shards`` shards
-        (they become one) or more than that hold rows no read can see. Returns the groups rewritten."""
+        (they become one) or more than that hold rows no read can see.
+        Tables with job segments fold only those segments. Returns the groups rewritten."""
+        local = [group for group in self.store.groups if self.store.has_segments(group)]
+        if local:
+            return [group for group in local if self.store.compact_segments(group)]
         if self.store.crowding() > shards or any(self.store.deltas(g) > shards for g in self.store.groups):
             return self.repack(crowded=shards)
         return []
@@ -485,8 +491,18 @@ def tidy_tables(project_db, names: Sequence[str]) -> list[str]:
 
 def tidy_groups(tables, *, min_deltas: int = 9) -> list[str]:
     """Fold grouped tables once a column group has enough published increments."""
-    return [f"{table.name}:{group}" for table in tables for group in
-            table.repack([name for name in table.groups if table.deltas(name) >= min_deltas])]
+    changed = []
+    for table in tables:
+        normal = []
+        for group in table.groups:
+            if table.has_segments(group):
+                if table.compact_segments(group):
+                    changed.append(f"{table.name}:{group}")
+            elif table.deltas(group) >= min_deltas:
+                normal.append(group)
+        if normal:
+            changed.extend(f"{table.name}:{group}" for group in table.repack(normal))
+    return changed
 
 
 def container_usage(project_db) -> tuple[int, int]:

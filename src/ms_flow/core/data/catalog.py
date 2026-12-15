@@ -37,6 +37,8 @@ FIELDS = ("id", "collection_id", "generation_id", "role", "path", "status", "n_s
           "scopes", "role_mask", "location", "n_rows", "n_retired", "end")
 SOURCE = "source"  # the dataset itself; a step's outputs carry roles of their own
 PENDING, WRITING, READY, SEALED, TRASH = "pending", "writing", "ready", "sealed", "trash"
+RETAINED = "retained"  # superseded segment, still on disk for readers holding its old path
+SEGMENT_DIRECTORY = ".segments"
 READABLE = (READY, SEALED)  # a read takes these; an append only READY
 LIVE = (WRITING, READY, SEALED)
 GROUP_BITS = 20  # groups of a file: MAX_RECORDS (1 << 20) ids hold at most that many shards
@@ -364,7 +366,8 @@ def sweep(project_db, folder: str | Path) -> int:
     if not folder.is_dir():
         return 0
     with project_db.get_session() as session:
-        known = {os.path.abspath(resolve_path(project_db, p)) for p in session.exec(select(CatalogFile.path).where(CatalogFile.status.in_(LIVE))).all() if p}
+        known = {os.path.abspath(resolve_path(project_db, p)) for p in session.exec(
+            select(CatalogFile.path).where(CatalogFile.status.in_((*LIVE, RETAINED)))).all() if p}
     gone = 0
     for path in folder.iterdir():
         if not path.is_file():
@@ -660,10 +663,12 @@ class ContainerWriter:
     the index, says what is committed. Small writes then append to the open container instead of
     making one each; an open cuts what no publication committed (a killed one), a rollback cuts
     what it appended. Parts are never replayed, so their ids are not loaded.
+    An isolated writer stays in its own directory, separate from ordinary writers of the role.
     """
 
     def __init__(self, project_db, folder: str | Path, *, generation_id: int | None, role: str = SOURCE,
-                 prefix: str = "", on_commit=None, index_summary=None, append_in_publication: bool = False):
+                 prefix: str = "", on_commit=None, index_summary=None, append_in_publication: bool = False,
+                 isolated: bool = False):
         import re
 
         # None: files of no generation (an app's own, outside any import)
@@ -672,6 +677,7 @@ class ContainerWriter:
         self.role, self.prefix, self.on_commit = str(role), str(prefix), on_commit
         self._index_summary = index_summary
         self.append_in_publication = bool(append_in_publication)
+        self.isolated = isolated
         self._name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.role)
         self._lock = self._appender = self._file_id = self._head = self._app = None
         self._done: dict[str, list[int]] = {}
@@ -707,7 +713,7 @@ class ContainerWriter:
         from ms_flow.strata_layout import for_project, resolve_path
 
         layout = for_project(self.db)
-        series = layout.root(self.role) if layout else None
+        series = layout.root(self.role) if layout and not self.isolated else None
         self._layout = layout if series is not None else None
         folder = series or self.folder
         folder.mkdir(parents=True, exist_ok=True)
@@ -729,18 +735,24 @@ class ContainerWriter:
                     .order_by(CatalogFile.id)
                 ).all()
             rows = [row for row in rows if str(row.path).endswith(SUFFIX)]
+            if self.isolated:
+                rows = [row for row in rows if Path(resolve_path(self.db, row.path)).parent == folder]
             for file_id, path, _status, location, _n_rows in ([] if self.append_in_publication else rows):
                 if location:  # ponytail: parts committed on a remote copy are seen when it comes back (M10)
                     continue
                 for row in container.read_index(resolve_path(self.db, path))[1]:
                     if row["part"] and row["part"].startswith(self.prefix):
                         self._done.setdefault(row["part"], []).append(shard_id(file_id, row["shard"]))
-            if (rows and rows[-1].status == READY and not rows[-1].location
-                    and (not self._layout or self._layout.folder_for(rows[-1].path, self.role) == series)):
-                self._file_id = int(rows[-1].id)
+            last = rows[-1] if rows else None
+            last_path = Path(resolve_path(self.db, last.path)) if last and not last.location else None
+            if (last_path is not None and last.status == READY
+                    and (self.isolated or last_path.parent.parent.name != SEGMENT_DIRECTORY)
+                    and (not self.append_in_publication or self._layout or last_path.parent == folder)
+                    and (not self._layout or self._layout.folder_for(last_path, self.role) == series)):
+                self._file_id = int(last.id)
                 self._appender = appender(self.db, self._file_id)  # I6 first
                 if self.append_in_publication:
-                    committed, path = int(rows[-1].n_rows or 0), self._appender.path
+                    committed, path = int(last.n_rows or 0), self._appender.path
                     self._appender.discard_unpublished(committed)
                     if publishing is not None:
                         publishing.on_rollback.append(
@@ -878,7 +890,7 @@ class ContainerWriter:
         return receipts
 
 
-    def commit_shards(self, schema, entries) -> list[int]:
+    def commit_shards(self, schema, entries, *, max_bytes: int = MAX_BYTES) -> list[int]:
         """Encoded shards (`container.encode`) of ``schema`` straight into the open container, with
         no part file between (the caller is the parent, inside its publication): their shard ids."""
         entries = list(entries)
@@ -891,7 +903,7 @@ class ContainerWriter:
             length = sum(len(data) for _, data in entries)
             if (self._head != head or self._app != {}
                     or self._appender.index.num_rows + len(entries) > MAX_SHARDS
-                    or self._appender.end + length > MAX_BYTES):
+                    or self._appender.end + length > max_bytes):
                 seal(self.db, self._file_id)
                 self._appender = None
         if self._appender is None:
@@ -1152,7 +1164,7 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
     by_folder: dict[str, list] = {}
     for row in rows:
         path = Path(resolve_path(project_db, row.path))
-        if not path.is_file() or str(path).startswith(f"{hosts}/"):
+        if not path.is_file() or str(path).startswith(f"{hosts}/") or path.parent.parent.name == SEGMENT_DIRECTORY:
             continue
         try:
             inside = path.resolve().relative_to(project_dir.resolve()).as_posix() if project_dir.parts else None
