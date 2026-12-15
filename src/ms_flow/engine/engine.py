@@ -42,8 +42,9 @@ COMPLETED = "completed"
 COMPLETED_WITH_ERRORS = "completed_with_errors"
 FAILED = "failed"
 CANCELED = "canceled"
-# What `Engine.chunk_states` says of each chunk, one byte each.
-PENDING_CHUNK, RUNNING_CHUNK, DONE_CHUNK, FAILED_CHUNK = range(4)
+# What `Engine.chunk_states` says of each chunk, one byte each. DELIVERING_CHUNK: computed, its
+# result on the way to the job's callback (where an app writes it); last, so 0-3 keep their meaning.
+PENDING_CHUNK, RUNNING_CHUNK, DONE_CHUNK, FAILED_CHUNK, DELIVERING_CHUNK = range(5)
 
 _PER_CHUNK = ("_cpu_required", "_gpu_required", "_mem_mb")  # in the order of a cost
 # Chunks shorter than a task should last share one, as many as it takes to fill it and at most
@@ -202,7 +203,7 @@ class TaskSnapshot:
 class _Job:
     __slots__ = ("id", "name", "slot", "fn", "cost", "window", "max_cpu", "priority", "on_finish", "finishing",
                  "on_result", "on_results", "on_error", "on_terminal", "status", "total", "done", "failed", "open",
-                 "flying", "cpu_used", "seq", "ready", "room", "hungry", "fed_all", "fatal", "error",
+                 "delivering", "flying", "cpu_used", "seq", "ready", "room", "hungry", "fed_all", "fatal", "error",
                  "peak_mem_mb", "started_at", "finished_at", "finished", "journal", "n", "uid", "spec",
                  "skip", "after", "came_after", "chunks", "pace", "pack", "elastic", "retries", "retry_wait", "timeout",
                  "retried", "batch", "batched", "auto", "source", "fine", "needs", "key", "label", "thread",
@@ -225,10 +226,11 @@ class _Job:
     def snapshot(self) -> JobSnapshot:
         total, progress = self.total, None
         if total is not None:
-            # ponytail: a task that ended stops counting here a moment before its chunks count
-            # as done (they do once delivered), so this can step back a little. A state to show.
+            # Chunks computed and on their way to the callback count, so a task that ended does
+            # not step the progress back before its results land.
             running = sum(self.slot.impl.progress(self.id).values()) if self.slot.tells and self.flying else 0
-            progress = min(1.0, (self.done + self.failed + running) / total) if total else 1.0
+            delivering = self.delivering if self.status == RUNNING else 0
+            progress = min(1.0, (self.done + self.failed + delivering + running) / total) if total else 1.0
         return JobSnapshot(self.id, self.name, self.status, total, self.done, self.failed, self.open,
                            self.error, self.peak_mem_mb, self.started_at, self.finished_at, self.uid,
                            self.retried, progress, len(self.flying), self.cpu_used, self.executor, self.used(),
@@ -685,7 +687,7 @@ class Engine:
         job.on_results, job.on_finish, job.finishing = on_results, on_finish, False
         job.status, job.chunks = WAITING if job.after else RUNNING, chunks
         job.total = len(chunks) if total is None and hasattr(chunks, "__len__") else total
-        job.done = job.failed = job.open = job.seq = job.peak_mem_mb = 0
+        job.done = job.failed = job.open = job.delivering = job.seq = job.peak_mem_mb = 0
         job.states = bytearray()  # a byte per chunk the source gave, in its order; see `chunk_states`
         if key is not None and job.journal is not None:
             resumed = job.journal.claim(key)
@@ -740,8 +742,8 @@ class Engine:
 
     def chunk_states(self, job_id: int) -> bytes | None:
         """A byte per chunk of the job, in the order its source gave them: `PENDING_CHUNK`,
-        `RUNNING_CHUNK` (with its executor, or its result on the way), `DONE_CHUNK` or
-        `FAILED_CHUNK`. Chunks the source has not given yet are not there. None once the job ended."""
+        `RUNNING_CHUNK` (with its executor), `DELIVERING_CHUNK` (computed, its result on the way to
+        the callback), `DONE_CHUNK` or `FAILED_CHUNK`. Chunks the source has not given yet are not there. None once the job ended."""
         job = self._jobs.get(job_id)
         return None if job is None else bytes(job.states)
 
@@ -1034,6 +1036,8 @@ class Engine:
             if job.on_result is None and job.on_results is None:
                 self._settle(job, chunk.key, chunk.attempt, None, n=chunk.n)
             else:
+                job.states[chunk.n] = DELIVERING_CHUNK
+                job.delivering += 1
                 self._deliveries.put((job, chunk.key, chunk.attempt, result, chunk.n))
         elif chunk.doomed:  # the engine stopped it: why, whatever the task raised as it went down
             self._attempt_failed(chunk, chunk.doomed)
@@ -1069,6 +1073,8 @@ class Engine:
     def _settle(self, job: _Job, key, attempt: int, error: str | None, label: str | None = None, n: int = 0) -> None:
         """A chunk reached its end: count it and forget it. `label` tells a failed one apart in
         the journal; there is none when its result is what could not be delivered."""
+        if job.states[n] == DELIVERING_CHUNK:
+            job.delivering -= 1
         if job.status != RUNNING:
             # Stopped with this result on its way to the callback. It got there: the job that
             # continues this one must not run it again.

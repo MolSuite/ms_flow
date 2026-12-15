@@ -1074,6 +1074,25 @@ def test_each_chunk_has_a_byte_that_says_where_it_is():
         assert engine.chunk_states(job_id) is None  # an ended job keeps only its counts
 
 
+def test_a_chunk_computed_waits_as_delivering_and_counts_in_the_progress():
+    from ms_flow.engine.engine import DELIVERING_CHUNK
+
+    gate = threading.Event()
+    with Engine(cpus=4, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(4))
+        job_id = engine.submit("thread", _boom_on_3, [1, 2], on_result=lambda key, result: gate.wait(30))
+        deadline = time.monotonic() + 30
+        try:
+            while engine.chunk_states(job_id) != bytes([DELIVERING_CHUNK] * 2):
+                assert time.monotonic() < deadline, engine.chunk_states(job_id)
+                time.sleep(0.01)
+            snap = engine.status(job_id)
+            assert (snap.chunks_done, snap.progress) == (0, 1.0)  # computed, not delivered: not done yet
+        finally:
+            gate.set()
+        assert engine.wait(job_id, 30).chunks_done == 2
+
+
 @pytest.mark.slow
 def test_a_ray_says_where_each_machine_tells_what_it_uses():
     pytest.importorskip("ray")
