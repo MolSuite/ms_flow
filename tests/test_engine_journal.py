@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing
 
@@ -162,6 +163,56 @@ def test_a_continued_job_counts_what_it_had_done_when_the_source_leaves_it_out(t
         after = engine.wait(engine.submit("thread", workers.nap, left, journal="project", key="couple-1"), 60)
         assert before.chunks_done == len(done) and len(left) == 200 - len(done)
         assert (after.status, after.chunks_done, after.chunks_total) == ("completed", 200, 200)
+
+
+@pytest.mark.parametrize("stage", ["open", "close"])
+def test_a_resume_reader_failure_interrupts_without_forgetting_completed_chunks(tmp_path, monkeypatch, stage):
+    from ms_flow.engine.journal import Journal
+
+    delivered, release = threading.Event(), threading.Event()
+
+    def source():
+        yield 1
+        release.wait(10)
+        yield 2
+
+    def fail():
+        raise sqlite3.OperationalError(f"cannot {stage} resume reader")
+
+    with _engine(tmp_path) as engine:
+        options = {"journal": "project", "key": "job"}
+        job = engine.submit("thread", _boom_on_3, source(), on_result=lambda *_: delivered.set(), **options)
+        try:
+            assert delivered.wait(5)
+            engine.cancel(job)
+            assert engine.wait(job, 5).chunks_done == 1
+        finally:
+            release.set()
+
+        open_reader = Journal.done_before
+
+        def failing_reader(journal, n):
+            if stage == "open":
+                fail()
+            seen, close = open_reader(journal, n)
+
+            def failing_close():
+                close()
+                fail()
+
+            return seen, failing_close
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Journal, "done_before", failing_reader)
+            job = engine.submit("thread", _boom_on_3, [1], **options)
+            snap = engine.wait(job, 2)
+            assert (snap.status, snap.chunks_done) == ("interrupted", 1)
+            assert f"cannot {stage} resume reader" in snap.error
+
+        results = []
+        job = engine.submit("thread", _boom_on_3, [1, 2], on_result=lambda _, result: results.append(result), **options)
+        assert engine.wait(job, 5).status == "completed"
+        assert results == [4]
 
 
 @pytest.mark.parametrize("stop", ["cancel", "detach", "close"])

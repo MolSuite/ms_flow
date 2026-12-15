@@ -911,11 +911,12 @@ class Engine:
         slot.killing = True  # nothing new starts there until all of it has come back
         slot.impl.kill()
 
-    def _on_stop_job(self, job: _Job, status: str) -> None:
+    def _on_stop_job(self, job: _Job, status: str, fatal: str | None = None) -> None:
         # An executor that cannot kill lets its running chunks end: their tokens come back
         # then and the result is dropped.
         if job.status not in (RUNNING, WAITING):
             return
+        job.fatal = fatal or job.fatal
         running = bool(job.flying)
         for chunk in tuple(job.flying):
             job.slot.impl.cancel(chunk.handle)
@@ -926,8 +927,7 @@ class Engine:
     def _on_stop_jobs_of(self, journal: Journal, status: str, fatal: str | None = None) -> None:
         for job in (*self._waiting, *self._active):  # waiting ones first: they are stopped, not failed
             if job.journal is journal:
-                job.fatal = fatal or job.fatal
-                self._on_stop_job(job, status)
+                self._on_stop_job(job, status, fatal)
 
     def _on_detach(self, journal: Journal, told: threading.Event) -> None:
         self._on_stop_jobs_of(journal, INTERRUPTED)
@@ -1328,8 +1328,13 @@ class Engine:
     # --- Feeder threads, one per job --------------------------------------------------
 
     def _feed(self, job: _Job, chunks) -> None:
+        try:
+            seen, close = job.journal.done_before(job.n) if job.skip else (None, None)
+        except Exception:
+            error = "could not open the completed chunks for resume\n" + traceback.format_exc()
+            self._events.put((self._on_stop_job, job, INTERRUPTED, error))
+            return
         fatal = None
-        seen, close = job.journal.done_before(job.n) if job.skip else (None, None)
         try:
             ready, room = job.ready, job.room
             remaining, fresh, recount = getattr(chunks, "remaining", None), 0, 0.0
@@ -1372,9 +1377,14 @@ class Engine:
         except Exception:
             fatal = "the source of chunks failed\n" + traceback.format_exc()
         finally:
-            if close is not None:
-                close()
-        self._events.put((self._on_source_end, job, fatal))
+            try:
+                if close is not None:
+                    close()
+            except Exception:
+                error = "could not close the completed chunks for resume\n" + traceback.format_exc()
+                self._events.put((self._on_stop_job, job, INTERRUPTED, fatal or error))
+            else:
+                self._events.put((self._on_source_end, job, fatal))
 
     # --- Delivery thread --------------------------------------------------------------
 
