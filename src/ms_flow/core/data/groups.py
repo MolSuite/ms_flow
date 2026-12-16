@@ -323,8 +323,11 @@ class GroupedTable:
                 and (owner is None or Path(row["path"]).parent == owner)]
 
     def has_segments(self, group: str) -> bool:
-        """Whether a group's active version has isolated files awaiting local maintenance."""
-        return any(row["summary_json"] != segments.CHECKED for row in self._segment_files(group))
+        """Whether a group's active version has sealed isolated files awaiting local maintenance. An
+        open one (its job still running, or abandoned until the project is next opened) does not hold
+        back ordinary tidying."""
+        return any(row["status"] == catalog.SEALED and row["summary_json"] != segments.CHECKED
+                   for row in self._segment_files(group))
 
     def seal_segment(self, group: str, segment: str) -> None:
         """Freeze the job's published files. A later write to this segment starts a new file."""

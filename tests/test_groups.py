@@ -62,6 +62,22 @@ def test_segment_compaction_keeps_other_files_and_existing_locations(db):
     assert table.read(["pains"]).num_rows == 4
 
 
+def test_an_abandoned_open_segment_is_sealed_at_open_and_does_not_block_tidy(db):
+    from ms_flow.core.data.keyed import tidy_groups
+    from ms_flow.strata import seal_open_segments
+
+    table = GroupedTable(db, "mols", GROUPS)
+    table.write("flags", {"id": [1], "pains": [False]})
+    table.write("flags", {"id": [2], "pains": [True]}, segment="job")  # its job never sealed it
+    assert not table.has_segments("flags")  # an open segment leaves ordinary tidying alone
+    assert seal_open_segments(db) == 1
+    assert seal_open_segments(db) == 0
+    assert table.has_segments("flags")
+    tidy_groups([table])  # one row: not worth a packed file, only marked checked
+    assert not table.has_segments("flags")
+    assert rows(table.read(["pains"])) == {1: (False,), 2: (True,)}
+
+
 def test_sealed_segment_cannot_shadow_a_later_update(db):
     table = GroupedTable(db, "mols", GROUPS)
     table.write("flags", {"id": [1], "pains": [True]}, segment="job")

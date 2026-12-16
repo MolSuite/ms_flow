@@ -104,6 +104,27 @@ def compact(table, group: str) -> int:
     return compacted
 
 
+def seal_open_segments(project_db) -> int:
+    """Seal the isolated files a job left open, so compaction can take them. Call it while no job
+    writes, e.g. when the project is opened: a job interrupted before its own seal leaves them READY."""
+    from sqlmodel import select
+
+    from ms_flow.core.database import resolve_project_store
+    from ms_flow.core.database.project_models import CatalogFile
+
+    db = resolve_project_store(project_db)
+    with db.publish():
+        with db.get_session() as session:
+            rows = list(session.exec(select(CatalogFile).where(
+                CatalogFile.status == catalog.READY, CatalogFile.location == "",
+                CatalogFile.path.contains(f"/{catalog.SEGMENT_DIRECTORY}/"))).all())
+            for row in rows:
+                row.status = catalog.SEALED
+                session.add(row)
+            session.commit()
+    return len(rows)
+
+
 def release_retained_segments(project_db) -> int:
     """Reclaim superseded files during exclusive project maintenance.
 
