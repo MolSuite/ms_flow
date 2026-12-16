@@ -22,7 +22,8 @@ import os
 import re
 import threading
 import zlib
-from collections import OrderedDict
+from bisect import bisect_left
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -283,6 +284,75 @@ class GroupedTable:
             out = out | self.presence(group)
         return out - self.deleted()
 
+    def copy_group_from(self, source: GroupedTable, group: str, ids: IdSet) -> bool:
+        """Copy selected IDs into an unused group, decoding only partially selected shards."""
+        self._check(group)
+        if source.span != self.span or source.groups.get(group) != self.groups[group]:
+            return False
+        role = source._collection(group)
+        version = source._version(group)
+        if version is None:
+            return True
+        spec = catalog.shard_spec(role=role, generation_id=version)
+        files = list(catalog.files(source.db, replace(spec, fields=(*spec.fields, "n_shards_excluded"))))
+        if any(row["location"] or row["status"] not in catalog.READABLE for row in files):
+            return False
+        ids = ids - source.deleted()
+        _, entries, held = source._state(group)
+        if not ids & held:
+            return True
+        outside = held - ids
+        with self.db.publish():
+            if self._version(group) is not None or self.deleted():
+                return False
+            if not outside and catalog.copy_committed_files(
+                self.db, files, role=self._collection(group),
+                destination=lambda: self._copy_destination(group),
+            ):
+                return True
+            self._copy_selected_shards(group, entries, ids, outside)
+        return True
+
+    def _copy_destination(self, group: str):
+        version = self._version(group, create=True)
+        return version, self._version_folder(group, version)
+
+    def _copy_selected_shards(self, group, entries, ids, outside):
+        version, folder = self._copy_destination(group)
+        schema = path = None
+        pending, size = [], 0
+        with catalog.ContainerWriter(self.db, folder, generation_id=version, role=self._collection(group),
+                                     append_in_publication=True) as writer:
+            for entry in entries:
+                lo, end = entry.k * self.span, (entry.k + 1) * self.span
+                if not ids.count(lo, end):
+                    continue
+                if path != entry.path:
+                    new_schema = container.read_schema(entry.path, entry.info)
+                    if pending and not new_schema.equals(schema, check_metadata=True):
+                        writer.commit_shards(schema, pending)
+                        pending, size = [], 0
+                    path, schema = entry.path, new_schema
+                if outside.count(lo, end):
+                    keys = container.read_table(path, entry.info, [entry.row], [KEY])[KEY]
+                    keep = ids.contains(keys)
+                    if not keep.any():
+                        continue
+                    if not keep.all():
+                        table = container.read_table(path, entry.info, [entry.row]).filter(pa.array(keep))
+                        encoded, = self._encode(table, entry.columns)
+                    else:
+                        encoded = entry.row, container.read_raw(path, entry.row)
+                else:
+                    encoded = entry.row, container.read_raw(path, entry.row)
+                pending.append(encoded)
+                size += len(encoded[1])
+                if size >= BUFFER_BYTES or len(pending) >= catalog.MAX_SHARDS:
+                    writer.commit_shards(schema, pending)
+                    pending, size = [], 0
+            if pending:
+                writer.commit_shards(schema, pending)
+
     def protocol(self, group: str) -> dict[str, Any] | None:
         self._check(group)
         rows = self._rows(self._kind(group, "#protocol"))
@@ -305,7 +375,7 @@ class GroupedTable:
     def _append(self, group: str, version_id: int, table: pa.Table, columns: Sequence[str] | None,
                 *, segment: str = "") -> None:
         """``table`` (sorted, unique keys, the group's full schema) as one shard per id range."""
-        self._commit(group, version_id, self._encode(group, table, columns, sizes=bool(segment)), segment=segment)
+        self._commit(group, version_id, self._encode(table, columns, sizes=bool(segment)), segment=segment)
 
     def _version_folder(self, group: str, version_id: int) -> Path:
         return _root(self.db) / self.folder / group.lstrip("#") / f"v{int(version_id)}"
@@ -355,13 +425,13 @@ class GroupedTable:
             writer.commit_shards(self._schema(group), entries,
                                  max_bytes=segments.SEGMENT_BYTES if segment else catalog.MAX_BYTES)
 
-    def _encode(self, group: str, table: pa.Table, columns: Sequence[str] | None, *, sizes: bool = False) -> list:
+    def _encode(self, table: pa.Table, columns: Sequence[str] | None, *, sizes: bool = False) -> list:
         """``table`` as encoded shards, one per id range, each in batches of about BATCH_BYTES."""
         keys = table[KEY].to_numpy()
         shard = keys // self.span
         starts = np.flatnonzero(np.append(True, shard[1:] != shard[:-1]))
         bounds = np.append(starts, len(keys))
-        schema = self._schema(group)
+        schema = table.schema
         meta_columns = None if columns is None else sorted(columns)
         entries = []
         per_row = max(1, table.nbytes // max(1, table.num_rows))
@@ -504,7 +574,7 @@ class GroupedTable:
 
         for group in dict.fromkeys(self.group_of[name] for name in names):
             mine = [name for name in names if self.group_of[name] == group]
-            for entry in sources[group]:
+            for entry in sources.get(group, ()):
                 if entry.holds(k, lo, hi) and (wanted := [name for name in mine if entry.names(name)]):
                     picks = None if rows is None else entry.picks(rows)
                     if picks is None:
@@ -560,11 +630,15 @@ class GroupedTable:
         if not deleted:
             present = present - dead
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
-        shards = sorted({entry.k for entries in sources.values() for entry in entries})
+        by_shard = defaultdict(lambda: defaultdict(list))
+        for group, entries in sources.items():
+            for entry in entries:
+                by_shard[entry.k][group].append(entry)
+        shards = sorted(by_shard)
 
         def read(k: int, rows: np.ndarray, scoped: bool) -> pa.Table:
             arrays = [pa.array(rows, pa.int64())]
-            shard = self._shard(sources, k, columns, rows[0], rows[-1], rows if scoped else None)
+            shard = self._shard(by_shard[k], k, columns, rows[0], rows[-1], rows if scoped else None)
             places: dict[int, pa.Array | None] = {}  # the columns of a write share their keys
             for name in columns:
                 keys, values = shard[name]
@@ -585,7 +659,11 @@ class GroupedTable:
 
         def reads(ids: IdSet | None):
             selected = present if ids is None else present & ids
-            for k in shards:
+            if not selected:
+                return
+            first = bisect_left(shards, selected.base // self.span)
+            stop = bisect_left(shards, (selected.end + self.span - 1) // self.span)
+            for k in shards[first:stop]:
                 lo = k * self.span
                 rows = selected.ids(lo, lo + self.span)
                 if len(rows):
@@ -678,7 +756,7 @@ class GroupedTable:
                 for k in sorted(joined):
                     within = IdSet.from_ids(np.arange(k * self.span, (k + 1) * self.span))
                     for table in self.batches(self.groups[group].names, ids=within):
-                        held += self._encode(group, table, None)
+                        held += self._encode(table, None)
                         size += table.nbytes
                     if size >= BUFFER_BYTES:
                         self._commit(group, new, held)
@@ -693,7 +771,7 @@ class GroupedTable:
                         table = container.read_table(entry.path, entry.info, [entry.row])
                         table = table.filter(pa.array(~cut.contains(table[KEY].to_numpy())))
                         columns = None if entry.columns is None else sorted(entry.columns)
-                        held += self._encode(group, table, columns)
+                        held += self._encode(table, columns)
                         size += table.nbytes
                     if size >= BUFFER_BYTES:
                         self._commit(group, new, held)

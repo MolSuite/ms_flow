@@ -102,7 +102,7 @@ class ShardPages:
         self._drop: IdSet | None = None
         self._keep: IdSet | None = None
 
-    def _load_shards(self, files, count):
+    def _load_shards(self, files, count, *, allow_overlaps=False):
         """Build an index from each live shard's id bounds and application-defined facets."""
         containers, columns = [], defaultdict(list)
         codes: dict[str, int] = {}  # facet list (JSON text) -> its position in `facets`
@@ -132,7 +132,7 @@ class ShardPages:
         shards["count"] = np.array([count(facet) for facet in facets], dtype=np.int64)[shards["facet"]]
         order = np.argsort(shards["first"], kind="stable")
         shards = {name: values[order] for name, values in shards.items()}
-        if np.any(shards["last"][:-1] >= shards["first"][1:]):
+        if not allow_overlaps and np.any(shards["last"][:-1] >= shards["first"][1:]):
             return None
         return shards, facets
 

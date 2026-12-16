@@ -27,6 +27,22 @@ def rows(table):
     return {r["id"]: tuple(v for k, v in r.items() if k != "id") for r in table.to_pylist()}
 
 
+def test_copy_group_selects_keys_and_preserves_the_latest_values(db):
+    source = GroupedTable(db, "source", GROUPS, span=4)
+    target = GroupedTable(db, "target", GROUPS, span=4)
+    source.write("state", {"id": [1, 2, 3, 7], "status": ["omit", "keep", "delete", "original"],
+                           "score": [1.0, 2.0, 3.0, 7.0]})
+    source.write("state", {"id": [7], "status": ["updated"]})
+    source.delete([3])
+
+    wanted = IdSet.from_ids([2, 3, 7])
+    assert target.copy_group_from(source, "state", wanted)
+    assert rows(target.read(["status", "score"])) == {2: ("keep", 2.0), 7: ("updated", 7.0)}
+    source.write("state", {"id": [7], "status": ["only at source"]})
+    assert rows(target.read(["status"])) == {2: ("keep",), 7: ("updated",)}
+    assert not target.copy_group_from(source, "state", wanted)
+
+
 def test_segment_compaction_keeps_other_files_and_existing_locations(db):
     from ms_flow.core.data.groups import read_places
     from ms_flow.core.data.keyed import tidy_groups

@@ -123,6 +123,13 @@ class _VersionedTable:
     def version(self) -> int | None:
         return catalog.active_version_id(self.db, self.name)
 
+    def policy(self) -> dict:
+        """The recorded write policy of the collection, or the default empty policy."""
+        import json
+
+        row = catalog.get_collection(self.db, self.name)
+        return json.loads(row["policy_json"] or "{}") if row else {}
+
     def declare(self, *, directory, policy_json, step) -> int:
         """Declare the table and return its active version, creating it on first use."""
         with self.db.publish():

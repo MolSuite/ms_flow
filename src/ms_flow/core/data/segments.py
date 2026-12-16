@@ -59,7 +59,7 @@ def _replacement(table, group: str, source: dict):
                                                      id__gt=source["id"]))
     if _overlaps_newer(keys, newer):
         return []
-    entries = table._encode(group, data, None)
+    entries = table._encode(data, None)
     return entries if len(entries) < len(rows) else []
 
 

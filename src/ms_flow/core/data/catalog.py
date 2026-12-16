@@ -540,6 +540,50 @@ def _committed(info: dict, table) -> dict[str, int]:
             "end": container.index_end(info, table)}
 
 
+def copy_committed_files(project_db, files, *, role, destination) -> bool:
+    """Publish independent copies of complete, local IPC containers, in catalog order."""
+    from shutil import copyfile
+    from uuid import uuid4
+
+    from ms_flow.core.data import container
+
+    plan = []
+    for row in files:
+        if row["location"] or row["status"] not in READABLE:
+            return False
+        path = Path(row["path"])
+        if path.suffix != ".arrows":
+            return False
+        index = container.index_path(path).read_bytes()
+        info, table = container.parse_index(index, path)
+        committed = _committed(info, table)
+        if (any(committed[name] != row[name] for name in _COMMITTED)
+                or path.stat().st_size != row["end"]
+                or row["n_rows"] > MAX_SHARDS or row["end"] > MAX_BYTES):
+            return False
+        plan.append((row, path, index))
+    if not plan:
+        return True
+    version, folder = destination()
+    folder.mkdir(parents=True, exist_ok=True)
+    for row, source, index in plan:
+        path = folder / f"{uuid4().hex}.arrows"
+        sidecar = container.index_path(path)
+        project_db.publication.created.extend([path, sidecar])
+        copyfile(source, path)
+        if path.stat().st_size != row["end"]:
+            raise ValueError(f"{source}: size changed during the copy")
+        with path.open("rb+") as file:
+            container._sync(file)
+        with sidecar.open("xb") as file:
+            file.write(index)
+            container._sync(file)
+        add_file(project_db, path, generation_id=version, role=role, status=SEALED,
+                 counts={name: row[name] for name in _COUNTS}, role_mask=row["role_mask"])
+    container._sync_dir(folder)
+    return True
+
+
 def _check(row, now: dict[str, int]) -> None:
     low = [f"{name} {now[name]} < {getattr(row, name)}" for name in _COMMITTED if now[name] < int(getattr(row, name) or 0)]
     if low:

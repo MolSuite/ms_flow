@@ -133,6 +133,7 @@ def configure_project(
 
 
 MAX_FILE_SHARDS = catalog.MAX_SHARDS
+MAX_FILE_BYTES = catalog.MAX_BYTES
 pack_table = ipc.pack_table
 unpack_table = ipc.unpack_table
 split_shard_id = catalog.split_shard_id
@@ -206,12 +207,31 @@ def allocate(project_db, count: int = 1) -> int:
         first_id = _last_id(conn) + 1
         if first_id + count - 1 > _MAX_ID:
             raise OverflowError("project record IDs exhausted")
-        conn.exec_driver_sql(
-            "INSERT INTO ms_project_meta(key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (_LAST_ID_KEY, str(first_id + count - 1)),
-        )
+        _set_last_id(conn, first_id + count - 1)
         return first_id
+
+
+def id_high_water(project_db) -> int:
+    """The greatest allocated or reserved project-wide ID, including retired records."""
+    with project_db.engine.connect() as conn:
+        return _last_id(conn)
+
+
+def advance_id_sequence(project_db, last_id: int) -> None:
+    """Keep future allocations above IDs adopted by a caller in the same publication."""
+    if not 0 <= last_id <= _MAX_ID:
+        raise ValueError("invalid project record ID")
+    with _id_write(project_db) as conn:
+        if last_id > _last_id(conn):
+            _set_last_id(conn, last_id)
+
+
+def _set_last_id(conn, last_id):
+    conn.exec_driver_sql(
+        "INSERT INTO ms_project_meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_LAST_ID_KEY, str(last_id)),
+    )
 
 
 @contextmanager
@@ -285,6 +305,7 @@ __all__ = [
     "decode_shard",
     "encode_shard",
     "MAX_FILE_SHARDS",
+    "MAX_FILE_BYTES",
     "pack_table",
     "split_shard_id",
     "unpack_table",
