@@ -130,6 +130,11 @@ class ProjectStore:
             except NoSuchTableError:
                 return set()
 
+    def project_metadata(self, key: str) -> str | None:
+        """Read one value from the project catalog's key-value metadata."""
+        with self.engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (key,)).scalar()
+
     def claim_layout(self, app: str, layout: str) -> None:
         """Claim an empty Strata project, or verify its existing layout mark."""
         key = f"{app}.layout"
@@ -157,6 +162,27 @@ class ProjectStore:
     def open_at(cls, db_path: Path | str, *, tables=None, storage_mode: str | None = None) -> "ProjectStore":
         store = cls(db_path, tables=tables, storage_mode=storage_mode)
         store.setup()
+        return store
+
+    @classmethod
+    def open_readonly(cls, db_path: Path | str) -> "ProjectStore":
+        """Read an existing catalog without running project setup or migrations."""
+        from sqlalchemy import create_engine
+        from ms_flow.core.database.base import _check_project_schema, create_session_factory
+
+        store = cls(db_path)
+        if not store.db_path.is_file():
+            raise FileNotFoundError(store.db_path)
+        engine = create_engine("sqlite://", creator=lambda: sqlite3.connect(
+            f"{store.db_path.as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=30.0))
+        try:
+            with engine.connect() as conn:
+                _check_project_schema(conn, store.db_path)
+        except BaseException:
+            engine.dispose()
+            raise
+        store._sqlite.engine = engine
+        store._sqlite._session_factory = create_session_factory(engine)
         return store
 
     @classmethod
@@ -395,8 +421,8 @@ class ProjectStore:
             if kept is None or kept[0] != self.db_path:
                 self._close_stamp()
                 # Its own connection, never written through: `data_version` counts the others' commits.
-                kept = self._stamp = (self.db_path, next(_STAMP_SERIAL),
-                                      sqlite3.connect(self.db_path, check_same_thread=False))
+                kept = self._stamp = (self.db_path, next(_STAMP_SERIAL), sqlite3.connect(
+                    f"{self.db_path.as_uri()}?mode=ro", uri=True, check_same_thread=False))
             return kept[1], kept[2].execute("PRAGMA data_version").fetchone()[0]
 
     def _close_stamp(self):

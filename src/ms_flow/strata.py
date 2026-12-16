@@ -24,6 +24,7 @@ from ms_flow.core.data.idset import IdSet, is_dense
 from ms_flow.core.data.groups import compare as compare_protocols, read_places
 from ms_flow.core.data.keyed import Table, container_usage, open_table, tidy_groups, tidy_tables
 from ms_flow.core.data.pages import ShardPages
+from ms_flow.core.data.references import ContainerReferences
 from ms_flow.core.data.segments import release_retained_segments
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode
 from ms_flow.core.data.shard_lookup import ShardLookup, decode_shard, encode_shard
@@ -278,6 +279,7 @@ class RecordRanges:
 
 __all__ = [
     "Table",
+    "ContainerReferences",
     "ShardLookup",
     "ShardPages",
     "decode_shard",
