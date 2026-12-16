@@ -212,7 +212,7 @@ class _Job:
                  "skip", "after", "came_after", "chunks", "pace", "pack", "elastic", "retries", "retry_wait", "timeout",
                  "retried", "batch", "batched", "auto", "source", "fine", "needs", "key", "label", "thread",
                  "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does",
-                 "write_cost")
+                 "write_cost", "max_consecutive_failures", "consecutive_failures")
 
     def used(self) -> dict:
         """`usage` up to now, with what it holds at this moment counted until now."""
@@ -564,6 +564,7 @@ class Engine:
                window: int | None = None, grow_window: bool = True, max_cpu: float | None = None,
                priority: int = 0, total: int | None = None, name: str = "", journal: str | None = None, key: str | None = None,
                after=(), retries: int = 0, retry_wait: float = 1.0, timeout: float | None = None,
+               max_consecutive_failures: int | None = None,
                batch: int | None = None, batched: bool = False, autobatch: bool | int | None = None,
                progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(),
                on_result=None, on_results=None, on_error=None, on_finish=None, on_terminal=None) -> int:
@@ -630,11 +631,15 @@ class Engine:
         failure and twice as long after each one that follows. Failing is raising, running past
         `timeout` seconds or killing its worker; falling with somebody else's worker is not, and
         costs the chunk nothing. `on_error` hears of a chunk only once it has failed for good.
+        `max_consecutive_failures` stops the job as failed after that many settled failures
+        without a successful chunk in between, after each chunk has used its retries.
         `timeout` needs an executor that can stop a running chunk; the process pool stops all
         of its chunks to stop one, and the others start again.
         """
         if self._closed:
             raise RuntimeError("engine is closed")
+        if max_consecutive_failures is not None and max_consecutive_failures < 1:
+            raise ValueError("max_consecutive_failures must be positive")
         slot = self._executors.get(executor)
         if slot is None:
             raise ValueError(f"unknown executor {executor!r}; registered: {sorted(self._executors)}")
@@ -655,6 +660,7 @@ class Engine:
         job.executor = getattr(chunks, "executor", None) or executor if job.far is chunks else executor
         job.journal = job.n = job.uid = job.spec = job.skip = job.source = job.key = None
         job.retries, job.retry_wait, job.timeout, job.retried = retries, retry_wait, timeout, 0
+        job.max_consecutive_failures, job.consecutive_failures = max_consecutive_failures, 0
         job.after = [self._jobs.get(job_id) or self._ended[job_id] for job_id in after]
         job.came_after = tuple(dict.fromkeys(k for dep in job.after if (k := getattr(dep, "uid", dep.key))))  # kept once they ended
         if journal is not None:
@@ -1097,11 +1103,16 @@ class Engine:
             job.journal.chunk_finished(job, key, attempt, error, label)
         if error is None:
             job.done += 1
+            job.consecutive_failures = 0
         else:
             job.failed += 1
             job.error = job.error or error
             if job.on_error is not None:
                 self._deliveries.put((job.on_error, (key, error)))
+            job.consecutive_failures += 1
+            if job.consecutive_failures == job.max_consecutive_failures:
+                reason = f"Stopped after {job.consecutive_failures} consecutive chunk failures.\n{error}"
+                return self._on_stop_job(job, FAILED, reason)
         self._finish_if_over(job)
 
     def _finish_if_over(self, job: _Job) -> None:

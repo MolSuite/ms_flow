@@ -95,6 +95,7 @@ class Stage:
     # into containers before the result counts, which then names them (`_committed`). Registered in
     # the project as being there once the stage ends; nothing of them comes here.
     commit: Optional[Callable] = None
+    max_consecutive_failures: Optional[int] = None
 
 
 def _ray_said(ray: dict | None) -> str:
@@ -254,7 +255,9 @@ class Campaign:
                 return File(carried[mark])
 
             listed = [{"name": stage.name, "fn": bound(stage.task),
-                       "needs": {need: stage.task.__task__[need] for need in _CHUNK_NEEDS},
+                       "needs": {**{need: stage.task.__task__[need] for need in _CHUNK_NEEDS},
+                                 **({"max_consecutive_failures": stage.max_consecutive_failures}
+                                    if stage.max_consecutive_failures is not None else {})},
                        "reduce": stage.reduce, "commit": stage.commit,
                        "from": None if place == 0 else (stage.source.stage, stage.source.fn,
                                                         swap(tuple(stage.source.args), carry))}

@@ -165,6 +165,26 @@ def test_results_errors_and_terminal_state(monkeypatch):
             engine.status(job)
 
 
+def test_consecutive_failure_limit_stops_the_feed_and_keeps_successes():
+    started, saved = [], []
+
+    def run(index):
+        started.append(index)
+        if index != 2:
+            raise ValueError("engine unavailable")
+        return index
+
+    with Engine(cpus=1, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(1))
+        job = engine.submit("thread", run, range(100_000), total=100_000, window=1,
+                            max_consecutive_failures=3, on_result=lambda _, value: saved.append(value))
+        snapshot = engine.wait(job, 10)
+        assert snapshot.status == "failed" and snapshot.chunks_failed == 5 and snapshot.chunks_done == 1
+        assert "Stopped after 3 consecutive chunk failures" in snapshot.error
+        assert "engine unavailable" in snapshot.error
+        assert started == list(range(6)) and saved == [2]
+
+
 def test_cancel_keeping_dependents_lets_them_run():
     with Engine(cpus=2, mem_mb=0) as engine:
         engine.register("thread", ThreadExecutor(2))
