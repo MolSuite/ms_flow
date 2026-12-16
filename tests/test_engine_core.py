@@ -278,6 +278,22 @@ def test_a_few_results_ending_together_are_not_held_for_more():
         engine.wait(job, 30)
 
 
+def test_a_slow_writer_gets_fewer_larger_groups():
+    """Results 0.25 s apart each went alone (the quiet gap is 0.2 s); a callback that takes
+    0.1 s makes them wait 1 s (`_WRITE_SHARE`), so the writer pays its cost for several."""
+    sizes = []
+
+    def write(pairs):
+        sizes.append(len(pairs))
+        time.sleep(0.1)
+
+    with Engine(cpus=1, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(1))
+        snap = engine.wait(engine.submit("thread", _sleep, [0.25] * 10, window=16, on_results=write), 30)
+    assert snap.chunks_done == 10 and sum(sizes) == 10
+    assert len(sizes) <= 5, sizes
+
+
 @pytest.mark.parametrize("cost, expected", [
     ({"cpu": 2}, 4),                # 8 CPUs / 2
     ({"mem_mb": 400}, 2),           # 1000 MB / 400

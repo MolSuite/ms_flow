@@ -72,6 +72,10 @@ _DELIVER_MAX = 256  # results of a job that reach its callback in one go
 # of the job runs (its last results are not held). Only while more keep coming: a job whose
 # results stop for `_DELIVER_QUIET` gets what came (a few tasks ending together are not kept).
 _DELIVER_WAIT, _DELIVER_QUIET = 1.0, 0.2
+# A job whose callback is slow (a commit that rewrites an index) gets its results in fewer, larger
+# groups: they wait at least its last call / _WRITE_SHARE, so writing takes at most this share of
+# the delivery thread. A cheap callback (most) never waits longer than above.
+_WRITE_SHARE = 0.1
 _NOTHING = object()
 
 
@@ -207,7 +211,8 @@ class _Job:
                  "peak_mem_mb", "started_at", "finished_at", "finished", "journal", "n", "uid", "spec",
                  "skip", "after", "came_after", "chunks", "pace", "pack", "elastic", "retries", "retry_wait", "timeout",
                  "retried", "batch", "batched", "auto", "source", "fine", "needs", "key", "label", "thread",
-                 "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does")
+                 "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does",
+                 "write_cost")
 
     def used(self) -> dict:
         """`usage` up to now, with what it holds at this moment counted until now."""
@@ -685,6 +690,7 @@ class Engine:
                 job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
         job.priority, job.on_result, job.on_error, job.on_terminal = priority, on_result, on_error, on_terminal
         job.on_results, job.on_finish, job.finishing = on_results, on_finish, False
+        job.write_cost = 0.0  # seconds its callback took last time (the delivery thread's alone)
         job.status, job.chunks = WAITING if job.after else RUNNING, chunks
         job.total = len(chunks) if total is None and hasattr(chunks, "__len__") else total
         job.done = job.failed = job.open = job.delivering = job.seq = job.peak_mem_mb = 0
@@ -1397,13 +1403,19 @@ class Engine:
         def hand(job: _Job) -> None:  # one call for the callback, one event for the loop
             batch = held.pop(job)
             del since[job], last[job]
-            self._events.put((self._on_delivered, job, self._hand_over(job, batch)))
+            started = monotonic()
+            outcomes = self._hand_over(job, batch)
+            job.write_cost = monotonic() - started
+            self._events.put((self._on_delivered, job, outcomes))
+
+        def due(job: _Job) -> float:
+            at = since[job]
+            return max(at + job.write_cost / _WRITE_SHARE, min(at + _DELIVER_WAIT, last[job] + _DELIVER_QUIET))
 
         while True:
             if held:
                 try:
-                    due = min(min(at + _DELIVER_WAIT, last[job] + _DELIVER_QUIET) for job, at in since.items())
-                    item = get(timeout=max(due - monotonic(), 0.0))
+                    item = get(timeout=max(min(map(due, since)) - monotonic(), 0.0))
                 except queue.Empty:
                     item = _NOTHING
             else:
@@ -1435,8 +1447,7 @@ class Engine:
                     item = _NOTHING
             now = monotonic()
             for job in tuple(held):
-                if (len(held[job]) >= _held_most(job) or now - since[job] >= _DELIVER_WAIT
-                        or now - last[job] >= _DELIVER_QUIET or not job.flying):
+                if len(held[job]) >= _held_most(job) or now >= due(job) or not job.flying:
                     hand(job)
 
     @staticmethod
