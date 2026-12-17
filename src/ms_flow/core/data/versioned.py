@@ -174,10 +174,13 @@ class _VersionedTable:
         spec = catalog.shard_spec(role=self.name, generation_id=version)
         return catalog.record_count(self.db, spec, whole=True)
 
-    def part_writer(self, folder, *, version, prefix="", index_summary=None):
-        """Open a writer that publishes completed worker parts to `version`."""
-        return _PartPublisher(self.db, folder, role=self.name, generation_id=version,
-                              prefix=prefix, index_summary=index_summary)
+    def part_writer(self, folder, *, version, prefix="", index_summary=None, isolated=False,
+                    append_in_publication=False):
+        """Open a writer that publishes completed worker parts to `version`. ``isolated`` and
+        ``append_in_publication``: as `catalog.ContainerWriter` takes them."""
+        return _PartPublisher(self.db, folder, role=self.name, generation_id=version, prefix=prefix,
+                              index_summary=index_summary, isolated=isolated,
+                              append_in_publication=append_in_publication)
 
 
 def merge_files(project) -> int:
