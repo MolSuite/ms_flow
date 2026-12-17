@@ -38,7 +38,9 @@ def create_sqlite_engine(db_path: Path):
         f"sqlite:///{normalized.as_posix()}",
         connect_args={
             "check_same_thread": False,
-            "timeout": 30.0,
+            # A write waits out a burst of other writes (two imports publishing at once) instead
+            # of raising "database is locked" where it is the feed of a job and kills it.
+            "timeout": 120.0,
         },
     )
 
@@ -49,7 +51,7 @@ def create_sqlite_engine(db_path: Path):
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA synchronous=NORMAL")
-            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA busy_timeout=120000")
         finally:
             cursor.close()
 
