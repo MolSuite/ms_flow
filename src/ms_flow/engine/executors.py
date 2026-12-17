@@ -35,6 +35,10 @@ The engine knows an executor only through this contract:
 - `threads`, optional: an executor that keeps a worker for each task and can spare it sets it.
   `submit` and `submit_many` then take `thread=True` for the tasks of a job that only wait for a
   program they start (see `launched`).
+- `shared`, optional: False for an executor whose workers do not all see the disk of this
+  machine. Then `pins_here` says that `submit` and `submit_many` take `here=True`, for the tasks
+  of a job that reads that disk, and run them on this machine, whose node `project_node()` gives
+  (None: it runs no task, and such a job is refused, as it is without `pins_here`).
 - `wants_cost`, optional: an executor that does its own accounting sets it, and `submit` and
   `submit_many` then take `cost=(cpu, gpu, mem_mb)`: what the chunks of the task need, as the
   job says or each chunk of itself.
@@ -279,6 +283,7 @@ class RayExecutor:
         import ray
 
         self._ray, self.shared = ray, address is None if shared is None else shared
+        self._head, self._here = False, None  # see `project_node` and `_run_here`
         # (path, when it changed, size) -> _Carried, for as long as a task that reads it is with
         # Ray: after the last one nothing holds it and the object store lets it go.
         self._carried = weakref.WeakValueDictionary()
@@ -362,21 +367,34 @@ class RayExecutor:
 
     def project_node(self) -> str | None:
         """This process's Ray node when it takes CPU tasks."""
-        head = self._ray.get_runtime_context().get_node_id()
-        return head if any(node["NodeID"] == head and node["Alive"] and node["Resources"].get("CPU", 0) >= 1
-                           for node in self._ray.nodes()) else None
+        if self._head is False:  # asked once: a node keeps its CPUs while the cluster lives
+            head = self._ray.get_runtime_context().get_node_id()
+            self._head = head if any(node["NodeID"] == head and node["Alive"] and node["Resources"].get("CPU", 0) >= 1
+                                     for node in self._ray.nodes()) else None
+        return self._head
 
-    def submit(self, fn, payload, tag, call=None, cost=(1, 0, 0), owner=None):
+    @property
+    def pins_here(self) -> bool:
+        return not self.shared
+
+    def submit(self, fn, payload, tag, call=None, cost=(1, 0, 0), owner=None, here=False):
+        """`here`: the task reads the disk of this machine as it is. On nodes that do not share
+        it, it runs on the node of this machine, nothing carried (see `Engine.submit`)."""
+        far = not self.shared and not here
+        if here and not self.shared and self.project_node() is None:
+            raise ValueError("this machine takes no tasks in this cluster, and the task reads its disk")
         dirs, held = [], []  # where it writes, and the files it reads, held until it ends
         parts = payload if isinstance(payload, list) else (payload,)
         constraints = [set(part["_ray_nodes"]) for part in parts if isinstance(part, dict) and part.get("_ray_nodes")]
         nodes = tuple(sorted(set.intersection(*constraints))) if constraints else ()
         if constraints and not nodes:
             raise ValueError("Tasks packed together require different Ray nodes")
-        if not self.shared:
+        if far:
             payload = swap(payload, partial(self._mark, dirs, held))
+        elif not self.shared:  # `here`
+            nodes = (self.project_node(),)
         node = self._near(held) if not nodes else None
-        sizing = (cost, node, nodes)
+        sizing = (cost, node, nodes, far)
         run = self._sized.get(sizing)
         if run is None:
             cpu, gpu, mem_mb = cost
@@ -387,8 +405,9 @@ class RayExecutor:
                 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
                 near = {"scheduling_strategy": NodeAffinitySchedulingStrategy(node, soft=True, _spill_on_unavailable=True)}
-            run = self._sized[sizing] = self._run.options(num_cpus=cpu, num_gpus=gpu,
-                                                              memory=int(mem_mb * 2 ** 20) or None, **near)
+            remote = self._run if far or self.shared else self._run_here()
+            run = self._sized[sizing] = remote.options(num_cpus=cpu, num_gpus=gpu,
+                                                       memory=int(mem_mb * 2 ** 20) or None, **near)
         call, index = call or _call, None
         if owner is not None or self._names is not None:
             if self._tally is None:
@@ -401,10 +420,16 @@ class RayExecutor:
                 call = partial(_placed, self._tally, index, call)
         if cost[1]:
             call = partial(_on_cards, None, call)  # Ray names the cards: only which ones, for the log
-        ref = run.remote(call, fn, payload) if self.shared else run.remote(self._home, call, fn, payload)
+        ref = run.remote(self._home, call, fn, payload) if far else run.remote(call, fn, payload)
         self._flying.add(ref)
-        ref.future().add_done_callback(partial(self._finished, tag, ref, index, dirs, held))
+        ref.future().add_done_callback(partial(self._finished, tag, ref, index, dirs, held, far))
         return ref
+
+    def _run_here(self):
+        """`_apply` as a cluster that shares the disk runs it: for the tasks kept on this machine."""
+        if self._here is None:
+            self._here = self._ray.remote(max_retries=0)(_apply)
+        return self._here
 
     def _near(self, held: list):
         """A node where a file the task reads has landed already, taking turns among them."""
@@ -471,10 +496,10 @@ class RayExecutor:
         held.append(carried)
         return carried
 
-    def submit_many(self, fn, payloads, tag, whole=False, cost=(1, 0, 0), owner=None):
-        return self.submit(fn, payloads, tag, _call_whole if whole else _call_many, cost, owner)
+    def submit_many(self, fn, payloads, tag, whole=False, cost=(1, 0, 0), owner=None, here=False):
+        return self.submit(fn, payloads, tag, _call_whole if whole else _call_many, cost, owner, here)
 
-    def _finished(self, tag, ref, index, dirs, held, future) -> None:
+    def _finished(self, tag, ref, index, dirs, held, far, future) -> None:
         self._flying.discard(ref)
         self._watched.pop(index, None)
         status, value, error = _outcome(future, self._lost)
@@ -484,7 +509,7 @@ class RayExecutor:
             self._killed.discard(ref)
             if status != DONE:  # as when a pool is killed: the engine knows which one it was after
                 status, error = LOST, error or "stopped with its worker"
-        if status == DONE and not self.shared:
+        if status == DONE and far:
             node, value, root, files = value
             if node not in self._fetchers:  # ready before a task of that node leaves large files
                 self._fetcher_on(node)

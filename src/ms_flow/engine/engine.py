@@ -212,7 +212,7 @@ class _Job:
                  "skip", "after", "came_after", "chunks", "pace", "pack", "elastic", "retries", "retry_wait", "timeout",
                  "retried", "batch", "batched", "auto", "source", "fine", "needs", "key", "label", "thread",
                  "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does",
-                 "write_cost", "max_consecutive_failures", "consecutive_failures")
+                 "write_cost", "max_consecutive_failures", "consecutive_failures", "here")
 
     def used(self) -> dict:
         """`usage` up to now, with what it holds at this moment counted until now."""
@@ -566,7 +566,7 @@ class Engine:
                after=(), retries: int = 0, retry_wait: float = 1.0, timeout: float | None = None,
                max_consecutive_failures: int | None = None,
                batch: int | None = None, batched: bool = False, autobatch: bool | int | None = None,
-               progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(),
+               progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(), here: bool = False,
                on_result=None, on_results=None, on_error=None, on_finish=None, on_terminal=None) -> int:
         """Run `fn(payload)` for every payload in `chunks` on `executor`. Returns the job id.
 
@@ -614,6 +614,9 @@ class Engine:
         `thread` says that `fn` spends its time waiting for a program it starts, not in Python:
         an executor that keeps a worker for each task and can spare it (the process pool) runs it
         on a thread of one process it keeps for all of them, so no worker holds memory for it.
+        `here` says that `fn` reads the disk of this machine as it is: on an executor whose
+        workers do not all see it (a Ray over other machines), its tasks run on this machine;
+        one that cannot keep them here refuses the job.
         `label` is what a chunk goes by in `tasks` and in a failure, in place of a short repr of
         its payload: a template the payload fills (`"eval-T{target}-I{item}"`, the keys of a
         dict payload) or a function `(payload)` that returns the text. It runs here, never in a
@@ -653,7 +656,13 @@ class Engine:
             raise ValueError(f"executor {executor!r} takes one chunk to a task")
         if timeout is not None and not slot.kills:
             raise ValueError(f"executor {executor!r} cannot stop a running chunk, so its chunks cannot have a timeout")
+        pins = here and getattr(slot.impl, "shared", True) is False
+        if pins and not getattr(slot.impl, "pins_here", False):
+            raise ValueError(f"executor {executor!r} does not see the disk of this machine, which the job reads")
+        if pins and slot.impl.project_node() is None:
+            raise ValueError(f"executor {executor!r} runs no task on this machine, and the job reads its disk")
         job = _Job()
+        job.here = pins
         job.far = chunks if hasattr(type(chunks), "unreachable") else slot.impl  # what tells of another machine
         job.canceling = False
         # A source that follows another machine's work runs on a thread here, and is shown by where that is.
@@ -1333,6 +1342,8 @@ class Engine:
             watch["key"], watch["keys"] = job.key, [member.key for member in chunk.pack or (chunk,)]
         if job.thread:
             watch["thread"] = True
+        if job.here:
+            watch["here"] = True
         try:
             if chunk.pack is None:
                 chunk.handle = slot.impl.submit(job.fn, chunk.payload, chunk, **watch)
