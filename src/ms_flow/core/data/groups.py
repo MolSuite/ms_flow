@@ -105,6 +105,10 @@ class _Entry:
         """Whether it may hold keys of shard ``k`` in ``[lo, hi]``."""
         return self.k == k and self.lo <= hi and self.hi >= lo
 
+    def touches(self, rows: np.ndarray) -> bool:
+        """Whether any of ``rows`` (sorted ids) falls in its key range."""
+        return bool(np.searchsorted(rows, self.lo, "left") < np.searchsorted(rows, self.hi, "right"))
+
     def picks(self, rows: np.ndarray) -> np.ndarray | None:
         """The batches that may hold any of ``rows`` (sorted ids); None: all of them (read whole)."""
         if self.marks is None or len(self.marks) == 1:
@@ -575,7 +579,8 @@ class GroupedTable:
         for group in dict.fromkeys(self.group_of[name] for name in names):
             mine = [name for name in names if self.group_of[name] == group]
             for entry in sources.get(group, ()):
-                if entry.holds(k, lo, hi) and (wanted := [name for name in mine if entry.names(name)]):
+                if (entry.holds(k, lo, hi) and (rows is None or entry.touches(rows))
+                        and (wanted := [name for name in mine if entry.names(name)])):
                     picks = None if rows is None else entry.picks(rows)
                     if picks is None:
                         add(container.read_table(entry.path, entry.info, [entry.row], [KEY, *wanted]), wanted)
