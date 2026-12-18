@@ -262,3 +262,10 @@ def test_sorted_index_descending_ties_keep_ids_ascending():
     table = pa.table({"id": pa.array([1, 2, 3, 4, 5], pa.int64()), "s": pa.array([5.0, 7.0, 5.0, 7.0, 1.0])})
     assert SortedIndex.build([table], "s").first(5, descending=True).tolist() == [2, 4, 1, 3, 5]
     assert SortedIndex.build([table], "s").first(5).tolist() == [5, 1, 3, 2, 4]
+
+
+def test_a_key_looked_up_as_its_own_value_in_a_big_table():
+    # "Does the row exist?": the narrowed table must not hold the key column twice.
+    big = pa.table({"id": pa.array(range(1000), pa.int64())})
+    few = pa.table({"site": pa.array([5, 2000], pa.int64())})
+    assert lookup(col("site"), "big", "id", "id").evaluate(few, {"big": big}).to_pylist() == [5, None]

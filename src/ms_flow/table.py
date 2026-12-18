@@ -295,7 +295,9 @@ def _lookup(keys, table: pa.Table, key_col: str, value_col: str):
     if keys.type != values.type:
         keys = pc.cast(keys, values.type)
     if len(keys) < len(values) // 16:  # a page of a big table: hash the few keys, not every value
-        table = table.select([key_col, value_col]).filter(pc.is_in(values, value_set=pc.unique(keys)))
+        # A key looked up as its own value (does the row exist?) is one column, not two.
+        table = table.select(list(dict.fromkeys((key_col, value_col)))).filter(
+            pc.is_in(values, value_set=pc.unique(keys)))
         values = table[key_col]
     return pc.take(table[value_col], pc.index_in(keys, value_set=values))
 
