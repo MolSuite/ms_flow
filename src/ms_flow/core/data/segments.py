@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
+import pyarrow as pa
 
 from ms_flow.core.data import catalog, container
 
 SEGMENT_BYTES = 8 << 20
 MAX_REPACK_BYTES = 64 << 20
+# A job folds its open file after this many shards (`GroupedTable.fold_segment`), into a file
+# of at most FOLD_BYTES of raw rows: what one fold rewrites at most.
+FOLD_SHARDS, FOLD_BYTES = 64, 16 << 20
 CHECKED = '{"segment_checked":true}'
 
 
@@ -24,10 +29,14 @@ def is_segment(folder: Path, path: Path) -> bool:
     return path.parent.parent == folder / catalog.SEGMENT_DIRECTORY
 
 
-def _overlaps_newer(keys: np.ndarray, files) -> bool:
-    """Conservatively keep a segment's position if a later file can update any of its IDs."""
+def _overlaps_newer(keys: np.ndarray, files, skip=()) -> bool:
+    """Whether a later file holds any of ``keys`` (sorted): it would lose to a file made now.
+    A shard whose key range meets them is read (its ids only): a concurrent job's fresh ids
+    interleave with these without being them."""
     for row in files:
-        _head, entries = container.read_index(row["path"])
+        if row["id"] in skip:
+            continue
+        info, entries = container.read_index(row["path"])
         for entry in entries[:row["n_rows"]]:
             if entry["retired"]:
                 continue
@@ -36,35 +45,63 @@ def _overlaps_newer(keys: np.ndarray, files) -> bool:
                 return True
             at = np.searchsorted(keys, np.nextafter(lo, -np.inf))
             if at < len(keys) and keys[at] <= np.nextafter(hi, np.inf):
-                return True
+                theirs = container.read_table(row["path"], info, [entry], ["id"])["id"].to_numpy()
+                if np.isin(theirs, keys, assume_unique=True).any():
+                    return True
     return False
 
 
-def _replacement(table, group: str, source: dict):
-    if source["n_rows"] < 2:
-        return []
-    path = source["path"]
-    info, rows = container.read_index(path)
+def _rows(source: dict):
+    """``(raw bytes, read)`` of a file of whole rows; None for one with partial or retired shards."""
+    info, rows = container.read_index(source["path"])
     if len(rows) != source["n_rows"] or any(r["retired"] or r["n_dropped"] for r in rows):
-        return []
+        return None
     metas = [json.loads(row["meta"]) for row in rows]
-    if (any(m["columns"] is not None or "raw_bytes" not in m for m in metas)
-            or sum(m["raw_bytes"] for m in metas) > MAX_REPACK_BYTES):
+    if any(m["columns"] is not None or "raw_bytes" not in m for m in metas):
+        return None
+    return sum(m["raw_bytes"] for m in metas), lambda: container.read_table(source["path"], info, rows)
+
+
+def _replacement(table, group: str, sources: list[dict]) -> list:
+    """The rows of ``sources`` as one id-sorted set of shards, when that is fewer shards and no
+    file newer than the oldest of them can update one of their ids."""
+    found = [_rows(source) for source in sources]
+    if any(f is None for f in found) or sum(f[0] for f in found) > (FOLD_BYTES if len(sources) > 1 else MAX_REPACK_BYTES):
         return []
-    data = container.read_table(path, info, rows).sort_by("id")
+    data = pa.concat_tables([read() for _, read in found]).sort_by("id")
     keys = data["id"].to_numpy()
-    if len(keys) != source["n_records"] or np.any(keys[1:] == keys[:-1]):
+    if len(keys) != sum(s["n_records"] for s in sources) or np.any(keys[1:] == keys[:-1]):
         return []
-    newer = catalog.files(table.db, catalog.shard_spec(role=source["role"], generation_id=source["generation_id"],
-                                                     id__gt=source["id"]))
-    if _overlaps_newer(keys, newer):
+    first = min(source["id"] for source in sources)
+    newer = catalog.files(table.db, catalog.shard_spec(role=sources[0]["role"], generation_id=sources[0]["generation_id"],
+                                                     id__gt=first))
+    if _overlaps_newer(keys, newer, skip={source["id"] for source in sources}):
         return []
-    entries = table._encode(data, None)
-    return entries if len(entries) < len(rows) else []
+    entries = table._encode(data, None, sizes=True)
+    return entries if len(entries) < sum(source["n_rows"] for source in sources) else []
+
+
+def moved(summary: str | None) -> list[tuple[int, int]] | None:
+    """``(file id, its rows)`` of the files a compaction replaced with this one: the same rows,
+    moved (`GroupedTable.written_since` reads what was new from them). None: not a compaction's."""
+    if not summary or '"moved"' not in summary:
+        return None
+    return [(int(cid), int(n)) for cid, n in json.loads(summary)["moved"]]
+
+
+def _last_packed(table, group: str, version: int, source: dict) -> dict | None:
+    """The newest compaction file of the group, other than ``source``: what it grows into."""
+    spec = replace(catalog.shard_spec(role=table._collection(group), generation_id=version),
+                   fields=(*catalog.FIELDS, "summary_json"))
+    packed = [row for row in catalog.files(table.db, spec)
+              if row["status"] == catalog.SEALED and row["id"] != source["id"] and moved(row["summary_json"])]
+    return max(packed, key=lambda row: row["id"]) if packed else None
 
 
 def compact(table, group: str) -> int:
-    """Replace sealed segments of one group in place in its active generation."""
+    """Replace sealed segments of one group in place in its active generation, each joined to the
+    last file a compaction made while that stays under FOLD_BYTES: a job's small writes become
+    whole shards. The new file names the ones it replaced (`moved`), so the indexes patch."""
     db = table.db
     if db.publication is not None:
         raise ValueError("stage segment compaction outside a publication")
@@ -80,7 +117,11 @@ def compact(table, group: str) -> int:
         snapshot = table._containers(group)
         if snapshot[0] != version or source["id"] not in {row[0] for row in snapshot[1]}:
             continue
-        entries = _replacement(table, group, source)
+        last = _last_packed(table, group, version, source)
+        sources = [last, source] if last is not None else [source]
+        entries = _replacement(table, group, sources)
+        if not entries and last is not None:
+            sources, entries = [source], _replacement(table, group, [source])
         if not entries:
             with db.publish():
                 if table._containers(group) == snapshot:
@@ -96,10 +137,13 @@ def compact(table, group: str) -> int:
                     continue
                 db.publication.created.extend((dest, container.index_path(dest)))
                 container.move(temporary, dest)
-                catalog.add_file(db, dest, generation_id=version, role=role, status=catalog.SEALED, counts=counts)
+                made = catalog.add_file(db, dest, generation_id=version, role=role, status=catalog.SEALED, counts=counts)
+                catalog.update_file(db, made, summary_json=json.dumps(
+                    {"moved": [[s["id"], s["n_rows"]] for s in sources]}))
                 # Keep old paths for existing read plans and external row locations. A retired
                 # segment is independent of the active generation and its normal pruning.
-                catalog.update_file(db, source["id"], status=catalog.RETAINED, generation_id=None)
+                for s in sources:
+                    catalog.update_file(db, s["id"], status=catalog.RETAINED, generation_id=None)
             compacted += 1
     return compacted
 

@@ -106,6 +106,25 @@ def test_sealed_segment_cannot_shadow_a_later_update(db):
     assert rows(table.read(["pains"])) == {1: (False,), 2: (True,)}
 
 
+def test_running_jobs_fold_small_writes_into_whole_shards_and_reads_only_patch(db, monkeypatch):
+    from ms_flow.core.data import segments
+
+    monkeypatch.setattr(segments, "FOLD_SHARDS", 4)
+    table = GroupedTable(db, "mols", GROUPS)
+    start = table.version()
+    for i in range(1, 33):  # two jobs at once, their fresh ids interleaved, one row a write
+        job = "a" if i % 2 else "b"
+        table.write("flags", {"id": [i], "pains": [i % 3 == 0]}, segment=job)
+        table.fold_segment("flags", job)
+        if i == 13:
+            middle = table.version()
+    assert table.crowding() <= 4  # 32 without folding
+    assert rows(table.read(["pains"])) == {i: (i % 3 == 0,) for i in range(1, 33)}
+    # a fold moves rows: what was new since a version is still known, nothing else
+    assert table.written_since(start, ["pains"]).ids().tolist() == list(range(1, 33))
+    assert table.written_since(middle, ["pains"]).ids().tolist() == list(range(14, 33))
+
+
 def test_groups_merge_latest_wins_and_repack(db):
     t = GroupedTable(db, "mols", GROUPS, span=8)  # small span: rows cross several shards
     t.write("state", {"id": list(range(20)), "status": ["new"] * 20, "score": [float(i) for i in range(20)]})

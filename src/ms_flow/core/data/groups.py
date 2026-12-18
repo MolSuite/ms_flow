@@ -252,26 +252,58 @@ class GroupedTable:
         for group, (old_ver, old), (new_ver, new) in zip(self.groups, version[1:-1], now[1:-1]):
             if old_ver != new_ver and old:
                 return None
-            before = {cid: n for cid, _, n in old}
-            if any(before.get(cid, 0) > n for cid, _, n in new) or not set(before) <= {c[0] for c in new}:
-                return None
-            if not any(self.group_of.get(name) == group for name in columns) or old == new:
+            if old == new:
                 continue
-            for entry in self._appended(group, before):
+            wanted = any(self.group_of.get(name) == group for name in columns)
+            entries = self._appended(new, {cid: n for cid, _, n in old}, read=wanted)
+            if entries is None:
+                return None
+            for entry in entries:
                 if any(entry.names(name) for name in columns if self.group_of.get(name) == group):
                     keys = container.read_table(entry.path, entry.info, [entry.row], [KEY])[KEY]
                     out = out | IdSet.from_ids(keys.to_numpy())
         return out
 
-    def _appended(self, group: str, before: Mapping[int, int]) -> list[_Entry]:
+    def _appended(self, live: tuple, before: Mapping[int, int], *, read: bool = True) -> list[_Entry] | None:
+        """The shards of ``live`` containers written past the row counts in ``before``: appended to
+        one it knew, in a new one, or in one a compaction replaced (`segments.compact` names them;
+        they stay on disk). None when a container ``before`` knew is gone otherwise, or shrank."""
         from ms_flow.strata_layout import resolve_path
 
-        out = []
-        for cid, path, n_rows in self._containers(group)[1]:
-            path = resolve_path(self.db, path)
-            info, rows = container.read_index(path)
-            out += [_Entry(path, info, row) for row in rows[before.get(cid, 0):n_rows] if not row["retired"]]
-        return out
+        known = self._files([cid for cid, _, _ in live if cid not in before])
+        paths = {cid: path for cid, path, _ in live}
+        pending, seen, out = [(cid, n) for cid, _, n in live], set(), []
+        while pending:
+            cid, n = pending.pop()
+            start = before.get(cid, 0)
+            if start > n:
+                return None
+            moves = None if cid in before else segments.moved(known.get(cid, ("", ""))[1])
+            if moves is not None:  # the same rows as the files it replaced: what is new is in them
+                more = self._files([c for c, _ in moves])
+                if len(more) != len(moves):
+                    return None
+                known.update(more)
+                paths.update((c, path) for c, (path, _) in more.items())
+                pending += moves
+                continue
+            seen.add(cid)
+            if read and start < n:
+                path = resolve_path(self.db, paths[cid])
+                if not Path(path).is_file():  # a replaced file released since
+                    return None
+                info, rows = container.read_index(path)
+                out += [_Entry(path, info, row) for row in rows[start:n] if not row["retired"]]
+        return out if set(before) <= seen else None
+
+    def _files(self, ids: Sequence[int]) -> dict[int, tuple[str, str]]:
+        """``{id: (path, summary)}`` of catalog files, replaced ones too."""
+        if not ids:
+            return {}
+        with self.db.engine.connect() as conn:
+            rows = conn.exec_driver_sql(f"SELECT id, path, summary_json FROM ms_containers WHERE id IN ({','.join('?' * len(ids))})",
+                                        tuple(int(i) for i in ids)).all()
+        return {int(i): (str(path), summary or "") for i, path, summary in rows}
 
     def presence(self, group: str) -> IdSet:
         """Every id the group holds a row for (deleted ones included until a repack)."""
@@ -411,6 +443,16 @@ class GroupedTable:
             for row in self._segment_files(group, segment):
                 if row["status"] == catalog.READY:
                     catalog.seal(self.db, row["id"])
+
+    def fold_segment(self, group: str, segment: str) -> int:
+        """While its job runs: once the job's open file holds `segments.FOLD_SHARDS` shards, seal
+        it and compact it into the last compacted file, so a long job's many small writes become
+        whole shards as it goes. Call it outside a publication, after a write."""
+        if not any(row["status"] == catalog.READY and row["n_rows"] >= segments.FOLD_SHARDS
+                   for row in self._segment_files(group, segment)):
+            return 0
+        self.seal_segment(group, segment)
+        return self.compact_segments(group)
 
     def compact_segments(self, group: str) -> int:
         """Replace compactable sealed files, retaining the original paths for existing readers."""
