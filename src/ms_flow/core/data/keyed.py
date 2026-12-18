@@ -8,9 +8,12 @@ and brought up to date from the writes since, so a read after a write does not r
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import pickle
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -26,6 +29,7 @@ from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode, _SQLiteTable, open_sql_table
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
 from ms_flow.core.data.idset import IdSet
+from ms_flow.core.data.orders import OrderIndex
 from ms_flow.table import Expr, Order, SortedIndex, ValueIndex, all_of, sort_indices
 from ms_flow.table import top as _top
 
@@ -34,6 +38,11 @@ _LOADED: dict[tuple, tuple] = {}  # (root, table, column) -> (version json, inde
 _LOCK = threading.Lock()
 
 HELD_BYTES = int(os.environ.get("MSFLOW_TABLE_CACHE_MB", "512")) << 20
+# Order indexes held per process, the last one asked for always (it is the view on screen).
+ORDER_BYTES = int(os.environ.get("MSFLOW_ORDER_CACHE_MB", "4096")) << 20
+ORDER_FILES = 16  # per table on disk, the least recently written go
+_ORDERS: "OrderedDict[tuple, _Order]" = OrderedDict()  # (root, table, spec digest) -> its state
+_ORDER_LOCKS: dict[tuple, threading.Lock] = {}
 _HELD: "OrderedDict[tuple[str, str], tuple[tuple, pa.Table]]" = OrderedDict()  # (root, table) -> (version, id + columns)
 
 
@@ -132,9 +141,10 @@ class Table:
         return _Snapshots(project, key_prefix=key_prefix, role_prefix=role_prefix)
 
     @staticmethod
-    def query_plan(load, *, by_id, lookup=None, narrow=()):
-        """Build Arrow query plans over an application's table loader."""
-        return _TablePlan(load, by_id=by_id, lookup=lookup, narrow=narrow)
+    def query_plan(load, *, by_id, lookup=None, narrow=(), table=None):
+        """Build Arrow query plans over an application's table loader. ``table(project_db, name)``:
+        the keyed `Table` behind ``name`` (or None), whose order indexes then answer its pages."""
+        return _TablePlan(load, by_id=by_id, lookup=lookup, narrow=narrow, table=table)
 
     cached_read = staticmethod(cached_read)
     stage_snapshot = staticmethod(stage_snapshot)
@@ -257,6 +267,64 @@ class Table:
             else:
                 ids = answer if ids is None else ids & answer
         return ids, all_of(rest) if rest else None
+
+    # -- order indexes -------------------------------------------------------------------------
+
+    def ordered(self, order: Order, where: Expr | None = None, carry: Sequence[str] = ()) -> OrderIndex:
+        """The ids where ``where`` holds by ``order`` (then id), with ``carry`` alongside: kept per
+        process and in a file of the table's (one per filter and order), brought up to date with
+        the rows written since by a binary search per row, built again only after a repack or a
+        write too big to merge. ``where``, ``order`` and ``carry`` read this table's columns only.
+        Raises `orders.Unsupported` for an order key that is not a number, a bool or a time."""
+        spec = pickle.dumps((where, [(e, d) for e, d in order], list(carry)))
+        digest = hashlib.sha1(spec).hexdigest()[:24]
+        slot = (str(_root(self.db)), self.name, digest)
+        columns = sorted({KEY, *(where.columns if where is not None else ()), *carry,
+                          *(n for e, _ in order for n in ([e] if isinstance(e, str) else e.columns))})
+        with _LOCK:
+            lock = _ORDER_LOCKS.setdefault(slot, threading.Lock())
+        with lock:  # one build or patch of an index at a time; the others wait for it
+            version = self.store.version()
+            tag = json.dumps(version)
+            with _LOCK:
+                held = _ORDERS.get(slot)
+                if held is not None:
+                    _ORDERS.move_to_end(slot)
+            if held is None:
+                held = _Order.load(self._order_file(digest), spec)
+            if held is not None and held.tag == tag:
+                return held.index
+            index = None
+            if held is not None:
+                before = _untag(held.tag)
+                changed = self.store.written_since(before, columns, deletes=True)
+                if changed is not None:
+                    dead = changed | self.store.deleted() if before[-1] != version[-1] else changed
+                    fresh = changed & self.store.ids()
+                    batches = self.store.batches(columns, ids=fresh) if fresh else ()
+                    index = held.index.patched(dead, batches, where, order, carry)
+            if index is None:
+                index = OrderIndex.build(self.store.batches(columns), where, order, carry)
+            if self.db.publication is not None:  # a version seen inside one may still roll back
+                return index
+            held = _Order(tag, index, spec, held)
+            held.save(self._order_file(digest))
+            with _LOCK:
+                _ORDERS[slot] = held
+                _ORDERS.move_to_end(slot)
+                total = sum(h.index.nbytes for h in _ORDERS.values())
+                while total > ORDER_BYTES and len(_ORDERS) > 1:
+                    _old, gone = _ORDERS.popitem(last=False)
+                    total -= gone.index.nbytes
+            return index
+
+    def _order_file(self, digest: str) -> Path:
+        return _root(self.db) / self.store.folder / "indexes" / "orders" / f"{digest}.arrow"
+
+    def _orders_held(self) -> list[tuple[str, "_Order"]]:
+        root = str(_root(self.db))
+        with _LOCK:
+            return [(slot[2], held) for slot, held in _ORDERS.items() if slot[:2] == (root, self.name)]
 
     # -- reads ---------------------------------------------------------------------------------
 
@@ -419,6 +487,8 @@ class Table:
         content (a repack moves rows, it changes no value), tagged with the new version. The held
         columns stay too."""
         indexes = {column: self.index(column) for column in self.indexes}
+        orders = [(digest, pickle.loads(held.spec)) for digest, held in self._orders_held()]
+        orders = [(digest, self.ordered(order, where, carry)) for digest, (where, order, carry) in orders]
         slot = (str(_root(self.db)), self.name)
         with _LOCK:
             hit = _HELD.get(slot)
@@ -434,6 +504,14 @@ class Table:
                 _LOADED[(*slot, column)] = (tag, index)
         if held is not None:
             _hold(slot, version, held)
+        for digest, index in orders:  # a repack moves rows, it changes no value
+            with _LOCK:
+                previous = _ORDERS.get((*slot, digest))
+            if previous is not None:
+                kept = _Order(tag, index, previous.spec, None)
+                kept.save(self._order_file(digest), force=True)
+                with _LOCK:
+                    _ORDERS[(*slot, digest)] = kept
         return done
 
     def tidy(self, shards: int = 8) -> list[str]:
@@ -532,6 +610,56 @@ def _first(index: SortedIndex, n: int, descending: bool, within: IdSet | None) -
     lo = int(np.searchsorted(values, values[len(values) - n], "left"))  # the tail and its boundary ties
     order = np.lexsort((ids[lo:], -values[lo:]))[:n]
     return ids[lo:][order], values[lo:][order]
+
+
+class _Order:
+    """An order index held: its version ``tag``, its ``spec`` (what made it) and what of it is
+    in its files: the base (``saved_base``, of version ``saved_tag``), rewritten now and then, and
+    the changes since it, a small file written at most every second."""
+
+    def __init__(self, tag: str, index: OrderIndex, spec: bytes, before: "_Order | None"):
+        self.tag, self.index, self.spec = tag, index, spec
+        self.saved_tag, self.saved_base, self.saved_at, self.save_cost, self.changes_at = (
+            (before.saved_tag, before.saved_base, before.saved_at, before.save_cost, before.changes_at)
+            if before is not None else (None, None, 0.0, 0.0, 0.0))
+
+    def save(self, path: Path, *, force: bool = False) -> None:
+        """The changes since the base file when that file is still the base; else the whole
+        index, now and then: a big index is not rewritten at every write (a process that starts
+        again patches the files from their version)."""
+        now = time.monotonic()
+        changes = path.with_suffix(".changes")
+        if self.saved_tag == self.tag:
+            return
+        if self.saved_base is not None and self.index._state[0] is self.saved_base:
+            if force or now - self.changes_at >= 1.0:  # ponytail: at most every second
+                self.index.write_changes(changes, {"version": self.tag, "base": self.saved_tag})
+                self.changes_at = now
+            return
+        # ponytail: at most every 30 s (10x the write's own time when longer).
+        if not force and self.saved_tag is not None and now - self.saved_at < max(30.0, 10 * self.save_cost):
+            return
+        self.index.write(path, {"version": self.tag, "spec": self.spec.hex()})  # merges the changes in
+        changes.unlink(missing_ok=True)
+        self.saved_tag, self.saved_base = self.tag, self.index._state[0]
+        self.saved_at, self.save_cost = time.monotonic(), time.monotonic() - now
+        files = sorted(path.parent.glob("*.arrow"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-ORDER_FILES]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".changes").unlink(missing_ok=True)
+
+    @classmethod
+    def load(cls, path: Path, spec: bytes) -> "_Order | None":
+        found = OrderIndex.read(path)
+        if found is None or found[0].get("spec") != spec.hex():
+            return None
+        meta, index = found
+        held = cls(meta["version"], index, spec, None)
+        held.saved_tag, held.saved_base, held.saved_at = held.tag, index._state[0], time.monotonic()
+        changes = index.with_changes(path.with_suffix(".changes"))
+        if changes is not None and changes[0].get("base") == held.tag:
+            held.tag, held.index = changes[0]["version"], changes[1]
+        return held
 
 
 def _untag(tag: str) -> tuple:
