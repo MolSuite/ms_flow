@@ -817,6 +817,7 @@ class _Usage:
     # bound the size in the GPU runs and the guesses cost throughput; a lost task halves it.
 
     def __enter__(self):
+        _reset_peak()
         self.began, self.cpu = time.perf_counter(), sum(os.times()[:4])
         return self
 
@@ -1058,13 +1059,37 @@ def _call_whole(fn, payloads):
     return [(result, None) for result in results], used.report()
 
 
+def _reset_peak() -> None:
+    """Linux: this process's high-water mark back to what it holds now, so `_peak_mb` tells the
+    task about to run, not what the worker held before it."""
+    try:
+        with open("/proc/self/clear_refs", "w") as refs:
+            refs.write("5")
+    except OSError:
+        pass
+
+
 def _peak_mb() -> int:
-    """High-water mark of this worker plus its largest subprocess (an external binary)."""
+    """High-water mark of this worker since `_reset_peak`, plus its largest subprocess (an
+    external binary).
+
+    Not `ru_maxrss` for the worker on Linux: a process keeps it across `fork` and `exec`, so a
+    worker started by a 8 GB app said 8 GB with nothing in it. A subprocess's own count is fine
+    (only the worker's size at the fork carries into it). ponytail: the subprocess's is the
+    largest of the worker's life, not of the task; `os.wait4` per `Popen` if that matters.
+    """
     if resource is None:
         return 0
-    peak = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
-    return peak >> (20 if sys.platform == "darwin" else 10)  # bytes on macOS, KB elsewhere
+    unit = 20 if sys.platform == "darwin" else 10  # bytes on macOS, KB elsewhere
+    own = None
+    try:
+        with open("/proc/self/status") as status:
+            own = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        pass
+    if own is None:
+        own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return (own + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) >> unit
 
 
 WORKER_NICE = 10
