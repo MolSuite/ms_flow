@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 from sqlmodel import select
 
-from ms_flow.core.data import catalog, container
+from ms_flow.core.data import catalog, container, segments
 from ms_flow.core.database import resolve_project_store
 
 
@@ -175,9 +175,13 @@ class _VersionedTable:
         return catalog.record_count(self.db, spec, whole=True)
 
     def part_writer(self, folder, *, version, prefix="", index_summary=None, isolated=False,
-                    append_in_publication=False):
+                    append_in_publication=False, segment=""):
         """Open a writer that publishes completed worker parts to `version`. ``isolated`` and
-        ``append_in_publication``: as `catalog.ContainerWriter` takes them."""
+        ``append_in_publication``: as `catalog.ContainerWriter` takes them. A ``segment`` names a
+        folder of its own under ``folder`` (a job's or a transaction's): a resume under the same
+        name finds what it committed, and two writers never meet on one lock."""
+        if segment:
+            folder = segments.segment_folder(Path(folder), segment)
         return _PartPublisher(self.db, folder, role=self.name, generation_id=version, prefix=prefix,
                               index_summary=index_summary, isolated=isolated,
                               append_in_publication=append_in_publication)

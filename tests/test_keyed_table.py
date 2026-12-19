@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -225,6 +227,24 @@ def test_library_publishes_committed_parts_by_version(db, tmp_path):
     [row] = library.files(role_mask_any=2)
     file = Table.file(row["path"])
     assert file.read(file.index.to_pylist()).equals(data)
+
+
+def test_a_library_part_writer_commits_into_its_segment_folder(db, tmp_path):
+    """A named segment is a folder of its own under the given one, the same for the same name."""
+    from ms_flow.core.data.segments import is_segment, segment_folder
+
+    library = Table.versioned(db, "library")
+    version = library.declare(directory="data/library", policy_json="{}", step="import")
+    data = pa.table({"id": [3, 4]})
+    part = tmp_path / "worker.arrows"
+    Table.write_part(part, data.schema, [(data, {"base_id": 0, "slot_count": 2, "n_records": 2})])
+    receipt = Table.part_receipt(part, role="library", generation_id=version, part="chunk-1")
+    folder = tmp_path / "committed"
+    with library.part_writer(folder, version=version, segment="run-1", isolated=True) as writer:
+        writer.commit([receipt], role_mask=2)
+    [row] = library.files(role_mask_any=2)
+    path = Path(Table.file(row["path"]).path)
+    assert is_segment(folder, path) and path.parent == segment_folder(folder, "run-1")
 
 
 def test_snapshot_failed_replace_keeps_previous_table(db, tmp_path):
