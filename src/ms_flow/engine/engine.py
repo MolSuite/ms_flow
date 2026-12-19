@@ -80,9 +80,9 @@ _NOTHING = object()
 
 
 def _held_most(job) -> int:
-    """Results of a job held at most: half of what its window leaves past a full executor, so a
-    group being written plus the one gathering behind it never keep a worker idle."""
-    return max((job.window - job.slot.impl.capacity) // 2, 1)
+    """Results of a job held at most: half of what its window leaves past the tasks it runs at
+    once, so a group being written plus the one gathering behind it never keep a worker idle."""
+    return max((job.window - job.lanes) // 2, 1)
 _RECOUNT = 30.0  # seconds between two counts of what a source has left
 _GPU_QUERY = ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"]
 _READ_EVERY = 2.0  # seconds between two reads of the machine while jobs hold its CPUs or GPUs
@@ -205,7 +205,7 @@ class TaskSnapshot:
 
 
 class _Job:
-    __slots__ = ("id", "name", "slot", "fn", "cost", "window", "max_cpu", "priority", "on_finish", "finishing",
+    __slots__ = ("id", "name", "slot", "fn", "cost", "window", "lanes", "narrowed", "max_cpu", "priority", "on_finish", "finishing",
                  "on_result", "on_results", "on_error", "on_terminal", "status", "total", "done", "failed", "open",
                  "delivering", "flying", "cpu_used", "seq", "ready", "room", "hungry", "fed_all", "fatal", "error",
                  "peak_mem_mb", "started_at", "finished_at", "finished", "journal", "n", "uid", "spec",
@@ -695,14 +695,17 @@ class Engine:
         job.batch, job.batched, job.fine, job.label = batch or 0, batched, progress, label
         job.does = tuple(steps)
         job.thread = thread and slot.threads
-        job.window = max(window or default_window(slot.impl.capacity, batch or 1), batch or 1)
+        # Tasks it runs side by side (one GPU: one), its chunks' own needs narrow it further.
+        job.lanes = _at_once(slot, job.needs, self.tokens.total if slot.impl.uses_tokens else None)
+        job.window = max(window or default_window(job.lanes, batch or 1), batch or 1)
+        job.narrowed = False
         job.pace, job.pack, job.elastic, job.mean = 0.0, batch or 1, window is None and grow_window, None
         job.auto = _Autobatch(batch, getattr(slot.impl, "batch_max", 0), getattr(slot.impl, "task_seconds", 0),
                               start) if autobatch else None
         if job.auto is not None:
             job.pack = job.auto.size
             if job.elastic:
-                job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                job.window = max(job.window, default_window(job.lanes, job.pack))
         job.priority, job.on_result, job.on_error, job.on_terminal = priority, on_result, on_error, on_terminal
         job.on_results, job.on_finish, job.finishing = on_results, on_finish, False
         job.write_cost = 0.0  # seconds its callback took last time (the delivery thread's alone)
@@ -1017,9 +1020,9 @@ class Engine:
                 task = max(_TASK_SECONDS, _TRIPS * slot.trip)
                 job.pack = max(1, min(int(task / job.pace), _PACK_MAX))
                 if job.elastic:  # never smaller: a window under what is in flight sends nothing
-                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                    job.window = max(job.window, default_window(job.lanes, job.pack))
                 else:  # a window the caller set: packs never so big that it holds under a task per worker
-                    job.pack = max(1, min(job.pack, job.window // slot.impl.capacity))
+                    job.pack = max(1, min(job.pack, job.window // job.lanes))
             elif job.auto is not None:
                 settled, was, n = job.auto.settled, job.auto.size, len(pack) if pack else 1
                 job.auto.seen(n, took * n, used.get("where", ""))
@@ -1027,7 +1030,7 @@ class Engine:
                 log.info("job %s: task of %d on %s, %.1f s: %s", job.id, n, used.get("where") or "?", took * n,
                          _told(used))
                 if job.elastic:  # never smaller: what is already read ahead stays readable
-                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                    job.window = max(job.window, default_window(job.lanes, job.pack))
                 if job.auto.settled and not settled:
                     log.info("job %s: %d chunks to a task (autobatch, from %d)", job.id, job.pack, job.batch)
                 elif job.pack != was and not job.auto.settled:
@@ -1382,6 +1385,15 @@ class Engine:
                     key = payload.pop("_key", None)
                     own = [payload.pop(name, None) for name in _PER_CHUNK]
                     needs = tuple(n if o is None else o for n, o in zip(needs, own))
+                    if needs != job.needs and not job.narrowed:
+                        # A window read ahead for every worker when one GPU runs the tasks holds tens
+                        # of times what they need, results included: sized from what runs side by side.
+                        # ponytail: the first chunk's needs stand for all; mixed-needs jobs keep them.
+                        job.narrowed = True
+                        job.lanes = min(job.lanes, _at_once(job.slot, needs, self.tokens.total
+                                                            if job.slot.impl.uses_tokens else None))
+                        if job.elastic:
+                            job.window = min(job.window, default_window(job.lanes, job.pack))
                 cost = needs if job.cost is not None else None
                 if key is None:
                     key = content_key(payload)

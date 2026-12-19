@@ -1159,3 +1159,17 @@ def test_a_job_says_which_jobs_it_comes_after_once_they_ended(tmp_path):
         a = engine.submit("thread", _boom_on_3, [1], journal="j", key="a")
         b = engine.submit("thread", _boom_on_3, [1], journal="j", key="b", after=[a, a])
         assert engine.wait(b, 30).after == ("a",) and engine.status(a).after == ()
+
+
+@pytest.mark.parametrize("gpu_on", ["job", "chunk"])
+def test_a_gpu_job_reads_ahead_for_the_gpu_not_every_worker(gpu_on):
+    gate = threading.Event()
+    payloads = [{"n": i, "_gpu_required": 1} for i in range(200)] if gpu_on == "chunk" else range(200)
+    with Engine(cpus=16, gpus=1, mem_mb=1000) as engine:
+        engine.register("thread", ThreadExecutor(16, uses_tokens=True))
+        job_id = engine.submit("thread", lambda _: gate.wait(30), payloads, gpu=int(gpu_on == "job"))
+        time.sleep(0.5)
+        job = engine._jobs[job_id]
+        assert (job.lanes, job.window) == (1, 2) and len(job.ready) <= 2  # was 32 chunks: 16 workers + 16
+        gate.set()
+        assert engine.wait(job_id, 30).status == "completed"
