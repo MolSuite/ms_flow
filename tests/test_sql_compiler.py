@@ -60,7 +60,7 @@ def test_backend_and_project_store_share_the_same_pragmas(tmp_path):
     with engine.connect() as first, engine.connect() as second:
         for conn in (first, second):
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
-            assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 30000
+            assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 120000
 
     assert get_sqlite_engine(db_path) is engine
 

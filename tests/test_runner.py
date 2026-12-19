@@ -215,7 +215,9 @@ def test_a_runner_on_ray_tells_how_its_cluster_is():
     ray = pytest.importorskip("ray")
     from ms_flow.runner import ray_state
 
-    ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False)
+    # "local": without an address Ray joins the latest cluster on this machine, which under xdist
+    # is another test's, and that one refuses num_cpus.
+    ray.init(address="local", num_cpus=2, include_dashboard=False, log_to_driver=False)
     try:
         told = ray_state(nodes_asked=1)
     finally:
