@@ -82,6 +82,20 @@ def test_order_index_follows_appends_rewrites_deletes_repacks_and_a_reload(db, m
     assert np.array_equal(t.ordered(other).ids(), expected(t, other, col("id") >= 0))
 
 
+def test_an_index_of_the_key_alone_follows_appends(db):
+    """No filter and no order (a plain count) reads only the key, which no group names: what is
+    appended must still enter, from an empty table on and into any group."""
+    groups = {"a": pa.schema([("mol", pa.int64()), ("score", pa.float64())]),
+              "b": pa.schema([("note", pa.string())])}
+    t = Table.declare(db, "results", groups, key=("mol",))
+    assert len(t.ordered([]).ids()) == 0
+    t.upsert(pa.table({"mol": pa.array([1, 2], pa.int64()), "score": [-7.0, -6.0]}))
+    assert sorted(t.ordered([]).ids()) == sorted(t.read(["mol"])["id"].to_pylist())
+    t.upsert(pa.table({"mol": pa.array([3], pa.int64()), "note": ["only group b"]}))
+    assert len(t.ordered([]).ids()) == 3
+    assert len(t.ordered([(col("score"), "ascending")]).ids()) == 3
+
+
 def test_plan_pages_read_the_index_and_test_lookups_on_carried_columns(db):
     rng = np.random.default_rng(2)
     t = Table.declare(db, "results", GROUPS, key=("mol", "rank"))

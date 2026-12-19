@@ -254,12 +254,13 @@ class GroupedTable:
                 return None
             if old == new:
                 continue
-            wanted = any(self.group_of.get(name) == group for name in columns)
+            # The key is in every group: a row appended to any of them is written to `KEY`.
+            wanted = KEY in columns or any(self.group_of.get(name) == group for name in columns)
             entries = self._appended(new, {cid: n for cid, _, n in old}, read=wanted)
             if entries is None:
                 return None
             for entry in entries:
-                if any(entry.names(name) for name in columns if self.group_of.get(name) == group):
+                if KEY in columns or any(entry.names(name) for name in columns if self.group_of.get(name) == group):
                     keys = container.read_table(entry.path, entry.info, [entry.row], [KEY])[KEY]
                     out = out | IdSet.from_ids(keys.to_numpy())
         return out
