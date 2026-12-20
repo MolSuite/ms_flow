@@ -6,11 +6,8 @@ as not done and run again. A chunk is written once, when it ends, and never its 
 """
 from __future__ import annotations
 
-import errno
 import json
 import logging
-import os
-import socket
 import sqlite3
 import threading
 import time
@@ -18,6 +15,8 @@ import traceback
 from collections import deque
 from contextlib import closing
 from pathlib import Path
+
+from ms_flow.core.oslock import Busy, own  # noqa: F401  Busy: re-exported for the engine package
 
 log = logging.getLogger(__name__)
 
@@ -47,41 +46,6 @@ CREATE TABLE chunks (
 """
 _JOB_COUNTERS = ("UPDATE jobs SET status = ?, total = ?, done = ?, failed = ?, error = ?, finished_at = ?, source = ?, "
                  "usage = ? WHERE n = ?")
-
-
-class Busy(RuntimeError):
-    """Another process owns the file."""
-
-
-def own(path):
-    """Take the operating system lock on `path` and keep it for as long as the returned
-    file stays open. The kernel frees it when the process dies, so no lock is ever orphaned.
-    """
-    handle = open(path, "a+")
-    try:
-        if os.name == "nt":  # ponytail: written from the documentation, never run on Windows
-            import msvcrt
-
-            handle.seek(4096)  # a byte past the text, so the owner's name stays readable
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as error:
-        if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK):
-            handle.close()  # a file system without locks (Lustre without flock, some NFS): not another owner
-            raise OSError(error.errno, f"{path} cannot be locked on this file system ({error.strerror}): "
-                                       "a journal needs one with locks, like the home or a local disk") from error
-        handle.seek(0)
-        owner = handle.read().strip() or "another process"
-        handle.close()
-        raise Busy(f"{path} is owned by {owner}") from None
-    handle.seek(0)
-    handle.truncate()
-    handle.write(f"pid {os.getpid()} on {socket.gethostname()}")  # for the message only
-    handle.flush()
-    return handle
 
 
 def _connect(path) -> sqlite3.Connection:

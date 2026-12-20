@@ -441,7 +441,7 @@ class ProjectStore:
 
     def publish_results(self, sink_key: str, pairs: Sequence, write) -> None:
         """Publish a batch and its per-chunk receipts in the same catalog transaction."""
-        from ms_flow.engine.engine import content_key
+        from ms_flow.core.keys import content_key
 
         results = {content_key(key).hex(): result for key, result in pairs}
         if not results:

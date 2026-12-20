@@ -655,7 +655,7 @@ def _seal_shipped(project_db, path: str | Path) -> None:
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile
-    from ms_flow.engine.journal import Busy, own
+    from ms_flow.core.oslock import Busy, own
     from ms_flow.strata_layout import for_project, resolve_path, store_path
 
     candidates = list({str(path), store_path(project_db, path)})
@@ -753,7 +753,7 @@ class ContainerWriter:
         from ms_flow.core.data import container
         from ms_flow.core.data.shard import SUFFIX
         from ms_flow.core.database.project_models import CatalogFile
-        from ms_flow.engine.journal import own
+        from ms_flow.core.oslock import own
         from ms_flow.strata_layout import for_project, resolve_path
 
         layout = for_project(self.db)
@@ -1192,7 +1192,7 @@ def merge(project_db, generation_id: int | None, role: str) -> int:
     from ms_flow.core.data import container
     from ms_flow.core.data.shard import SUFFIX
     from ms_flow.core.database.project_models import CatalogFile, RemoteLocation
-    from ms_flow.engine.journal import Busy, own
+    from ms_flow.core.oslock import Busy, own
     from ms_flow.strata_layout import for_project, resolve_path, store_path
 
     layout = for_project(project_db)

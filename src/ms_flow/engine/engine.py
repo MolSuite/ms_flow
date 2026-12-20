@@ -9,13 +9,11 @@ job, the callbacks on the delivery thread, the disk on the writer thread of each
 from __future__ import annotations
 
 import functools
-import hashlib
 import heapq
 import itertools
 import json
 import logging
 import os
-import pickle
 import platform
 import queue
 import reprlib
@@ -30,7 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .executors import DONE, ERROR, LOST
-from .journal import INTERRUPTED, RESUMABLE, Journal, own
+from ms_flow.core.keys import content_key
+from ms_flow.core.oslock import own
+
+from .journal import INTERRUPTED, RESUMABLE, Journal
 from .tokens import Tokens, memory_budget_mb, usable_cpus
 
 log = logging.getLogger(__name__)
@@ -104,40 +105,6 @@ def _called(job, payload) -> str:
         except Exception:  # a label that does not fit a payload must not hide the chunk, or stop the job
             pass
     return _brief.repr(payload)
-
-
-def content_key(payload) -> bytes:
-    """16 bytes that identify a chunk by what it carries, the same in every run.
-
-    Equal keys mean equal payloads. The reverse is not promised: a payload that is not data
-    (see `_canonical`) is keyed by its pickle, and one built another way (a set) gets another
-    key, so on resume it is repeated, never skipped.
-    """
-    try:
-        data = json.dumps(_canonical(payload), sort_keys=True, separators=(",", ":")).encode()
-    except Exception:  # not data, or a model that does not dump
-        try:
-            data = pickle.dumps(payload, protocol=4)
-        except Exception:
-            return uuid.uuid4().bytes  # nothing to recognise it by in another run
-    return hashlib.blake2b(data, digest_size=16).digest()
-
-
-def _canonical(value):
-    """`value` as JSON with its types told apart, or a `TypeError`: the same text in every
-    process, where a pickle is not (the order of a set of strings changes with each one)."""
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, str):  # File, Dir
-        return {"$" + type(value).__name__: str.__str__(value)}
-    if type(value) in (list, tuple):
-        items = [_canonical(item) for item in value]
-        return items if type(value) is list else {"$tuple": items}
-    if type(value) is dict and all(type(key) is str for key in value):
-        return {key: _canonical(item) for key, item in value.items()}
-    if hasattr(value, "model_dump"):
-        return {"$" + type(value).__qualname__: _canonical(value.model_dump(mode="json"))}
-    raise TypeError(type(value).__name__)
 
 
 @dataclass(frozen=True, slots=True)
