@@ -12,6 +12,7 @@ system lock, freed if the process dies), readers keep reading, and each edit cou
 from __future__ import annotations
 
 import os
+import shutil
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -144,6 +145,38 @@ def edit_library(path: Path | str, *, catalog: MasterDB | None = None):
         lock.close()
 
 
+def rename_library(library_id, name: str, *, catalog: MasterDB | None = None) -> None:
+    """A new name in the catalog; the folder stays where it is."""
+    if not name.strip():
+        raise ValueError("A library needs a name.")
+    with _catalog(catalog).get_session() as session:
+        row = session.get(Project, ProjectRepository._normalize_id(library_id))
+        if row is None or row.kind != "library":
+            raise ValueError("Library not found.")
+        row.name, row.updated_at = name.strip(), datetime.now()
+        session.add(row)
+        session.commit()
+
+
+def delete_library(library_id, *, delete_files: bool = True, catalog: MasterDB | None = None) -> None:
+    """Unregister the library and, with ``delete_files``, delete its folder (``Busy`` while it is edited).
+
+    Projects that copied from it keep their copy; references into it break.
+    """
+    repository = ProjectRepository(_catalog(catalog), kind="library")
+    row = repository.get_project_by_id(library_id)
+    if row.kind != "library":
+        raise ValueError("Library not found.")
+    folder = Path(row.path)
+    if delete_files and folder.is_dir():
+        lock = own(folder / "edit.lock")
+        try:
+            shutil.rmtree(folder)
+        finally:
+            lock.close()
+    repository.delete_projects([row.id])
+
+
 def library_info(path: Path | str) -> dict:
     """Type, revision and size on disk of the library at ``path``."""
     store = open_library(path)
@@ -157,5 +190,5 @@ def library_info(path: Path | str) -> dict:
     return info
 
 
-__all__ = ["LibrarySettings", "create_library", "edit_library", "library_configuration", "library_home",
-           "library_info", "list_libraries", "open_library"]
+__all__ = ["LibrarySettings", "create_library", "delete_library", "edit_library", "library_configuration", "library_home",
+           "library_info", "list_libraries", "open_library", "rename_library"]

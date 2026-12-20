@@ -76,3 +76,13 @@ def test_edit_mode_has_one_editor_and_counts_revisions(catalog):
 def test_home_follows_the_environment(catalog, tmp_path, monkeypatch):
     monkeypatch.setenv("MOLSUITE_LIBRARY_HOME", str(tmp_path / "shared"))
     assert library_home() == tmp_path / "shared"
+
+
+def test_rename_and_delete(catalog):
+    from pathlib import Path
+    from ms_flow.library import delete_library, rename_library
+    row = create_library("a", app_id="appA", type_id="appA.x", catalog=catalog)
+    rename_library(row.id, "b", catalog=catalog)
+    assert [r.name for r in list_libraries(catalog=catalog)] == ["b"]
+    delete_library(row.id, catalog=catalog)
+    assert list_libraries(catalog=catalog) == [] and not Path(row.path).exists()
