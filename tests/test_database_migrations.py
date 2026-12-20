@@ -97,3 +97,26 @@ def test_master_db_migration_preserves_rows_and_is_idempotent(tmp_path):
     assert version_row == (7,)
 
 
+
+
+def test_master_db_adds_library_columns_even_when_already_marked_v7(tmp_path):
+    # Another branch once claimed master v7 for its own column; the
+    # library columns must still appear on open.
+    db_path = tmp_path / "claimed_v7.db"
+    MasterDB(db_path).dispose()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("ALTER TABLE projects DROP COLUMN kind")
+        conn.execute("ALTER TABLE projects DROP COLUMN type_id")
+        conn.execute("ALTER TABLE projects ADD COLUMN app_data TEXT")
+        conn.commit()
+    finally:
+        conn.close()
+
+    MasterDB(db_path).dispose()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert {"kind", "type_id", "app_data"} <= _columns(conn, "projects")
+    finally:
+        conn.close()

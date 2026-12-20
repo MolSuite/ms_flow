@@ -159,10 +159,11 @@ class MasterDB(BaseSQLiteDB):
                         },
                     )
                 current_version = 6
-            if current_version < 7:
-                self._ensure_columns(conn, "projects", {"kind": "VARCHAR DEFAULT 'project'",
-                                                        "type_id": "VARCHAR DEFAULT ''"})
-                current_version = 7
+            # ponytail: ensured on every open, not behind "< 7": another branch
+            # once claimed master v7 for its own column and skipped these.
+            self._ensure_columns(conn, "projects", {"kind": "VARCHAR DEFAULT 'project'",
+                                                    "type_id": "VARCHAR DEFAULT ''"})
+            current_version = max(current_version, 7)
         return current_version
 
     def _setup_path_error_message(self) -> str:
