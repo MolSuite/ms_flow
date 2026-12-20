@@ -24,6 +24,7 @@ def test_create_registers_a_library_with_its_app_and_type(catalog, tmp_path):
     try:
         assert store.project_metadata("appA.layout") == "4"  # the app reads it as one of its projects
         assert store.project_metadata("ms_flow.library.type") == "appA.structures"
+        assert store.project_metadata("storage_mode") == "strata"
     finally:
         store.dispose()
     assert library_info(row.path) == {"type_id": "appA.structures", "revision": 0,

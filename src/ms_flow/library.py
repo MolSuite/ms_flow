@@ -81,7 +81,7 @@ def create_library(name: str, *, app_id: str, type_id: str, folder: Path | str |
     if folder.exists() and any(folder.iterdir()):
         raise ValueError(f"{folder} is not empty.")
     folder.mkdir(parents=True, exist_ok=True)
-    store = ProjectStore.open_at(ProjectStore.resolve_db_path(folder))
+    store = ProjectStore.open_at(ProjectStore.resolve_db_path(folder), storage_mode="strata")
     try:
         for app, layout in (layouts or {}).items():
             store.claim_layout(app, layout)
