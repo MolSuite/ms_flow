@@ -13,9 +13,10 @@ from ms_flow.core.database.master_models import Project
 class ProjectRepository:
     """Project repository over the Master DB."""
 
-    def __init__(self, master_db, app_id_filter: str | None = None):
+    def __init__(self, master_db, app_id_filter: str | None = None, kind: str = "project"):
         self.master_db = master_db
         self.app_id_filter = (app_id_filter or "").strip() or None
+        self.kind = kind  # lists show one kind: projects, or libraries
 
         self.sort_mode = "recent"
         self.filter_mode = "all"
@@ -48,7 +49,7 @@ class ProjectRepository:
         self.search_query = query.strip().lower()
 
     def _build_conditions(self):
-        conditions = []
+        conditions = [Project.kind == self.kind]
 
         if self.app_id_filter is not None:
             conditions.append(Project.app_id == self.app_id_filter)

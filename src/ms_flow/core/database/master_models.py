@@ -15,7 +15,9 @@ class Project(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     name: str
     path: str
-    app_id: str = ""
+    app_id: str = ""  # the app that made it; for a library, the apps it shows up in first
+    kind: str = "project"  # or "library": a Strata project other projects read from
+    type_id: str = ""  # of a library: what it holds, as its app names it (opaque to ms_flow)
     description: str = ""
     scope: str = "full"
     tags: str = ""

@@ -1,0 +1,161 @@
+"""Libraries: Strata projects that other projects read from.
+
+A library is a project folder like any other (``project.db`` + containers), registered in the
+MolSuite ``projects.db`` with ``kind="library"``. What it holds is the app's business: the app
+names the type (``type_id``, opaque here) and claims its own layout mark, so it reads a library
+with the same code as one of its projects. Every app sees every library; ``app_id`` (the app
+that made it) is the affinity an app filters by.
+
+Opened read-only by default. `edit_library` is the edit mode: one editor at a time (an operating
+system lock, freed if the process dies), readers keep reading, and each edit counts a revision.
+"""
+from __future__ import annotations
+
+import os
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+from sqlmodel import select
+
+from ms_flow.core.configuration import PydanticConfiguration
+from ms_flow.core.database import MasterDB
+from ms_flow.core.database.master_models import Project
+from ms_flow.core.database.project import ProjectStore
+from ms_flow.core.oslock import own
+from ms_flow.core.project.repository import ProjectRepository
+from ms_flow.core.settings.models import molsuite_home
+
+MARK, TYPE, REVISION = "ms_flow.library", "ms_flow.library.type", "ms_flow.library.revision"
+LAYOUT = "1"
+
+
+class LibrarySettings(BaseModel):
+    home: str = Field("", title="Library folder",
+                      description="Where new libraries are made. Empty: library/ in the MolSuite home.")
+
+
+def library_configuration() -> PydanticConfiguration:
+    """The library settings every app shares (MolSuite Toolbox edits them under Settings)."""
+    return PydanticConfiguration(
+        config_id="ms_library", display_name="Library", model_type=LibrarySettings,
+        global_path=molsuite_home() / "library.toml",
+        description="The libraries of data shared by MolSuite projects.",
+    )
+
+
+def library_home() -> Path:
+    """``$MOLSUITE_LIBRARY_HOME``, else the ``home`` setting, else ``<molsuite home>/library``."""
+    configured = os.environ.get("MOLSUITE_LIBRARY_HOME", "").strip() or library_configuration().get_value("home").strip()
+    return Path(configured).expanduser() if configured else molsuite_home() / "library"
+
+
+def _catalog(catalog: MasterDB | None) -> MasterDB:
+    if catalog is not None:
+        return catalog
+    from ms_flow.core.settings.manager import SettingsManager
+
+    return MasterDB(SettingsManager().settings.projects_db)
+
+
+def _set_meta(store: ProjectStore, values: dict[str, str]) -> None:
+    with store.publish(), store.engine.connect() as conn:
+        for key, value in values.items():
+            conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES (?, ?) "
+                                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
+def create_library(name: str, *, app_id: str, type_id: str, folder: Path | str | None = None,
+                   description: str = "", tags: list[str] | None = None,
+                   layouts: dict[str, str] | None = None, catalog: MasterDB | None = None) -> Project:
+    """Make an empty library and register it. ``layouts``: the app layout marks it carries
+    (``{"my_app": "3"}``), so the app opens it as one of its projects."""
+    if not (app_id := app_id.strip()) or not (type_id := type_id.strip()):
+        raise ValueError("A library needs the app that makes it and its type.")
+    folder = Path(folder or library_home() / name).expanduser().resolve()
+    repository = ProjectRepository(_catalog(catalog), kind="library")
+    repository.assert_unique_path(folder)
+    if folder.exists() and any(folder.iterdir()):
+        raise ValueError(f"{folder} is not empty.")
+    folder.mkdir(parents=True, exist_ok=True)
+    store = ProjectStore.open_at(ProjectStore.resolve_db_path(folder))
+    try:
+        for app, layout in (layouts or {}).items():
+            store.claim_layout(app, layout)
+        _set_meta(store, {MARK: LAYOUT, TYPE: type_id, REVISION: 0})
+    finally:
+        store.dispose()
+    project_id = uuid4()
+    repository.create_project_record(project_id, name, folder, description, app_id=app_id, tags=tags)
+    with repository.master_db.get_session() as session:
+        row = session.get(Project, project_id)
+        row.kind, row.type_id = "library", type_id
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return row
+
+
+def list_libraries(*, app_id: str | None = None, type_id: str | None = None,
+                   catalog: MasterDB | None = None) -> list[Project]:
+    """Registered libraries, newest first; ``app_id`` keeps the ones an app made."""
+    statement = select(Project).where(Project.kind == "library")
+    if app_id:
+        statement = statement.where(Project.app_id == app_id)
+    if type_id:
+        statement = statement.where(Project.type_id == type_id)
+    with _catalog(catalog).get_session() as session:
+        return list(session.exec(statement.order_by(Project.updated_at.desc())).all())
+
+
+def open_library(path: Path | str) -> ProjectStore:
+    """The library at ``path``, read-only: what an app reads or references library data with."""
+    store = ProjectStore.open_readonly(ProjectStore.resolve_db_path(path))
+    if store.project_metadata(MARK) != LAYOUT:
+        store.dispose()
+        raise ValueError(f"{path} is not a library of layout {LAYOUT!r}.")
+    return store
+
+
+@contextmanager
+def edit_library(path: Path | str, *, catalog: MasterDB | None = None):
+    """The library at ``path``, writable, for one editor (``Busy`` while another edits).
+
+    Readers keep reading the last committed state. Leaving without error counts a revision.
+    """
+    open_library(path).dispose()  # a library, or ValueError before anything is locked
+    folder = ProjectStore.resolve_db_path(path).parent
+    lock = own(folder / "edit.lock")
+    try:
+        store = ProjectStore.open_at(folder / "project.db")
+        try:
+            yield store
+            _set_meta(store, {REVISION: int(store.project_metadata(REVISION) or 0) + 1})
+        finally:
+            store.dispose()
+        repository = ProjectRepository(_catalog(catalog), kind="library")
+        try:
+            repository.touch_project(repository.get_project_by_path(folder).id)
+        except ValueError:  # not registered here (a library on a shared disk): nothing to touch
+            pass
+    finally:
+        lock.close()
+
+
+def library_info(path: Path | str) -> dict:
+    """Type, revision and size on disk of the library at ``path``."""
+    store = open_library(path)
+    try:
+        info = {"type_id": store.project_metadata(TYPE) or "",
+                "revision": int(store.project_metadata(REVISION) or 0)}
+    finally:
+        store.dispose()
+    folder = ProjectStore.resolve_db_path(path).parent
+    info["n_bytes"] = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    return info
+
+
+__all__ = ["LibrarySettings", "create_library", "edit_library", "library_configuration", "library_home",
+           "library_info", "list_libraries", "open_library"]

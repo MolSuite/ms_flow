@@ -48,7 +48,7 @@ def test_master_db_applies_versioned_migrations_and_records_version(tmp_path):
     assert {"tags", "favorite", "scope", "app_id"} <= project_columns
     assert "scheduler_reason" in index_columns
     assert {"schema_name", "version", "updated_at"} <= version_columns
-    assert version_row == (6,)
+    assert version_row == (7,)
 
 
 def test_master_db_migration_preserves_rows_and_is_idempotent(tmp_path):
@@ -94,6 +94,6 @@ def test_master_db_migration_preserves_rows_and_is_idempotent(tmp_path):
         conn.close()
 
     assert row == ("Legacy Project", "/tmp/legacy", "legacy row", "", 0, "full", "")
-    assert version_row == (6,)
+    assert version_row == (7,)
 
 
