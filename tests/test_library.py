@@ -87,3 +87,29 @@ def test_rename_and_delete(catalog):
     assert [r.name for r in list_libraries(catalog=catalog)] == ["b"]
     delete_library(row.id, catalog=catalog)
     assert list_libraries(catalog=catalog) == [] and not Path(row.path).exists()
+
+
+def test_a_project_hears_once_of_each_change_to_a_library_it_took_data_from(catalog, tmp_path):
+    from ms_flow.core.database.project import ProjectStore
+    from ms_flow.library import delete_library, library_changes, record_use, rename_library
+
+    row = create_library("hits", app_id="appA", type_id="appA.x", catalog=catalog)
+    project = ProjectStore.open_at(tmp_path / "p" / "project.db", storage_mode="strata")
+    try:
+        assert not record_use(project, tmp_path / "p")  # a project is not a library: nothing noted
+        assert record_use(project, row.path)
+        assert library_changes(project) == []
+        with edit_library(row.path, catalog=catalog):
+            pass
+        rename_library(row.id, "best hits", catalog=catalog)
+        change = {"path": row.path, "name": "best hits", "revision": 0, "now": 1}
+        assert library_changes(project, catalog=catalog) == [change]
+        assert library_changes(project, acknowledge=True, catalog=catalog) == [change]
+        assert library_changes(project, catalog=catalog) == []  # told once per change
+        record_use(project, row.path)  # taken again: the change is the one it has
+        delete_library(row.id, catalog=catalog)
+        assert library_changes(project, acknowledge=True, catalog=catalog) == [
+            {**change, "name": "hits", "revision": 1, "now": None}]
+        assert library_changes(project, catalog=catalog) == []
+    finally:
+        project.dispose()

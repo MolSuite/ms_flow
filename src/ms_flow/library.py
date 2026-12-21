@@ -11,6 +11,7 @@ system lock, freed if the process dies), readers keep reading, and each edit cou
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ from ms_flow.core.project.repository import ProjectRepository
 from ms_flow.core.settings.models import molsuite_home
 
 MARK, TYPE, REVISION = "ms_flow.library", "ms_flow.library.type", "ms_flow.library.revision"
+USES = "ms_flow.library.uses"  # in a project: the libraries it took data from, by folder
 LAYOUT = "1"
 
 
@@ -190,5 +192,59 @@ def library_info(path: Path | str) -> dict:
     return info
 
 
+def record_use(project: ProjectStore, library: Path | str) -> bool:
+    """Note in ``project`` that it took data from ``library``, at the library's revision now;
+    `library_changes` compares with it. False (nothing noted) when ``library`` is not a library."""
+    try:
+        source = open_library(library)
+    except (ValueError, OSError):
+        return False
+    try:
+        revision = int(source.project_metadata(REVISION) or 0)
+    finally:
+        source.dispose()
+    uses = _uses(project)
+    uses[os.path.abspath(ProjectStore.resolve_db_path(library).parent)] = {"revision": revision, "seen": revision}
+    _set_meta(project, {USES: json.dumps(uses)})
+    return True
+
+
+def library_changes(project: ProjectStore, *, acknowledge: bool = False, catalog: MasterDB | None = None) -> list[dict]:
+    """The libraries ``project`` took data from that changed since: ``path``, ``name`` (in the
+    catalog, else its folder's), the
+    ``revision`` it took and the one it has ``now`` (None: the library is gone). With
+    ``acknowledge`` a change is not listed again until the library changes once more."""
+    uses, out = _uses(project), []
+    for path, use in uses.items():
+        try:
+            store = open_library(path) if ProjectStore.resolve_db_path(path).is_file() else None
+        except (ValueError, OSError):
+            store = None
+        if store is None:
+            now = None
+        else:
+            try:
+                now = int(store.project_metadata(REVISION) or 0)
+            finally:
+                store.dispose()
+        if now != use["seen"]:
+            out.append({"path": path, "name": _name(path, catalog), "revision": use["revision"], "now": now})
+            use["seen"] = now
+    if acknowledge and out:
+        _set_meta(project, {USES: json.dumps(uses)})
+    return out
+
+
+def _name(folder: str, catalog: MasterDB | None) -> str:
+    try:
+        return ProjectRepository(_catalog(catalog), kind="library").get_project_by_path(folder).name
+    except ValueError:  # gone from the catalog, or never in this one
+        return Path(folder).name
+
+
+def _uses(project: ProjectStore) -> dict:
+    return json.loads(project.project_metadata(USES) or "{}")
+
+
 __all__ = ["LibrarySettings", "create_library", "delete_library", "edit_library", "library_configuration", "library_home",
-           "library_info", "list_libraries", "open_library", "rename_library"]
+           "library_changes", "library_info", "list_libraries", "open_library", "record_use", "rename_library"]
