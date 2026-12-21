@@ -33,6 +33,7 @@ from ms_flow.core.settings.models import molsuite_home
 MARK, TYPE, REVISION = "ms_flow.library", "ms_flow.library.type", "ms_flow.library.revision"
 USES = "ms_flow.library.uses"  # in a project: the libraries it took data from, by folder
 LOG = "ms_flow.library.log"  # one line per edit: revision, time and the editor's note
+CARD, CARD_FIELDS = "ms_flow.library.card", ("description", "license", "citation")
 LAYOUT = "1"
 
 
@@ -88,7 +89,8 @@ def create_library(name: str, *, app_id: str, type_id: str, folder: Path | str |
     try:
         for app, layout in (layouts or {}).items():
             store.claim_layout(app, layout)
-        _set_meta(store, {MARK: LAYOUT, TYPE: type_id, REVISION: 0})
+        _set_meta(store, {MARK: LAYOUT, TYPE: type_id, REVISION: 0,
+                          **({CARD: json.dumps({"description": description})} if description else {})})
     finally:
         store.dispose()
     project_id = uuid4()
@@ -124,11 +126,13 @@ def open_library(path: Path | str) -> ProjectStore:
 
 
 @contextmanager
-def edit_library(path: Path | str, *, catalog: MasterDB | None = None, note: dict | None = None):
+def edit_library(path: Path | str, *, catalog: MasterDB | None = None, note: dict | None = None,
+                 revision: bool = True):
     """The library at ``path``, writable, for one editor (``Busy`` while another edits).
 
     Readers keep reading the last committed state. Leaving without error counts a revision and
     adds a line to `library_log`: the revision, the time and ``note`` (the app's, JSON-able).
+    ``revision=False``: an edit of what describes the library, not of its data; nothing counted.
     """
     open_library(path).dispose()  # a library, or ValueError before anything is locked
     folder = ProjectStore.resolve_db_path(path).parent
@@ -137,11 +141,12 @@ def edit_library(path: Path | str, *, catalog: MasterDB | None = None, note: dic
         store = ProjectStore.open_at(folder / "project.db")
         try:
             yield store
-            revision = int(store.project_metadata(REVISION) or 0) + 1
-            # ponytail: the whole log rewritten per edit; a table if libraries see thousands of edits
-            log = json.loads(store.project_metadata(LOG) or "[]")
-            log.append({"revision": revision, "at": datetime.now(timezone.utc).isoformat(), **(note or {})})
-            _set_meta(store, {REVISION: revision, LOG: json.dumps(log)})
+            if revision:
+                number = int(store.project_metadata(REVISION) or 0) + 1
+                # ponytail: the whole log rewritten per edit; a table if libraries see thousands of edits
+                log = json.loads(store.project_metadata(LOG) or "[]")
+                log.append({"revision": number, "at": datetime.now(timezone.utc).isoformat(), **(note or {})})
+                _set_meta(store, {REVISION: number, LOG: json.dumps(log)})
         finally:
             store.dispose()
         repository = ProjectRepository(_catalog(catalog), kind="library")
@@ -196,6 +201,25 @@ def library_info(path: Path | str) -> dict:
     folder = ProjectStore.resolve_db_path(path).parent
     info["n_bytes"] = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
     return info
+
+
+def library_card(path: Path | str) -> dict[str, str]:
+    """What describes the library, kept in its folder so it travels with it: ``description``,
+    ``license`` and ``citation``."""
+    store = open_library(path)
+    try:
+        return {**dict.fromkeys(CARD_FIELDS, ""), **json.loads(store.project_metadata(CARD) or "{}")}
+    finally:
+        store.dispose()
+
+
+def set_library_card(path: Path | str, fields: dict[str, str], *, catalog: MasterDB | None = None) -> None:
+    """Write the card ``fields`` given (the others stay); no revision is counted."""
+    if unknown := set(fields) - set(CARD_FIELDS):
+        raise ValueError(f"unknown card fields: {', '.join(sorted(unknown))}")
+    card = {**library_card(path), **{k: str(v) for k, v in fields.items()}}
+    with edit_library(path, catalog=catalog, revision=False) as store:
+        _set_meta(store, {CARD: json.dumps(card)})
 
 
 def library_log(path: Path | str) -> list[dict]:
@@ -262,4 +286,5 @@ def _uses(project: ProjectStore) -> dict:
 
 
 __all__ = ["LibrarySettings", "create_library", "delete_library", "edit_library", "library_configuration", "library_home",
-           "library_changes", "library_info", "library_log", "list_libraries", "open_library", "record_use", "rename_library"]
+           "library_card", "library_changes", "library_info", "library_log", "list_libraries", "open_library", "record_use", "rename_library",
+           "set_library_card"]

@@ -131,3 +131,18 @@ def test_each_edit_leaves_its_note_in_the_library_log(catalog):
     assert {k: first[k] for k in ("revision", "action", "from", "n")} == {"revision": 1, "action": "export",
                                                                           "from": "project 1", "n": 3}
     assert first["at"].endswith("+00:00") and second["revision"] == 2 and "action" not in second
+
+
+def test_a_card_travels_in_the_library_and_writing_it_counts_no_revision(catalog):
+    from ms_flow.library import library_card, set_library_card
+
+    row = create_library("a", app_id="appA", type_id="appA.x", catalog=catalog)
+    assert library_card(row.path) == {"description": "", "license": "", "citation": ""}
+    set_library_card(row.path, {"license": "CC-BY-4.0", "citation": "Doe 2026"}, catalog=catalog)
+    set_library_card(row.path, {"description": "Kinase hits"}, catalog=catalog)  # fields not given stay
+    assert library_card(row.path) == {"description": "Kinase hits", "license": "CC-BY-4.0", "citation": "Doe 2026"}
+    assert library_info(row.path)["revision"] == 0
+    described = create_library("b", app_id="appA", type_id="appA.x", description="From the start", catalog=catalog)
+    assert library_card(described.path)["description"] == "From the start"
+    with pytest.raises(ValueError, match="unknown"):
+        set_library_card(row.path, {"stars": "5"}, catalog=catalog)
