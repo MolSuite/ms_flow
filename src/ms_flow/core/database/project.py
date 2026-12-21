@@ -6,6 +6,7 @@ from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import itertools
+import os
 import sqlite3
 import threading
 
@@ -86,6 +87,15 @@ def subquery_clause(spec: Any, *, null_safe: bool):
 
 class LayoutMismatch(ValueError):
     """The project already contains data written with a different layout."""
+
+
+def _readonly_uri(db_path: Path) -> str:
+    """A read-only SQLite URI for ``db_path``. On a read-only mount (an HPC share) SQLite cannot make
+    a WAL file's -shm there; with no pending WAL the file is whole, so it is read as immutable."""
+    # ponytail: immutable = a writer on another host is not seen while open; reopen to see it
+    wal = db_path.with_name(db_path.name + "-wal")
+    immutable = not os.access(db_path.parent, os.W_OK) and not wal.exists()
+    return f"{db_path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
 
 
 class ProjectStore:
@@ -173,8 +183,9 @@ class ProjectStore:
         store = cls(db_path)
         if not store.db_path.is_file():
             raise FileNotFoundError(store.db_path)
+        uri = _readonly_uri(store.db_path)
         engine = create_engine("sqlite://", creator=lambda: sqlite3.connect(
-            f"{store.db_path.as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=30.0))
+            uri, uri=True, check_same_thread=False, timeout=30.0))
         try:
             with engine.connect() as conn:
                 _check_project_schema(conn, store.db_path)
@@ -422,7 +433,7 @@ class ProjectStore:
                 self._close_stamp()
                 # Its own connection, never written through: `data_version` counts the others' commits.
                 kept = self._stamp = (self.db_path, next(_STAMP_SERIAL), sqlite3.connect(
-                    f"{self.db_path.as_uri()}?mode=ro", uri=True, check_same_thread=False))
+                    _readonly_uri(self.db_path), uri=True, check_same_thread=False))
             return kept[1], kept[2].execute("PRAGMA data_version").fetchone()[0]
 
     def _close_stamp(self):

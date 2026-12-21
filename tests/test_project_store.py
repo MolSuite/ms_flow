@@ -478,3 +478,32 @@ def test_change_stamp_moves_with_every_commit_of_anyone(tmp_path):
     assert store.change_stamp() not in seen  # a new connection counts from the start
     store.dispose()
     other.dispose()
+
+
+def test_open_readonly_reads_a_project_on_a_read_only_mount(tmp_path):
+    """An HPC share mounted read-only: SQLite cannot create a WAL project's -shm file there."""
+    import os
+    import stat
+
+    import pytest
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes through read-only permissions")
+    store = ProjectStore.open_at(tmp_path / "shared" / "project.db")
+    with store.publish(), store.engine.connect() as conn:
+        conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES ('note', 'kept')")
+    store.dispose()
+    folder = tmp_path / "shared"
+    assert not list(folder.glob("*-wal"))  # checkpointed on close
+    paths = [folder, *folder.iterdir()]
+    for path in paths:
+        path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    try:
+        reader = ProjectStore.open_readonly(folder / "project.db")
+        try:
+            assert reader.project_metadata("note") == "kept"
+        finally:
+            reader.dispose()
+    finally:
+        for path in paths:
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
