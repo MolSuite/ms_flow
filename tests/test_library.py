@@ -113,3 +113,21 @@ def test_a_project_hears_once_of_each_change_to_a_library_it_took_data_from(cata
         assert library_changes(project, catalog=catalog) == []
     finally:
         project.dispose()
+
+
+def test_each_edit_leaves_its_note_in_the_library_log(catalog):
+    from ms_flow.library import library_log
+
+    row = create_library("a", app_id="appA", type_id="appA.x", catalog=catalog)
+    assert library_log(row.path) == []
+    with edit_library(row.path, catalog=catalog, note={"action": "export", "from": "project 1", "n": 3}):
+        pass
+    with edit_library(row.path, catalog=catalog):  # no note: still a line, so revisions stay accounted
+        pass
+    with pytest.raises(RuntimeError):
+        with edit_library(row.path, catalog=catalog, note={"action": "failed"}):
+            raise RuntimeError("boom")  # a failed edit counts no revision and leaves no line
+    first, second = library_log(row.path)
+    assert {k: first[k] for k in ("revision", "action", "from", "n")} == {"revision": 1, "action": "export",
+                                                                          "from": "project 1", "n": 3}
+    assert first["at"].endswith("+00:00") and second["revision"] == 2 and "action" not in second

@@ -15,7 +15,7 @@ import json
 import os
 import shutil
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,6 +32,7 @@ from ms_flow.core.settings.models import molsuite_home
 
 MARK, TYPE, REVISION = "ms_flow.library", "ms_flow.library.type", "ms_flow.library.revision"
 USES = "ms_flow.library.uses"  # in a project: the libraries it took data from, by folder
+LOG = "ms_flow.library.log"  # one line per edit: revision, time and the editor's note
 LAYOUT = "1"
 
 
@@ -123,10 +124,11 @@ def open_library(path: Path | str) -> ProjectStore:
 
 
 @contextmanager
-def edit_library(path: Path | str, *, catalog: MasterDB | None = None):
+def edit_library(path: Path | str, *, catalog: MasterDB | None = None, note: dict | None = None):
     """The library at ``path``, writable, for one editor (``Busy`` while another edits).
 
-    Readers keep reading the last committed state. Leaving without error counts a revision.
+    Readers keep reading the last committed state. Leaving without error counts a revision and
+    adds a line to `library_log`: the revision, the time and ``note`` (the app's, JSON-able).
     """
     open_library(path).dispose()  # a library, or ValueError before anything is locked
     folder = ProjectStore.resolve_db_path(path).parent
@@ -135,7 +137,11 @@ def edit_library(path: Path | str, *, catalog: MasterDB | None = None):
         store = ProjectStore.open_at(folder / "project.db")
         try:
             yield store
-            _set_meta(store, {REVISION: int(store.project_metadata(REVISION) or 0) + 1})
+            revision = int(store.project_metadata(REVISION) or 0) + 1
+            # ponytail: the whole log rewritten per edit; a table if libraries see thousands of edits
+            log = json.loads(store.project_metadata(LOG) or "[]")
+            log.append({"revision": revision, "at": datetime.now(timezone.utc).isoformat(), **(note or {})})
+            _set_meta(store, {REVISION: revision, LOG: json.dumps(log)})
         finally:
             store.dispose()
         repository = ProjectRepository(_catalog(catalog), kind="library")
@@ -190,6 +196,15 @@ def library_info(path: Path | str) -> dict:
     folder = ProjectStore.resolve_db_path(path).parent
     info["n_bytes"] = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
     return info
+
+
+def library_log(path: Path | str) -> list[dict]:
+    """The library's edits, oldest first: ``revision``, ``at`` (UTC, ISO) and each edit's note."""
+    store = open_library(path)
+    try:
+        return json.loads(store.project_metadata(LOG) or "[]")
+    finally:
+        store.dispose()
 
 
 def record_use(project: ProjectStore, library: Path | str) -> bool:
@@ -247,4 +262,4 @@ def _uses(project: ProjectStore) -> dict:
 
 
 __all__ = ["LibrarySettings", "create_library", "delete_library", "edit_library", "library_configuration", "library_home",
-           "library_changes", "library_info", "list_libraries", "open_library", "record_use", "rename_library"]
+           "library_changes", "library_info", "library_log", "list_libraries", "open_library", "record_use", "rename_library"]
