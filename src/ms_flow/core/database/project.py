@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import NoSuchTableError
 from sqlmodel import Session, SQLModel, func, select as sql_select
 
-from ms_flow.core.database.base import BaseSQLiteDB, ProjectTablesDB
+from ms_flow.core.database.base import ProjectTablesDB
 from ms_flow.core.database.project_records import (
     ProjectBulkInsertRequest,
     ProjectBulkInsertResult,
@@ -283,12 +283,6 @@ class ProjectStore:
 
     def insert_graph(self, request: ProjectGraphInsertRequest) -> ProjectGraphInsertResult:
         return self._ops.insert_graph(request)
-
-    def has_commit_receipt(self, commit_key: ProjectCommitKey) -> bool:
-        return self._ops.has_commit_receipt(commit_key)
-
-    def record_commit_receipt(self, receipt: ProjectCommitReceipt) -> None:
-        self._ops.record_commit_receipt(receipt)
 
     def record_commit_receipts(self, receipts: Sequence[ProjectCommitReceipt]) -> None:
         rows = [

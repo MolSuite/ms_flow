@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
-from ms_flow.core.data import DbInputSpec
 from ms_flow.core.database import ProjectReadQuery, resolve_project_store
 from ms_flow.core.database.sqlite_utils import (
     compile_select,
@@ -15,7 +14,7 @@ from ms_flow.core.database.sqlite_utils import (
 
 @dataclass(frozen=True)
 class QuerySpec:
-    """Declarative query specification for project paths and DB transport."""
+    """A query of the project's tables: said where it is made, run where it is read."""
 
     table: str = ""
     fields: tuple[str, ...] = ()
@@ -25,10 +24,7 @@ class QuerySpec:
     offset: int = 0
     query: str = ""
     params: tuple[Any, ...] = ()
-    db_role: str = "project"
-    db_path: str = ""
-    schema: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)  # the application's own: nothing here reads it
 
     def __post_init__(self):
         raw_query = str(self.query or "").strip()
@@ -46,9 +42,6 @@ class QuerySpec:
         object.__setattr__(self, "order", normalize_order(self.order))
         object.__setattr__(self, "filters", dict(self.filters or {}))
         object.__setattr__(self, "params", tuple(self.params or ()))
-        object.__setattr__(self, "db_role", str(self.db_role or "project").strip().lower() or "project")
-        object.__setattr__(self, "db_path", str(self.db_path or ""))
-        object.__setattr__(self, "schema", str(self.schema or ""))
         object.__setattr__(self, "meta", dict(self.meta or {}))
         object.__setattr__(self, "limit", None if self.limit is None else max(0, int(self.limit)))
         object.__setattr__(self, "offset", max(0, int(self.offset or 0)))
@@ -64,51 +57,6 @@ class QuerySpec:
             query=self.query,
             params=self.params,
         )
-
-    def to_input_spec(self) -> DbInputSpec:
-        sql, params = self.compile()
-        return DbInputSpec(
-            query=sql,
-            params=params,
-            db_role=self.db_role,
-            db_path=self.db_path,
-            schema=self.schema,
-            meta=self.meta,
-        )
-
-
-def db_input_for(
-    table: str | QuerySpec = "",
-    *,
-    fields: Sequence[str] | None = None,
-    filters: Mapping[str, Any] | None = None,
-    order: Sequence[str] | None = None,
-    limit: int | None = None,
-    offset: int = 0,
-    query: str = "",
-    params: Iterable[Any] = (),
-    db_role: str = "project",
-    db_path: str | Path = "",
-    schema: str = "",
-    meta: Optional[dict[str, Any]] = None,
-) -> DbInputSpec:
-    if isinstance(table, QuerySpec):
-        return table.to_input_spec()
-    spec = QuerySpec(
-        table=str(table or ""),
-        fields=tuple(fields or ()),
-        filters=dict(filters or {}),
-        order=tuple(order or ()),
-        limit=limit,
-        offset=offset,
-        query=query,
-        params=tuple(params or ()),
-        db_role=db_role,
-        db_path=str(db_path or ""),
-        schema=schema,
-        meta=dict(meta or {}),
-    )
-    return spec.to_input_spec()
 
 
 def _as_project_read_query(spec: QuerySpec, *, batch_size: int | None = None) -> ProjectReadQuery:
@@ -367,4 +315,4 @@ def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] 
     return all_of(parts) if parts else None
 
 
-__all__ = ["QuerySpec", "Rows", "db_input_for", "filters_expr", "db_arrow", "db_count", "db_pages", "db_rows", "db_stream"]
+__all__ = ["QuerySpec", "Rows", "filters_expr", "db_arrow", "db_count", "db_pages", "db_rows", "db_stream"]

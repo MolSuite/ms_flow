@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import JSON
@@ -8,16 +7,6 @@ from sqlmodel import Field, SQLModel
 
 from ms_flow.core.database import ProjectStore
 from ms_flow.core.database.project_records import ProjectCommitKey, ProjectGraphInsertRequest
-
-
-def test_database_layer_does_not_import_data_backends():
-    database_dir = Path(__file__).resolve().parents[1] / "src" / "ms_flow" / "core" / "database"
-    offenders = [
-        path.relative_to(database_dir)
-        for path in database_dir.rglob("*.py")
-        if "core.data.backends" in path.read_text(encoding="utf-8")
-    ]
-    assert offenders == []
 
 
 def test_project_store_is_public_api_not_backend_subclass():

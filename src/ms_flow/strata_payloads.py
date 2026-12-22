@@ -38,7 +38,7 @@ from ms_flow.payloads import (
     PayloadGroup,
     _STRATA_KEY as KEY,
 )
-from ms_flow.strata_layout import _allocate_with_collection, ensure_collection_conn, store_path
+from ms_flow.strata_layout import _allocate_with_collection, ensure_collection_conn
 
 _MAX_OPEN_FDS = 64
 _COMPACT_CHUNK = 512

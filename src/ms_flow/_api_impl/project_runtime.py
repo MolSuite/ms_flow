@@ -7,7 +7,7 @@ from uuid import UUID
 
 from ms_flow.core.database import ProjectStore
 from ms_flow.core.database.master_models import Project
-from ms_flow.core.project import ActiveProjectRuntime, ProjectDataContext, ProjectRuntimeState
+from ms_flow.core.project import ActiveProjectRuntime, ProjectRuntimeState
 from ms_flow.core.project.context import ProjectContext
 from ms_flow.core.project.resources import ProjectResource
 from ms_flow.core.project.manager import SettingsProfile
@@ -66,9 +66,6 @@ class WorkspaceProjectRuntimeMixin:
             if normalized and normalized not in names:
                 names.append(normalized)
         return names
-
-    def _resolve_project_db_path(self, project_path: Path) -> Path:
-        return Path(project_path).expanduser().resolve() / "project.db"
 
     def _shutdown_runtime_stack(self):
         if self._warming is not None:  # a process started ahead is closed below, not left behind
@@ -271,16 +268,6 @@ class WorkspaceProjectRuntimeMixin:
 
     def get_project_logger(self, name: str = "core"):
         return self.logging_manager.get_project_logger(name)
-
-    def get_entity_loader_context(self) -> ProjectDataContext:
-        return self.advanced.entity_loader_context()
-
-    def get_project_data_context(self) -> ProjectDataContext:
-        return self.advanced.project_data_context()
-
-    def refresh_master_db(self):
-        self.master_db.reconnect()
-        self.app_logger.debug("Master DB reconnected")
 
     def close_project(self, cancel_running_tasks: bool = True):
         """Close the active project. Its jobs that have not ended are interrupted, not lost:

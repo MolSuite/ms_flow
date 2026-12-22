@@ -1,8 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from ms_flow.core.data import DataBridge, DataContext
-from ms_flow.query import QuerySpec, db_input_for, db_rows, db_stream
+from ms_flow.query import QuerySpec, db_rows, db_stream
 from ms_flow.main import Workspace
 
 
@@ -28,20 +27,6 @@ def test_query_spec_compiles_filters_order_and_limit():
         "ORDER BY score DESC, id ASC LIMIT ? OFFSET ?"
     )
     assert params == (2.5, "%Item%", 10, 5)
-
-
-def test_db_input_for_builds_query_driven_db_input_spec():
-    spec = db_input_for(
-        "specimens",
-        fields=("id", "name"),
-        filters={"id__in": [1, 2]},
-        order=("id",),
-        limit=2,
-    )
-
-    assert spec.query == "SELECT id, name FROM specimens WHERE id IN (?, ?) ORDER BY id ASC LIMIT ?"
-    assert spec.params == (1, 2, 2)
-    assert spec.db_role == "project"
 
 
 def test_project_rows_and_stream_use_active_project_without_sqlmodel(tmp_path, monkeypatch):
@@ -93,17 +78,5 @@ def test_project_rows_and_stream_use_active_project_without_sqlmodel(tmp_path, m
             )
         )
         assert streamed == [{"id": 1, "name": "MolA"}, {"id": 2, "name": "MolB"}]
-
-        bridge = DataBridge()
-        materialized = bridge.resolve_input(
-            db_input_for(
-                "specimens",
-                fields=("id", "name"),
-                filters={"id": 2},
-                limit=1,
-            ),
-            DataContext(project_db_path=ms.project_db.db_path),
-        )
-        assert materialized == [{"id": 2, "name": "MolB"}]
     finally:
         ms.shutdown()

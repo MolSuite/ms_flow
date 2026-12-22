@@ -1,6 +1,5 @@
 """M12a: small containers of a role merged into few, their live shards copied as bytes; a container
 whose shard ids something names is left as it is; a kill leaves one readable copy."""
-import json
 import os
 import subprocess
 import sys

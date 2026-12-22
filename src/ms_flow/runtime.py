@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 from uuid import UUID
 
 from ms_flow.core.project.catalog import AppProjectCatalog

@@ -12,8 +12,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from ms_flow.core.data.idset import IdSet
 
 KIND = "exclusion"
 ACTIVE, INACTIVE = "active", "inactive"

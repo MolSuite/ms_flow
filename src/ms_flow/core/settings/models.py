@@ -273,10 +273,6 @@ class Settings(BaseModel):
 
         return molsuite_home() / "config.toml"
 
-    def ensure_dirs(self) -> None:
-        if self._config_path:
-            self._config_path.parent.mkdir(parents=True, exist_ok=True)
-
     def save(self, path: Optional[Path] = None, local: bool = False) -> None:
         if path is None:
             if local:

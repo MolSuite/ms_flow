@@ -7,7 +7,6 @@ from ms_flow.core.apps import AppManifest, AppRegistry
 from ms_flow.core.app_settings import AppSettingSpec
 from ms_flow.core.configuration import ConfigurationEntry, PydanticConfiguration
 from ms_flow.artifacts import ArtifactRegistry
-from ms_flow.core.data import FileArtifact, FileInputSpec, ProjectOutputDirSpec
 from ms_flow.engine import JobSnapshot, job, report, task
 from ms_flow.main import Workspace
 from ms_flow.core.project.catalog import (
@@ -30,11 +29,8 @@ from ms_flow.core.database import (
 from ms_flow.core.database.project_models import CollectionVersion, StrataCollection, StrataContainer
 from ms_flow.specs import (
     inline_items,
-    project_file,
-    project_file_out,
     project_query,
     project_table,
-    project_table_out,
 )
 
 _STRATA_EXPORTS = {
@@ -64,8 +60,6 @@ __all__ = [
     "ArtifactRegistry",
     "CollectionVersion",
     "ConfigurationEntry",
-    "FileArtifact",
-    "FileInputSpec",
     "IdSet",
     "JobSnapshot",
     "LayoutMismatch",
@@ -73,7 +67,6 @@ __all__ = [
     "ProjectCatalogBackend",
     "ProjectCatalogEditor",
     "ProjectLauncher",
-    "ProjectOutputDirSpec",
     "ProjectResource",
     "ProjectResourceContract",
     "ProjectResourceSpec",
@@ -97,11 +90,8 @@ __all__ = [
     "is_entity_id",
     "job",
     "pack_entity_id",
-    "project_file",
-    "project_file_out",
     "project_query",
     "project_table",
-    "project_table_out",
     "read_entity_set",
     "read_entity_set_bits",
     "register_lazy_tables",

@@ -20,14 +20,12 @@ def test_table_sink_helper_builds_project_db_output_spec():
 
     assert sink.table == "results"
     assert sink.columns == ("guest_id", "score")
-    assert sink.db_role == "project"
 
 
 def test_file_sink_helper_builds_project_json_output_spec():
     sink = file_sink("results.json")
 
     assert sink.path == "results.json"
-    assert sink.root == "project"
     assert sink.fmt == "json"
 
 
@@ -52,7 +50,6 @@ GRAPH = graph_sink(
 
 
 def test_graph_sink_helper_builds_project_graph_output_spec():
-    assert GRAPH.db_role == "project"
     assert GRAPH.mode == "graph"
     assert GRAPH.meta["graph"]["nodes"][0]["name"] == "specimens"
     assert GRAPH.meta["graph"]["relations"][0]["fk_field"] == "specimen_id"

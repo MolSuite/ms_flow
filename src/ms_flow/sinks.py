@@ -5,7 +5,7 @@ from typing import Any, Iterable, Mapping, Optional
 
 from sqlmodel import SQLModel
 
-from ms_flow.core.data import DbOutputSpec, FileOutputSpec
+from ms_flow.core.data.contracts import DbOutputSpec, FileOutputSpec
 
 
 def _model_table_name(model: type[SQLModel]) -> str:
@@ -93,9 +93,6 @@ def table_sink(
     write_mode: str = "bulk",
     conflict_keys: Iterable[str] = (),
     validate_model: bool = False,
-    db_role: str = "project",
-    db_path: str | Path = "",
-    schema: str = "",
     meta: Optional[dict[str, Any]] = None,
 ) -> DbOutputSpec:
     """Simple helper to persist results into a SQLite table.
@@ -123,9 +120,6 @@ def table_sink(
         write_mode=str(write_mode or "bulk"),
         conflict_keys=tuple(str(key) for key in conflict_keys),
         validate_model=bool(validate_model),
-        db_role=str(db_role or "project"),
-        db_path=str(db_path or ""),
-        schema=str(schema or ""),
         meta=dict(meta or {}),
     )
 
@@ -134,9 +128,6 @@ def graph_sink(
     *,
     nodes: Iterable[Mapping[str, Any]],
     relations: Iterable[Mapping[str, Any]] = (),
-    db_role: str = "project",
-    db_path: str | Path = "",
-    schema: str = "",
     meta: Optional[dict[str, Any]] = None,
 ) -> DbOutputSpec:
     """Helper to persist a multi-table relational graph into SQLite."""
@@ -149,10 +140,7 @@ def graph_sink(
         table="",
         columns=(),
         write_mode="bulk",
-        db_role=str(db_role or "project"),
-        db_path=str(db_path or ""),
         mode="graph",
-        schema=str(schema or ""),
         meta=resolved_meta,
     )
 
@@ -160,14 +148,11 @@ def graph_sink(
 def file_sink(
     path: str | Path,
     *,
-    root: str = "project",
     fmt: str = "json",
     encoding: str = "utf-8",
     ensure_parent: bool = True,
     append: bool = False,
     per_batch: bool = False,
-    schema: str = "",
-    meta: Optional[dict[str, Any]] = None,
 ) -> FileOutputSpec:
     """Simple helper to persist results to a file. A relative `path` is under the project.
 
@@ -181,14 +166,11 @@ def file_sink(
     """
     return FileOutputSpec(
         path=str(path),
-        root=str(root or "project"),
         fmt=str(fmt or "json"),
         encoding=str(encoding or "utf-8"),
         ensure_parent=bool(ensure_parent),
         append=bool(append),
         per_batch=bool(per_batch),
-        schema=str(schema or ""),
-        meta=dict(meta or {}),
     )
 
 

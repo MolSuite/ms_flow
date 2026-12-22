@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -16,7 +15,6 @@ from ms_flow.core.database.master_models import (
     ProjectJobIndex,
 )
 from ms_flow.core.database.project_models import (
-    MS_PROJECT_TABLE_NAMES,
     OPTIONAL_PROJECT_TABLE_NAMES,
     PAYLOAD_TABLES,
     STRATA_CATALOG_TABLES,
@@ -56,32 +54,6 @@ def create_sqlite_engine(db_path: Path):
             cursor.close()
 
     return normalized, engine
-
-
-_ENGINE_CACHE: dict[str, Any] = {}
-_ENGINE_CACHE_LOCK = threading.Lock()
-
-
-def get_sqlite_engine(db_path: Path):
-    """Engine shared per path, with the pragmas of `create_sqlite_engine`.
-
-    For consumers without their own lifecycle (data backends). `BaseSQLiteDB`
-    objects still create and dispose of their own via `create_sqlite_engine`.
-    """
-    key = str(Path(db_path).expanduser().resolve())
-    with _ENGINE_CACHE_LOCK:
-        engine = _ENGINE_CACHE.get(key)
-        if engine is None:
-            _, engine = create_sqlite_engine(Path(key))
-            _ENGINE_CACHE[key] = engine
-        return engine
-
-
-def dispose_cached_engines() -> None:
-    with _ENGINE_CACHE_LOCK:
-        for engine in _ENGINE_CACHE.values():
-            engine.dispose()
-        _ENGINE_CACHE.clear()
 
 
 def create_session_factory(engine):

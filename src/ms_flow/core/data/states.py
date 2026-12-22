@@ -227,12 +227,6 @@ def _table(project_db, kind: str, key: str):
     return _disk(_file(project_db, kind, key))[0]
 
 
-def _strings(values):
-    import pyarrow as pa
-
-    return pa.array(list(values), pa.string())
-
-
 def _put(path: Path, table) -> None:
     """Fsynced and renamed into place: after the commit of what it says is done."""
     import pyarrow.parquet as pq

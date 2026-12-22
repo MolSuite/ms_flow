@@ -1610,14 +1610,9 @@ def progress(project_db, generation_id: int, role: str) -> dict[str, Any]:
                    records_total=records_total)
 
 
-def has_files(project_db, spec: QuerySpec | None = None) -> bool:
-    """Is there any file at all (being written or ready) in the active generation."""
-    return next(files(project_db, spec, page_size=1), None) is not None
-
-
 __all__ = [
     "ContainerWriter", "FIELDS", "GROUP_BITS", "LIVE", "MAX_BYTES", "MAX_SHARDS", "PENDING", "READABLE", "READY", "SEALED", "SOURCE", "StaleIndex", "TABLE", "TRASH", "WRITING", "activate_generation", "activate_version", "appender", "active_generation_id", "active_version_id", "add_file", "add_remote", "adopt", "ensure_collection", "get_collection", "list_collections",
-    "count", "create_generation", "create_version", "derived", "file_row", "files", "finish_file", "get_shard", "has_files",
+    "count", "create_generation", "create_version", "derived", "file_row", "files", "finish_file", "get_shard",
     "merge", "or_container_role_mask", "referenced_shards",
     "progress", "recount", "record_count", "refresh_active", "remove", "seal", "roles", "shard_id", "shard_spec", "shards", "split_shard_id", "sweep",
     "underived",

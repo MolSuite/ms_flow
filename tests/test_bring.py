@@ -1,7 +1,5 @@
 """M11: containers made on another host, brought here as far as their index there goes, and the
 copies there cleaned up only where a verified copy is here. Against this machine's `none` queue."""
-import os
-import shutil
 import sys
 from pathlib import Path
 

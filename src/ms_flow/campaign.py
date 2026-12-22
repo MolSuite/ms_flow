@@ -653,7 +653,6 @@ class Campaign:
 
     def _glance(self) -> tuple[dict, bool]:
         """Its progress there, and whether its job is in the queue: nothing it made."""
-        queue = self.remote.queue
         out = self._run(f"cd {self.remote.workdir}/{self.dir} 2>/dev/null || exit 0; id=$(cat queue.id 2>/dev/null); "
                         f"{self._alive_why()}; echo {_TOLD}; cat progress.json 2>/dev/null; :", timeout=self.remote.poll_timeout)
         head, _, told = out.partition(f"{_TOLD}\n".encode())

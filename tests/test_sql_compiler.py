@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from ms_flow.core.data import DataBridge, DataContext, DbInputSpec
-from ms_flow.core.database.base import get_sqlite_engine
+from ms_flow.core.database.base import create_sqlite_engine
 from ms_flow.query import QuerySpec
 
 
@@ -35,7 +34,7 @@ def test_subquery_operator_compiles_without_materializing_ids():
 
 def test_not_in_subquery_is_null_safe(tmp_path):
     """A NULL in the subquery must not empty the result (`NOT IN` semantics)."""
-    engine = get_sqlite_engine(tmp_path / "nulls.db")
+    _, engine = create_sqlite_engine(tmp_path / "nulls.db")
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE specimen (id INTEGER PRIMARY KEY, kind TEXT)")
         conn.exec_driver_sql("INSERT INTO specimen VALUES (1, 'guest'), (2, 'guest')")
@@ -49,9 +48,9 @@ def test_not_in_subquery_is_null_safe(tmp_path):
         assert [row[0] for row in conn.exec_driver_sql(sql, params)] == [2]
 
 
-def test_backend_and_project_store_share_the_same_pragmas(tmp_path):
+def test_every_connection_has_the_pragmas(tmp_path):
     db_path = tmp_path / "sample.db"
-    engine = get_sqlite_engine(db_path)
+    _, engine = create_sqlite_engine(db_path)
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE specimens (id INTEGER PRIMARY KEY, name TEXT)")
         conn.exec_driver_sql("INSERT INTO specimens (id, name) VALUES (1, 'MolA'), (2, 'MolB')")
@@ -61,15 +60,6 @@ def test_backend_and_project_store_share_the_same_pragmas(tmp_path):
         for conn in (first, second):
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
             assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 120000
-
-    assert get_sqlite_engine(db_path) is engine
-
-    rows = DataBridge().resolve_input(
-        DbInputSpec(table="specimens", columns=("id", "name"), where={"id__gt": 1},
-                    db_role="custom", db_path=str(db_path)),
-        DataContext(project_dir=tmp_path),
-    )
-    assert rows == [{"id": 2, "name": "MolB"}]
 
 
 def test_model_filters_accept_subquery_specs(tmp_path):

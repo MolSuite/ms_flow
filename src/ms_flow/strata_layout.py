@@ -173,19 +173,6 @@ def _allocate_with_collection(
     return collection_id, folder / f"{(n - 1) // _BUCKET_SIZE:04d}" / f"c{n:06d}{suffix}"
 
 
-def _allocate_path(
-    conn,
-    project_base: Path,
-    folder: Path,
-    suffix: str = ".arrows",
-    *,
-    role: str | None = None,
-    domain: str = "dataset",
-) -> Path:
-    _cid, path = _allocate_with_collection(conn, project_base, folder, suffix, role=role, domain=domain)
-    return path
-
-
 class Layout:
     def __init__(self, project: Path, directory: str, version: int, series: dict[str, str]):
         self.project = Path(project).expanduser().resolve()

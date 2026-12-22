@@ -11,12 +11,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session
 
 from ms_flow.core.data.contracts import DataContractError, DbOutputSpec
-from ms_flow.core.database.base import BaseSQLiteDB, ProjectTablesDB
+from ms_flow.core.database.base import ProjectTablesDB
 from ms_flow.core.database.project_records import (
     ProjectBulkInsertRequest,
     ProjectBulkInsertResult,
-    ProjectCommitKey,
-    ProjectCommitReceipt,
     ProjectGraphInsertRequest,
     ProjectGraphInsertResult,
     ProjectReadQuery,
@@ -40,40 +38,6 @@ class SessionProvider(Protocol):
 
 def _normalize_identifier(value: str, *, label: str) -> str:
     return normalize_identifier(value, label=label)
-
-
-def resolve_project_store_ops(source: Any) -> "_ProjectStoreSqliteOps":
-    def _ops_from_candidate(candidate: Any) -> "_ProjectStoreSqliteOps | None":
-        if candidate is None:
-            return None
-        if isinstance(candidate, _ProjectStoreSqliteOps):
-            return candidate
-        ops = getattr(candidate, "_ops", None)
-        if isinstance(ops, _ProjectStoreSqliteOps):
-            return ops
-        project_store = getattr(candidate, "project_store", None)
-        if project_store is not None and project_store is not candidate:
-            ops = _ops_from_candidate(project_store)
-            if ops is not None:
-                return ops
-        project_db = getattr(candidate, "project_db", None)
-        if project_db is not None and project_db is not candidate:
-            ops = _ops_from_candidate(project_db)
-            if ops is not None:
-                return ops
-        workspace = getattr(candidate, "workspace", None)
-        if workspace is not None and workspace is not candidate:
-            ops = _ops_from_candidate(workspace)
-            if ops is not None:
-                return ops
-        return None
-
-    ops = _ops_from_candidate(source)
-    if ops is None:
-        raise ValueError(
-            "Could not resolve project store SQLite operations from source. Use Workspace, ProjectDataContext or ProjectStore."
-        )
-    return ops
 
 
 class _StandaloneProjectSQLiteDB(ProjectTablesDB):
@@ -154,9 +118,6 @@ class _ProjectStoreSqliteOps:
         if raw_path is None:
             return None
         return Path(raw_path).expanduser().resolve()
-
-    def is_connected(self) -> bool:
-        return getattr(self._db, "engine", None) is not None and self.db_path is not None
 
     def get_session(self) -> Session:
         return self._db.get_session()
@@ -752,7 +713,6 @@ class _ProjectStoreSqliteOps:
         # flat table writes should use bulk_insert_rows for maximum throughput.
         spec = DbOutputSpec(
             table="",
-            db_role="project",
             mode="graph",
             meta=dict(request.graph_meta),
         )
@@ -974,61 +934,3 @@ class _ProjectStoreSqliteOps:
             deduplicated=bool(result.get("deduplicated", False)),
             metadata=dict(result),
         )
-
-    def has_commit_receipt(self, commit_key: ProjectCommitKey) -> bool:
-        with self.get_session() as session:
-            conn = session.connection()
-            conn.exec_driver_sql(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key TEXT NOT NULL,
-                    commit_key TEXT NOT NULL,
-                    table_name TEXT NOT NULL,
-                    row_count INTEGER NOT NULL DEFAULT 0,
-                    committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (sink_key, commit_key)
-                )
-                """
-            )
-            row = conn.exec_driver_sql(
-                f"""
-                SELECT 1
-                FROM {self._OUTPUT_COMMIT_TABLE}
-                WHERE sink_key = ? AND commit_key = ?
-                """,
-                (commit_key.sink_key, commit_key.commit_key),
-            ).first()
-            return row is not None
-
-    def record_commit_receipt(self, receipt: ProjectCommitReceipt) -> None:
-        with self.get_session() as session:
-            conn = session.connection()
-            conn.exec_driver_sql(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key TEXT NOT NULL,
-                    commit_key TEXT NOT NULL,
-                    table_name TEXT NOT NULL,
-                    row_count INTEGER NOT NULL DEFAULT 0,
-                    committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (sink_key, commit_key)
-                )
-                """
-            )
-            conn.exec_driver_sql(
-                f"""
-                INSERT OR IGNORE INTO {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key,
-                    commit_key,
-                    table_name,
-                    row_count
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (
-                    receipt.sink_key,
-                    receipt.commit_key,
-                    receipt.target_name,
-                    int(receipt.row_count),
-                ),
-            )
-            session.commit()

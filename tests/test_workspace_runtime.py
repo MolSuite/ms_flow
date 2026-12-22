@@ -132,32 +132,6 @@ def test_switch_project_executes_registered_project_cancellers(tmp_path, monkeyp
         ms.shutdown()
 
 
-def test_entity_loader_context_exposes_project_db(tmp_path, monkeypatch):
-    _patch_fake_home(monkeypatch, tmp_path)
-    project_dir = tmp_path / "project_loader_ctx"
-
-    ms = Workspace(app_id="testruntime")
-    try:
-        ms.create_or_open_project(
-            name="project_loader_ctx",
-            folder=project_dir,
-            description="loader ctx test",
-            scope="coupling",
-            activate=True,
-        )
-        loader_ctx = ms.get_entity_loader_context()
-        assert loader_ctx.workspace is ms
-        assert loader_ctx.active_context is ms.active_context
-        assert loader_ctx.project_db is ms.project_db
-        assert loader_ctx.project_store is ms.project_store
-        assert ms.advanced.project_data_context().project_db is ms.project_db
-        assert ms.advanced.project_data_context().project_store is ms.project_store
-        assert ms.advanced.project_store is ms.project_store
-        assert ms.get_project_store() is ms.project_store
-    finally:
-        ms.shutdown()
-
-
 def test_workspace_project_resources_are_resolved_from_active_project(tmp_path, monkeypatch):
     _patch_fake_home(monkeypatch, tmp_path)
     project_dir = tmp_path / "project_resources_runtime"
@@ -178,12 +152,10 @@ def test_workspace_project_resources_are_resolved_from_active_project(tmp_path, 
         )
 
         resources = ms.get_project_resource_map()
-        loader_ctx = ms.get_project_data_context()
 
         assert set(resources) == {"coupling_results", "guests"}
         assert resources["guests"]["relative_path"] == "data/guests"
         assert Path(resources["guests"]["path"]) == project_dir / "data" / "guests"
-        assert loader_ctx.project_resources == resources
         assert ms.get_project_resource_path("coupling_results", "scores.csv", create_parent=True) == (
             project_dir / "results" / "coupling" / "scores.csv"
         )

@@ -1,7 +1,6 @@
 """M12b: after a strong cut, a dataset repacked into a new generation of fuller shards, record ids
 kept; the previous one kept, gone back to without deleting anything, deleted only when nothing
 names it."""
-import numpy as np
 import pytest
 
 from ms_flow.core.data import catalog, container, exclusions, repack, states

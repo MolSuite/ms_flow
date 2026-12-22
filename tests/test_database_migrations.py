@@ -1,5 +1,4 @@
 import sqlite3
-from pathlib import Path
 
 
 from ms_flow.core.database import MasterDB

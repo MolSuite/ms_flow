@@ -1,6 +1,5 @@
 import sys
 import types
-from pathlib import Path
 
 from ms_flow.core.app_settings import AppSettingSpec
 from ms_flow.core.apps import AppManifest, AppRegistry
