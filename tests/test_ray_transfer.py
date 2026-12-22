@@ -76,6 +76,21 @@ def test_bytes_arrive_unchanged(cluster, tmp_path):
     assert not [path for path in tmp_path.rglob("*") if ".tmp" in path.name]
 
 
+def test_a_full_disk_is_an_error_and_not_a_lost_worker(cluster, tmp_path, monkeypatch):
+    get = ray.get
+
+    def full(*args, **kwargs):
+        if threading.current_thread().name.startswith("msflow-ray-write"):
+            raise ray.exceptions.OutOfDiskError("no space left")
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(ray, "get", full)
+    with Engine(cpus=1) as engine:
+        engine.register("ray", _executor(cluster))
+        snap = engine.wait(engine.submit("ray", workers.leave_bytes, [{"out": Dir(tmp_path), "size": 5 * _MiB}]), 180)
+    assert snap.status == "failed" and "no space left" in snap.error and "process died" not in snap.error
+
+
 def test_inputs_land_once_per_node(cluster, tmp_path, monkeypatch):
     from ms_flow.engine import executors
 

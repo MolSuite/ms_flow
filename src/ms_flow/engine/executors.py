@@ -318,6 +318,8 @@ class RayExecutor:
         self.capacity, self.total = _cluster(ray, capacity)
         self._lost = (ray.exceptions.WorkerCrashedError, ray.exceptions.NodeDiedError,
                       ray.exceptions.ObjectLostError, ray.exceptions.OutOfMemoryError)
+        self._raised = (ray.exceptions.RayTaskError, ray.exceptions.OutOfDiskError,
+                        ray.exceptions.ObjectStoreFullError)
         # max_retries=0: the engine is the one that runs a chunk again
         self._sized = {}  # (cost, node) -> `_run` asking Ray for that much, there
         if self.shared:
@@ -570,8 +572,10 @@ class RayExecutor:
         except BaseException as exc:
             if target is not None and os.path.exists(target + ".tmp"):
                 os.unlink(target + ".tmp")
-            # What Ray could not bring is lost with the node; what could not be written here is an error.
-            status = LOST if isinstance(exc, self._ray.exceptions.RayError) else ERROR
+            # What Ray could not bring is lost with the node. Not so what could not be written here, nor
+            # what the fetcher raised, alive, as when the node's disk is full: those are errors.
+            lost = isinstance(exc, self._ray.exceptions.RayError) and not isinstance(exc, self._raised)
+            status = LOST if lost else ERROR
             return self._on_done(tag, status, None, "".join(traceback.format_exception(exc)), 0)
         finally:
             if fetcher is not None:
