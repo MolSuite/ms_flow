@@ -883,6 +883,18 @@ def test_a_task_that_waits_for_a_program_runs_on_a_thread_of_the_pool():
         assert "timed out" in snap.error and free() == 2
 
 
+def _dies(payload):
+    os._exit(3)
+
+
+def test_a_task_on_a_thread_that_takes_its_process_down_fails_alone():
+    with Engine(cpus=2, mem_mb=0) as engine:
+        engine.register("process", ProcessExecutor(2))
+        snap = engine.wait(engine.submit("process", _dies, [1], thread=True), 30)
+        assert (snap.status, snap.chunks_failed) == ("failed", 1) and "process died" in snap.error
+        assert engine.wait(engine.submit("process", workers.nap, [{"idx": 0, "s": 0}], thread=True), 30).chunks_done == 1
+
+
 def test_the_workers_of_the_pool_leave_when_idle_and_come_back():
     with Engine(cpus=2, mem_mb=0) as engine:
         pool = ProcessExecutor(2, idle=0.5)

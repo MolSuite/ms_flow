@@ -1038,7 +1038,7 @@ class Engine:
         elif status == LOST and not chunk.alone:
             job.slot.suspects.append(chunk)  # collateral or culprit: running it alone will tell
         elif status == LOST:
-            self._attempt_failed(chunk, "the worker process died while running this chunk\n" + error)
+            self._attempt_failed(chunk, "the worker process died while running this chunk\n" + (error or ""))
         else:
             self._attempt_failed(chunk, error or status)
 
