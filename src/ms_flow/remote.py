@@ -209,6 +209,7 @@ JOB_SH = "#!/bin/sh\n@setup@\nexec @python@ -m ms_flow.runner . @runner@\n"
 # The site's `#SBATCH` (`#$`) lines go first in `@setup@`. The Ray of each job takes a free port
 # (`MS_FLOW_RAY_PORT` to choose one), and `MS_FLOW_RAY_IP` is the address its nodes reach the first
 # one at (by default its first one). What the job ends stops its own Ray, never another job's.
+# `ray start` keeps the limit of open files it is given, often 1024: too few for its sockets.
 TEMPLATES = {
     "none": JOB_SH,
     "slurm": "#!/bin/bash\n@setup@\nset -e\njob=$SLURM_JOB_ID cpus=${SLURM_CPUS_ON_NODE:-1} n=${SLURM_JOB_NUM_NODES:-1}\n"
@@ -220,10 +221,11 @@ TEMPLATES = {
              # First: a Ray that started halfway is stopped too. `ray stop` would stop every Ray of the node.
              "trap 'p=$(pgrep -d, -f \"/tmp/ray_$job/\"); [ -z \"$p\" ] || "
              "{ pkill -KILL -P \"$p\"; pkill -KILL -f \"/tmp/ray_$job/\"; }' EXIT\n"
+             'ulimit -Sn "$(ulimit -Hn)" || :\n'
              'ray start --head --node-ip-address="$ip" --port="$port" --num-cpus="$cpus" --temp-dir="/tmp/ray_$job" \\\n'
              "    --include-dashboard=false >/dev/null\n"
              'srun --nodes=$((n - 1)) --ntasks=$((n - 1)) --exclude="$SLURMD_NODENAME" sh -c \\\n'
-             '    "ray start --address=$ip:$port --num-cpus=\\${SLURM_CPUS_ON_NODE:-1} --block" >/dev/null 2>&1 &\n'
+             '    "ulimit -Sn \\$(ulimit -Hn); ray start --address=$ip:$port --num-cpus=\\${SLURM_CPUS_ON_NODE:-1} --block" >/dev/null 2>&1 &\n'
              '@python@ -m ms_flow.runner . --ray "$ip:$port" --nodes "$n" @runner@\n',
     # ponytail: one node; a parallel environment over several is the site's own template.
     # A qdel sends SIGUSR2 to the whole job first (`-notify`): the runner ends on it, then the mark.
