@@ -272,3 +272,40 @@ def test_an_inline_request_runs_on_a_thread_of_this_process(tmp_path, monkeypatc
         assert ms.request(_whose).result(60) == (os.getpid(), "one", 1)
     finally:
         ms.shutdown()
+
+
+def test_closing_in_the_middle_of_a_message_ends_the_calls_that_wait():
+    """The connection has no handle then, and reading it is a TypeError, not an OSError."""
+    import multiprocessing
+    import struct
+
+    from ms_flow._api_impl.engine_host import EngineGone, _Peer
+
+    mine, theirs = multiprocessing.Pipe()
+    header_read, whole = threading.Event(), mine._recv
+
+    def recv(size):
+        read = whole(size)
+        if size == 4:  # the length of a message: its body is read next
+            header_read.set()
+            while not mine.closed:
+                time.sleep(0.01)
+        return read
+
+    mine._recv = recv
+    peer, ended = _Peer(mine, None, lambda: None), []
+
+    def ask():
+        try:
+            peer.call(("workspace", "anything"))
+        except EngineGone:
+            ended.append(True)
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    theirs.recv_bytes()  # the call went out
+    os.write(theirs.fileno(), struct.pack("!i", 100))
+    assert header_read.wait(10)
+    peer.close()
+    asking.join(10)
+    assert ended == [True]
