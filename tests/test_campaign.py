@@ -443,8 +443,8 @@ def test_a_growing_container_is_sealed_before_it_ships(tmp_path, monkeypatch):
 
     project = ProjectStore()
     project.connect(tmp_path / "p")
-    gen = catalog.create_generation(project, step="import")
-    catalog.activate_generation(project, gen)
+    gen = catalog.create_version(project, step="import")
+    catalog.activate_version(project, gen)
     lib, parts = tmp_path / "p" / "lib", tmp_path / "parts"
     shipped = None
     try:

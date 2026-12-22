@@ -32,8 +32,8 @@ def _file(path, groups, *, step=""):
 def test_one_row_per_file_its_shards_read_from_it_pinned_and_narrowed(tmp_path):
     db = _project(tmp_path)
     try:
-        first = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, first)
+        first = catalog.create_version(db, step="import")
+        catalog.activate_version(db, first)
         lib = _file(tmp_path / "lib.arrows", [(7, 4 * i, *range(4 * i, 4 * i + 4)) for i in range(3)])
         file_id = catalog.add_file(db, lib, generation_id=first)
         (row,) = catalog.files(db)
@@ -53,11 +53,11 @@ def test_one_row_per_file_its_shards_read_from_it_pinned_and_narrowed(tmp_path):
             assert [r.load() for r in shard] == [f"r7.{i}" for i in range(8, 12)]
 
         # A rewrite is invisible until activated, then it is the dataset.
-        second = catalog.create_generation(db, step="filter")
+        second = catalog.create_version(db, step="filter")
         catalog.add_file(db, _file(tmp_path / "f.arrows", [(7, 20, 20, 21)]), generation_id=second)
         assert catalog.count(db, whole=True) == 3
         assert catalog.record_count(db, catalog.shard_spec(generation_id=second)) == 2
-        catalog.activate_generation(db, second)
+        catalog.activate_version(db, second)
         assert catalog.active_generation_id(db) == second and catalog.count(db, whole=True) == 1
     finally:
         db.disconnect()
@@ -66,8 +66,8 @@ def test_one_row_per_file_its_shards_read_from_it_pinned_and_narrowed(tmp_path):
 def test_a_file_being_written_is_listed_but_never_read(tmp_path):
     db = _project(tmp_path)
     try:
-        gen = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, gen)
+        gen = catalog.create_version(db, step="import")
+        catalog.activate_version(db, gen)
         path = tmp_path / "lib.arrows"
         file_id = catalog.add_file(db, path, generation_id=gen, status=catalog.WRITING)
         catalog.update_file(db, file_id, n_shards=1, n_records=4)
@@ -85,8 +85,8 @@ def test_a_file_being_written_is_listed_but_never_read(tmp_path):
 def test_undoing_a_cut_gives_the_records_back_to_the_active_count(tmp_path):
     db = _project(tmp_path)
     try:
-        gen = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, gen)
+        gen = catalog.create_version(db, step="import")
+        catalog.activate_version(db, gen)
         catalog.add_file(db, _file(tmp_path / "lib.arrows", [(1, 0, 0, 1, 2, 3)]), generation_id=gen)
         cut = exclude(db, {1: [0, 1]})
         assert catalog.record_count(db) == 2
@@ -101,10 +101,10 @@ def test_activating_forgets_the_grandparent_and_its_files(tmp_path):
     try:
         files = []
         for step in range(3):
-            gen = catalog.create_generation(db, step=f"s{step}")
+            gen = catalog.create_version(db, step=f"s{step}")
             files.append(_file(tmp_path / f"g{step}.arrows", [(1, 0, 0)]))
             catalog.add_file(db, files[-1], generation_id=gen)
-            catalog.activate_generation(db, gen)
+            catalog.activate_version(db, gen)
         assert [p.exists() for p in files] == [False, True, True]
         assert catalog.count(db, catalog.shard_spec(generation_id=gen - 1), whole=True) == 1
         assert catalog.count(db, catalog.shard_spec(generation_id=gen - 2), whole=True) == 0
@@ -121,7 +121,7 @@ def test_a_generation_the_app_still_references_is_kept_and_on_drop_clears_the_re
             session.commit()
         files, dropped = [], []
         for step in range(4):
-            gen = catalog.create_generation(db, step=f"s{step}")
+            gen = catalog.create_version(db, step=f"s{step}")
             files.append(_file(tmp_path / f"g{step}.arrows", [(1, 0, 0)]))
             file_id = catalog.add_file(db, files[-1], generation_id=gen)
             if step == 0:  # something computed on the first generation: it must survive
@@ -135,7 +135,7 @@ def test_a_generation_the_app_still_references_is_kept_and_on_drop_clears_the_re
                 dropped.extend(row.path for row in rows)
                 return [tmp_path / f"twin{int(Path(rows[0].path).stem[1:])}"]
 
-            catalog.activate_generation(db, gen, on_drop=on_drop)
+            catalog.activate_version(db, gen, on_drop=on_drop)
         # g0 is pinned by its receipt, g1 went (with its twin), g2 + g3 are the window.
         assert [p.exists() for p in files] == [True, False, True, True]
         assert dropped.count(str(files[1])) == 1 and not (tmp_path / "twin1").exists()
@@ -164,8 +164,8 @@ def test_a_file_of_another_host_is_listed_but_not_read_until_it_is_adopted(tmp_p
     brought back, it is local, with the counts its header says."""
     db = _project(tmp_path)
     try:
-        generation = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, generation)
+        generation = catalog.create_version(db, step="import")
+        catalog.activate_version(db, generation)
         here = _file(tmp_path / "here.arrows", [(1, 0, 0, 1, 2, 3)])
         catalog.add_file(db, here, generation_id=generation)
         there = catalog.add_file(db, "/scratch/their.arrows", generation_id=generation,
@@ -193,8 +193,8 @@ def test_a_file_of_another_host_is_listed_but_not_read_until_it_is_adopted(tmp_p
 def test_the_roles_of_a_generation_name_what_a_view_can_show(tmp_path):
     db = _project(tmp_path)
     try:
-        generation = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, generation)
+        generation = catalog.create_version(db, step="import")
+        catalog.activate_version(db, generation)
         catalog.add_file(db, _file(tmp_path / "a.arrows", [(1, 0, 0, 1)]), generation_id=generation)
         catalog.add_file(db, _file(tmp_path / "b.arrows", [(1, 0, 0, 1)]), generation_id=generation,
                          role="derived:second")

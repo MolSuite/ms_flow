@@ -14,7 +14,7 @@ def _dataset(tmp_path):
     """An imported dataset: 8 shards of 32 records (scope 1), ids 0..255, one container."""
     db = ProjectStore()
     db.connect(tmp_path / "project")
-    gen = catalog.create_generation(db, step="import")
+    gen = catalog.create_version(db, step="import")
     receipts = []
     for n in range(SHARDS):
         path = tmp_path / "parts" / f"{n}.arrows"
@@ -26,7 +26,7 @@ def _dataset(tmp_path):
         receipts.append({**catalog.file_row(path, role=catalog.SOURCE, generation_id=gen, part=f"i:{n}")})
     with catalog.ContainerWriter(db, tmp_path / "lib", generation_id=gen, prefix="i:") as writer:
         writer.commit_parts(receipts)
-    catalog.activate_generation(db, gen)
+    catalog.activate_version(db, gen)
     return db, gen
 
 
@@ -117,8 +117,8 @@ def test_the_previous_generation_stays_if_kept(tmp_path):
         _repacked(db, tmp_path)
         assert all(__import__("os").path.isfile(p) for p in paths)
         # a later activation (another step) still leaves it: it is kept, not only the parent
-        later = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, later)
+        later = catalog.create_version(db, step="import")
+        catalog.activate_version(db, later)
         assert [row["path"] for row in catalog.files(db, catalog.shard_spec(generation_id=old))] == paths
     finally:
         db.disconnect()

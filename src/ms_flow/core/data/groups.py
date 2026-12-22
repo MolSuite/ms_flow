@@ -493,8 +493,7 @@ class GroupedTable:
                 stat_min=float(keys[a]), stat_max=float(keys[b - 1])), batch_min=keys[a:b:step]))
         return entries
 
-    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, producer_job_id: str = "",
-              segment: str = "") -> int:
+    def write(self, group: str, table: pa.Table | Mapping[str, Any], *, segment: str = "") -> int:
         """Append ``table`` to ``group``: the key and any of its columns (the others keep their
         values). A key given twice keeps its last row. Returns the rows written.
         A segment is for full rows with freshly allocated IDs, written without buffering."""
@@ -592,7 +591,7 @@ class GroupedTable:
                         table = table.filter(pa.array(keep))
                 self._append(group, self._version(group, create=True), table, named)
 
-    def delete(self, ids, *, producer_job_id: str = "") -> int:
+    def delete(self, ids) -> int:
         """Delete ``ids`` from every group: hidden now, purged by the next `repack`. How many."""
         ids = ids if isinstance(ids, IdSet) else IdSet.from_ids(np.asarray(list(ids), dtype=np.int64))
         if not ids:

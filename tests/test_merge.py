@@ -17,8 +17,8 @@ def _setup(tmp_path, n=3):
     first, which has two: one of them retired."""
     db = ProjectStore()
     db.connect(tmp_path / "project")
-    gen = catalog.create_generation(db, step="import")
-    catalog.activate_generation(db, gen)
+    gen = catalog.create_version(db, step="import")
+    catalog.activate_version(db, gen)
     out, parts = tmp_path / "out", tmp_path / "parts"
     with catalog.ContainerWriter(db, out, generation_id=gen, role="made", prefix="s:") as writer:
         first = writer.commit_parts([_receipt(_part(parts / "0.arrows", 0, 4), "s:0")])

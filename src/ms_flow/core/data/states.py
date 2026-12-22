@@ -339,7 +339,7 @@ def mark_done(
     unknown. ``narrowed_by``: the key of the exclusions that cut part of these shards when they ran
     (`Exclusions.key`); empty = done whole. A shard done whole stays so; done again, its counts are
     the new run's. ``generation_id``: the generation the ids belong to, kept by
-    `activate_generation` while this state is not forgotten. ``failed`` adds to the failed
+    `activate_version` while this state is not forgotten. ``failed`` adds to the failed
     shards; ``total`` and ``records_total``: what there is to do, in shards and in records.
     Each call adds one small piece; every `COMPACT_AT` pieces are folded into the key's file.
     ponytail: one writer at a time — the parent process that collects results — with no lock. Call

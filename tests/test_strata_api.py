@@ -166,8 +166,8 @@ def test_merge_skips_immutable_containers(tmp_path, monkeypatch):
     db = ProjectStore.open_at(tmp_path / "project.db")
     try:
         configure_strata(db, collections={"source": "ligands"})
-        gen = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, gen)
+        gen = catalog.create_version(db, step="import")
+        catalog.activate_version(db, gen)
         folder = tmp_path / "parts"
         folder.mkdir()
         parts = []

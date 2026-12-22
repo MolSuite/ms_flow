@@ -7,6 +7,7 @@ from sqlmodel import Field, SQLModel
 
 from ms_flow.core.database import ProjectStore
 from ms_flow.core.database.project_records import ProjectCommitKey, ProjectGraphInsertRequest
+from ms_flow.query import QuerySpec, db_pages
 
 
 def test_project_store_is_public_api_not_backend_subclass():
@@ -47,11 +48,12 @@ def test_project_store_crud_and_filters(tmp_path):
     first = store.insert(_TestSpecimen(name="spc-a", selected=True, score=1.5))
     assert first.id is not None
 
-    store.insert_batch(
+    store.insert_rows(
+        _TestSpecimen,
         [
-            _TestSpecimen(name="spc-b", selected=False, score=2.5),
-            _TestSpecimen(name="spc-c", selected=False, score=3.5),
-        ]
+            {"name": "spc-b", "selected": False, "score": 2.5},
+            {"name": "spc-c", "selected": False, "score": 3.5},
+        ],
     )
 
     all_rows = store.select(_TestSpecimen, order=("id",))
@@ -77,13 +79,14 @@ def test_project_store_high_level_filters_rows_and_keyset(tmp_path):
     project_db.connect(project_dir)
     store = ProjectStore(project_db)
 
-    store.insert_batch(
+    store.insert_rows(
+        _TestSpecimen,
         [
-            _TestSpecimen(name="spc-a", selected=True, score=1.0),
-            _TestSpecimen(name="spc-b", selected=True, score=3.0),
-            _TestSpecimen(name="spc-c", selected=False, score=2.0),
-            _TestSpecimen(name="spc-d", selected=True, score=4.0),
-        ]
+            {"name": "spc-a", "selected": True, "score": 1.0},
+            {"name": "spc-b", "selected": True, "score": 3.0},
+            {"name": "spc-c", "selected": False, "score": 2.0},
+            {"name": "spc-d", "selected": True, "score": 4.0},
+        ],
     )
 
     top_selected = store.select_rows(
@@ -107,35 +110,11 @@ def test_project_store_high_level_filters_rows_and_keyset(tmp_path):
     )
     assert [row["name"] for row in streamed] == ["spc-a", "spc-b", "spc-d"]
 
-    page1, cursor = store.page_after(
-        _TestSpecimen,
-        cursor_field="id",
-        after=None,
-        limit=2,
-    )
-    assert len(page1) == 2
-    assert cursor is not None
-
-    page2, cursor2 = store.page_after(
-        _TestSpecimen,
-        cursor_field="id",
-        after=cursor,
-        limit=10,
-    )
-    assert len(page2) >= 1
-    assert cursor2 is not None
-
-    keyset_rows = list(
-        store.stream_keyset(
-            _TestSpecimen,
-            cursor_field="id",
-            batch_size=2,
-            fields=("id", "name"),
-        )
-    )
+    spec = QuerySpec(table=_TestSpecimen.__tablename__, fields=("id", "name"))
+    keyset_rows = list(db_pages(store, spec, page_size=2))
     assert [row["name"] for row in keyset_rows] == ["spc-a", "spc-b", "spc-c", "spc-d"]
 
-    updated = store.update_rows(
+    updated = store.update_where(
         _TestSpecimen,
         filters={"name__in": ["spc-a", "spc-c"]},
         values={"selected": False},
@@ -435,7 +414,7 @@ def test_deferred_indexes_drop_for_a_big_insert_and_come_back(tmp_path):
     indexes = {"ix_t_name": "(name)", "ix_t_selected": "(id) WHERE selected=1"}
     store.ensure_indexes(table, indexes)
     assert store.indexes_ready(table, indexes)
-    store.insert_batch([_TestSpecimen(name=f"m{i}") for i in range(10)])
+    store.insert_rows(_TestSpecimen, [{"name": f"m{i}", "selected": False, "score": 0.0} for i in range(10)])
 
     assert not store.defer_indexes(table, indexes, incoming=9)  # small insert into a bigger table
     assert store.indexes_ready(table, indexes)

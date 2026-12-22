@@ -19,7 +19,7 @@ the older file, and a merge leaves the shadowed copy out once it is retired. A d
 its source, so it goes with it.
 
 A *generation* is one rewrite of the whole dataset. A step that renumbers records writes a new
-one that nothing reads until `activate_generation` flips one flag, so a job that dies halfway
+one that nothing reads until `activate_version` flips one flag, so a job that dies halfway
 leaves an inert generation, not a dataset that is half the old one and half the new.
 Activating forgets the grandparent, rows and files: the current state and the one it came from
 are what a redo needs, and keeping every generation keeps the dataset once per step.
@@ -221,12 +221,6 @@ def create_version(
         return int(row.id)
 
 
-def create_generation(project_db, *, step: str, folder: str | Path = "", job_id: str = "",
-                      kept: bool = False, collection: str | int = SOURCE) -> int:
-    """Alias for :func:`create_version`."""
-    return create_version(project_db, collection=collection, step=step, folder=folder, job_id=job_id, kept=kept)
-
-
 def activate_version(project_db, generation_id: int, *, on_drop=None, keep_previous: bool = False,
                      drop: bool = True) -> None:
     """Activate one version of its collection and prune old versions of that same collection.
@@ -310,9 +304,6 @@ def activate_version(project_db, generation_id: int, *, on_drop=None, keep_previ
         for text in paths:
             if text:
                 _unlink(text)
-
-
-activate_generation = activate_version
 
 
 def _unlink(path: str | Path) -> None:
@@ -1611,8 +1602,8 @@ def progress(project_db, generation_id: int, role: str) -> dict[str, Any]:
 
 
 __all__ = [
-    "ContainerWriter", "FIELDS", "GROUP_BITS", "LIVE", "MAX_BYTES", "MAX_SHARDS", "PENDING", "READABLE", "READY", "SEALED", "SOURCE", "StaleIndex", "TABLE", "TRASH", "WRITING", "activate_generation", "activate_version", "appender", "active_generation_id", "active_version_id", "add_file", "add_remote", "adopt", "ensure_collection", "get_collection", "list_collections",
-    "count", "create_generation", "create_version", "derived", "file_row", "files", "finish_file", "get_shard",
+    "ContainerWriter", "FIELDS", "GROUP_BITS", "LIVE", "MAX_BYTES", "MAX_SHARDS", "PENDING", "READABLE", "READY", "SEALED", "SOURCE", "StaleIndex", "TABLE", "TRASH", "WRITING", "activate_version", "appender", "active_generation_id", "active_version_id", "add_file", "add_remote", "adopt", "ensure_collection", "get_collection", "list_collections",
+    "count", "create_version", "derived", "file_row", "files", "finish_file", "get_shard",
     "merge", "or_container_role_mask", "referenced_shards",
     "progress", "recount", "record_count", "refresh_active", "remove", "seal", "roles", "shard_id", "shard_spec", "shards", "split_shard_id", "sweep",
     "underived",

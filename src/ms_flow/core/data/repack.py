@@ -56,7 +56,7 @@ def start(project_db, folder) -> int:
     reason = offer(project_db)
     if reason:
         raise ValueError(f"Not repacked: {reason}.")
-    return catalog.create_generation(project_db, step="repack", folder=str(folder))
+    return catalog.create_version(project_db, step="repack", folder=str(folder))
 
 
 def elements(project_db, generation_id: int, *, records: int, max_slots: int = MAX_SLOTS) -> list[dict]:
@@ -143,7 +143,7 @@ def part(element: dict) -> dict:
 
 def activate(project_db, generation_id: int) -> None:
     """The repacked generation is the dataset now; the one it was made from is kept (D4)."""
-    catalog.activate_generation(project_db, generation_id, keep_previous=True)
+    catalog.activate_version(project_db, generation_id, keep_previous=True)
 
 
 def go_back(project_db, generation_id: int) -> None:
@@ -153,7 +153,7 @@ def go_back(project_db, generation_id: int) -> None:
     reason = offer(project_db)
     if reason:
         raise ValueError(f"Not gone back: {reason}.")
-    catalog.activate_generation(project_db, generation_id, keep_previous=True, drop=False)
+    catalog.activate_version(project_db, generation_id, keep_previous=True, drop=False)
 
 
 def delete(project_db, generation_id: int) -> None:

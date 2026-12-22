@@ -45,3 +45,8 @@ change is under **Removed** and **Changed**. Before 0.14, see the
   `simple_items`, `FileArtifact`, `FileInputSpec`, `ProjectOutputDirSpec`. A job's `output` is a sink
   (`table_sink`, `graph_sink`, `file_sink`).
 - `db_role`, `db_path`, `schema` and `root` of the sinks: they write in the job's project.
+- From `ProjectStore`, functions nothing used: `page_after` and `stream_keyset` (use `ms_flow.query.db_pages`),
+  `update_rows` (use `update_where`) and `insert_batch` (use `insert_rows`).
+- `catalog.create_generation` and `catalog.activate_generation`: other names of `create_version` and
+  `activate_version`.
+- `producer_job_id` of `GroupedTable.write` and `GroupedTable.delete`, which was ignored.

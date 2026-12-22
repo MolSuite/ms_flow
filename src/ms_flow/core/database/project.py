@@ -641,16 +641,6 @@ class ProjectStore:
                 session.refresh(row)
             return row
 
-    def insert_batch(self, rows: Iterable[ModelT], *, commit: bool = True):
-        rows_list = list(rows)
-        if not rows_list:
-            return []
-        with self.get_session() as session:
-            session.add_all(rows_list)
-            if commit:
-                session.commit()
-            return rows_list
-
     def insert_rows(self, model: type[ModelT], rows, *, returning: str = "", ignore_conflicts: bool = False) -> list:
         """Insert catalog rows in bulk, optionally returning one field in input order."""
         data = list(rows)
@@ -796,99 +786,6 @@ class ProjectStore:
             yield_per=yield_per,
         ):
             yield self._model_row_dict(row, fields=fields)
-
-    def page_after(
-        self,
-        model: type[ModelT],
-        *,
-        cursor_field: str = "id",
-        after: Any = None,
-        limit: int = 1000,
-        filters: Mapping[str, Any] | None = None,
-        fields: Sequence[str] | None = None,
-        ascending: bool = True,
-    ) -> tuple[list[dict[str, Any]], Any]:
-        self._resolve_model_field(model, cursor_field)
-        merged_filters = dict(filters or {})
-        if after is not None:
-            op = "gt" if ascending else "lt"
-            merged_filters[f"{cursor_field}__{op}"] = after
-        order = [cursor_field if ascending else f"-{cursor_field}"]
-        effective_fields = list(fields or [])
-        include_cursor = cursor_field not in effective_fields
-        if include_cursor:
-            effective_fields.append(cursor_field)
-        rows = self.select_rows(
-            model,
-            fields=effective_fields,
-            filters=merged_filters or None,
-            order=order,
-            limit=max(1, int(limit)),
-        )
-        if not rows:
-            return [], after
-        next_cursor = rows[-1].get(cursor_field)
-        if include_cursor:
-            for row in rows:
-                row.pop(cursor_field, None)
-        return rows, next_cursor
-
-    def stream_keyset(
-        self,
-        model: type[ModelT],
-        *,
-        cursor_field: str = "id",
-        after: Any = None,
-        batch_size: int = 1000,
-        filters: Mapping[str, Any] | None = None,
-        fields: Sequence[str] | None = None,
-        ascending: bool = True,
-        max_rows: int | None = None,
-    ) -> Iterable[dict[str, Any]]:
-        emitted = 0
-        cursor = after
-        while True:
-            rows, cursor = self.page_after(
-                model,
-                cursor_field=cursor_field,
-                after=cursor,
-                limit=batch_size,
-                filters=filters,
-                fields=fields,
-                ascending=ascending,
-            )
-            if not rows:
-                break
-            for row in rows:
-                yield row
-                emitted += 1
-                if max_rows is not None and emitted >= max_rows:
-                    return
-
-    def update_rows(
-        self,
-        model: type[ModelT],
-        *,
-        values: Mapping[str, Any],
-        filters: Mapping[str, Any] | None = None,
-        limit: int | None = None,
-    ) -> int:
-        if not values:
-            return 0
-        rows = self.select(model, filters=filters, limit=limit)
-        if not rows:
-            return 0
-        with self.get_session() as session:
-            updated = 0
-            for row in rows:
-                attached = session.merge(row)
-                for key, value in values.items():
-                    if hasattr(attached, key):
-                        setattr(attached, key, value)
-                session.add(attached)
-                updated += 1
-            session.commit()
-            return updated
 
     # Deferred indexes: indexes an app builds after a bulk insert, not during it. Kept live, a
     # random key (a name) turns appends into random page writes and the rate falls with the table

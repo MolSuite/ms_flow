@@ -33,8 +33,8 @@ def test_bucket_rotation_replay_and_merge(project, tmp_path, monkeypatch, interr
 
     monkeypatch.setattr(strata_layout, "_BUCKET_SIZE", 2)
     monkeypatch.setattr(catalog, "MAX_SHARDS", 1)
-    generation = catalog.create_generation(project, step="input")
-    catalog.activate_generation(project, generation)
+    generation = catalog.create_version(project, step="input")
+    catalog.activate_version(project, generation)
     parts = [receipt(tmp_path, str(i), generation=generation) for i in range(3)]
     with catalog.ContainerWriter(project, tmp_path / "parts", generation_id=generation) as writer:
         accepted = writer.commit_parts(parts)

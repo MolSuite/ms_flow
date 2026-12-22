@@ -77,7 +77,7 @@ def _library(db, root: Path, containers: int, per: int):
     from ms_flow.core.data import catalog
     from ms_flow.core.data.shard import PartWriter, PayloadKind, Serializer
 
-    gen = catalog.create_generation(db, step="import")
+    gen = catalog.create_version(db, step="import")
     parts = root / "lib_parts"
     parts.mkdir(parents=True, exist_ok=True)
     n = 0
@@ -94,7 +94,7 @@ def _library(db, root: Path, containers: int, per: int):
         with catalog.ContainerWriter(db, root / "lib", generation_id=gen, prefix="i:") as writer:
             writer.commit_parts(receipts)
             writer.seal()  # one container each, as many imports would leave
-    catalog.activate_generation(db, gen)
+    catalog.activate_version(db, gen)
     return gen, n
 
 

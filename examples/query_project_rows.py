@@ -23,10 +23,10 @@ def main() -> None:
         )
         ms.project_db.delete(Label)  # the same result on every run
         ms.project_db.delete(Specimen)
-        ms.project_db.insert_batch([
-            Specimen(id=1, name="MolA", status="ready"),
-            Specimen(id=2, name="MolB", status="ready"),
-            Specimen(id=3, name="MolC", status="archived"),
+        ms.project_db.insert_rows(Specimen, [
+            {"id": 1, "name": "MolA", "status": "ready"},
+            {"id": 2, "name": "MolB", "status": "ready"},
+            {"id": 3, "name": "MolC", "status": "archived"},
         ])
 
         # The job reads `specimens` in pages (`Rows`), so the rows never travel in the submit.

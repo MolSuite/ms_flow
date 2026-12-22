@@ -28,8 +28,8 @@ def _file(path, *bases):
 
 
 def _active(db):
-    gen = catalog.create_generation(db, step="import")
-    catalog.activate_generation(db, gen)
+    gen = catalog.create_version(db, step="import")
+    catalog.activate_version(db, gen)
     return gen
 
 
@@ -45,10 +45,10 @@ def test_a_deleted_files_id_is_never_given_again(tmp_path):
         again = catalog.add_file(db, _file(tmp_path / "c.arrows", 0), generation_id=gen, role="made")
         assert again > newest
 
-        older = catalog.create_generation(db, step="a")
-        newer = catalog.create_generation(db, step="b")
-        catalog.activate_generation(db, older)  # forgets `newer`, the newest generation
-        assert catalog.create_generation(db, step="c") > newer
+        older = catalog.create_version(db, step="a")
+        newer = catalog.create_version(db, step="b")
+        catalog.activate_version(db, older)  # forgets `newer`, the newest generation
+        assert catalog.create_version(db, step="c") > newer
     finally:
         db.disconnect()
 
@@ -58,18 +58,18 @@ def test_a_deleted_files_id_is_never_given_again(tmp_path):
 def test_a_kept_generation_survives_three_activations(tmp_path):
     db = _project(tmp_path)
     try:
-        kept = catalog.create_generation(db, step="import", kept=True)
+        kept = catalog.create_version(db, step="import", kept=True)
         path = _file(tmp_path / "kept.arrows", 0)
         catalog.add_file(db, path, generation_id=kept)
-        catalog.activate_generation(db, kept)
+        catalog.activate_version(db, kept)
         for step in range(3):
-            gen = catalog.create_generation(db, step=f"s{step}")
+            gen = catalog.create_version(db, step=f"s{step}")
             catalog.add_file(db, _file(tmp_path / f"g{step}.arrows", 0), generation_id=gen)
-            catalog.activate_generation(db, gen)
+            catalog.activate_version(db, gen)
         assert path.exists() and container.index_path(path).exists()
         assert catalog.count(db, catalog.shard_spec(generation_id=kept), whole=True) == 1
         assert not (tmp_path / "g0.arrows").exists()  # the window still moves for the others
-        catalog.activate_generation(db, kept)  # going back deletes nothing kept
+        catalog.activate_version(db, kept)  # going back deletes nothing kept
         assert path.exists() and catalog.count(db, whole=True) == 1
     finally:
         db.disconnect()

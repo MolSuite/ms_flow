@@ -38,8 +38,8 @@ def _receipt(path, part):
 
 def _setup(tmp_path):
     db = _project(tmp_path)
-    gen = catalog.create_generation(db, step="import")
-    catalog.activate_generation(db, gen)
+    gen = catalog.create_version(db, step="import")
+    catalog.activate_version(db, gen)
     return db, gen, tmp_path / "out", tmp_path / "parts"
 
 

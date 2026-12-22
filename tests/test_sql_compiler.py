@@ -63,7 +63,7 @@ def test_every_connection_has_the_pragmas(tmp_path):
 
 
 def test_model_filters_accept_subquery_specs(tmp_path):
-    """`stream_keyset` resolves membership with a subquery, without materialising ids."""
+    """A model filter resolves membership with a subquery, without materialising ids."""
     from sqlmodel import Field, SQLModel
 
     from ms_flow.core.database import ProjectStore
@@ -88,7 +88,7 @@ def test_model_filters_accept_subquery_specs(tmp_path):
         conn.exec_driver_sql("INSERT INTO member (id, set_id, specimen_id) VALUES (1,5,1),(2,5,2),(3,5,NULL)")
 
     members = QuerySpec(table="member", fields=["specimen_id"], filters={"set_id": 5})
-    inside = [row["id"] for row in store.stream_keyset(Spc, filters={"id__in_subquery": members}, fields=["id"])]
-    outside = [row["id"] for row in store.stream_keyset(Spc, filters={"id__not_in_subquery": members}, fields=["id"])]
+    inside = [row["id"] for row in store.stream_rows(Spc, filters={"id__in_subquery": members}, fields=["id"], order=("id",))]
+    outside = [row["id"] for row in store.stream_rows(Spc, filters={"id__not_in_subquery": members}, fields=["id"], order=("id",))]
     assert inside == [1, 2]
     assert outside == [3]

@@ -15,8 +15,8 @@ BULK, INDEX = "bulk:k", "index:k"
 def _setup(tmp_path):
     db = ProjectStore()
     db.connect(tmp_path / "project")
-    gen = catalog.create_generation(db, step="import")
-    catalog.activate_generation(db, gen)
+    gen = catalog.create_version(db, step="import")
+    catalog.activate_version(db, gen)
     return db, gen, tmp_path / "out", tmp_path / "parts"
 
 

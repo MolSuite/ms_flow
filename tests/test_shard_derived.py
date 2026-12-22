@@ -20,7 +20,7 @@ def _project(tmp_path):
 
 def _source(db, folder, n_files=3, per_file=2):
     """``n_files`` source files of ``per_file`` 4-id shards each, ids 0..; one generation, active."""
-    gen = catalog.create_generation(db, step="load")
+    gen = catalog.create_version(db, step="load")
     for f in range(n_files):
         base = 4 * per_file * f
         path = folder / f"src{f}.arrows"
@@ -31,7 +31,7 @@ def _source(db, folder, n_files=3, per_file=2):
                     writer.add(id_, f"r{id_}".encode())
                 writer.end_group(scope=1, base_id=lo, slot_count=4)
         catalog.add_file(db, path, generation_id=gen)
-    catalog.activate_generation(db, gen)
+    catalog.activate_version(db, gen)
     return gen
 
 
@@ -106,8 +106,8 @@ def test_a_derive_job_appends_its_parts_to_one_container(tmp_path):
         assert not list(out.glob("t*.arrows*"))  # parts go once committed, not at the job's end
 
         # The source generation goes: its derived files go with it, lock file included.
-        catalog.activate_generation(db, catalog.create_generation(db, step="reload"))
-        catalog.activate_generation(db, catalog.create_generation(db, step="again"))
+        catalog.activate_version(db, catalog.create_version(db, step="reload"))
+        catalog.activate_version(db, catalog.create_version(db, step="again"))
         assert list(out.iterdir()) == []
     finally:
         db.dispose()
@@ -177,7 +177,7 @@ def test_parts_committed_out_of_id_order_open_whole(tmp_path):
     """Parts land in arrival order; a container whose shards do not overlap still opens whole."""
     db = _project(tmp_path)
     try:
-        gen = catalog.create_generation(db, step="load")
+        gen = catalog.create_version(db, step="load")
         receipts = []
         for base in (8, 0, 4):
             path = tmp_path / f"p{base}.arrows"

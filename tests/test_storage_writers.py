@@ -93,7 +93,7 @@ def test_a_file_made_on_another_host_is_registered_once(tmp_path):
     db = ProjectStore()
     db.connect(tmp_path / "project")
     try:
-        generation = catalog.create_generation(db, step="prep")
+        generation = catalog.create_version(db, step="prep")
         there = catalog.add_remote(db, "/scratch/p.arrows", location="user@hpc:/scratch", role=catalog.SOURCE,
                                    counts={"n_shards": 2, "n_records": 8}, generation_id=generation)
         again = catalog.add_remote(db, "/scratch/p.arrows", location="user@hpc:/scratch", role=catalog.SOURCE,

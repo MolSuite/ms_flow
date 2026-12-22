@@ -16,7 +16,7 @@ def _project(tmp_path):
 
 def _source(db, folder):
     """Two source files of three 4-id shards each, one active generation."""
-    gen = catalog.create_generation(db, step="load")
+    gen = catalog.create_version(db, step="load")
     for f in range(2):
         path = folder / f"src{f}.arrows"
         with ShardWriter(path, dataset_id=None, shard_id=0, base_id=12 * f, kind=0, serializer=Serializer.UTF8,
@@ -26,7 +26,7 @@ def _source(db, folder):
                     writer.add(id_, b"x")
                 writer.end_group(scope=1, base_id=lo, slot_count=4)
         catalog.add_file(db, path, generation_id=gen)
-    catalog.activate_generation(db, gen)
+    catalog.activate_version(db, gen)
     return gen
 
 
@@ -64,10 +64,10 @@ def test_a_done_set_keeps_its_generation_until_forgotten(tmp_path):
         gen = _source(db, tmp_path)
         states.mark_done(db, "step", "k", [s["id"] for s in catalog.shards(db)], generation_id=gen)
         for step in ("one", "two", "three"):
-            catalog.activate_generation(db, catalog.create_generation(db, step=step))
+            catalog.activate_version(db, catalog.create_version(db, step=step))
         assert (tmp_path / "src0.arrows").exists()
         states.forget(db, "step", "k")
-        catalog.activate_generation(db, catalog.create_generation(db, step="four"))
+        catalog.activate_version(db, catalog.create_version(db, step="four"))
         assert not (tmp_path / "src0.arrows").exists()
     finally:
         db.dispose()

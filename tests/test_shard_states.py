@@ -147,7 +147,7 @@ def test_a_state_file_without_counts_still_reads(tmp_path):
 
 def _library(db, folder, *, scope=1):
     """One source file of three shards of four ids (0-11), the active generation."""
-    gen = catalog.create_generation(db, step="load")
+    gen = catalog.create_version(db, step="load")
     path = folder / "src.arrows"
     with ShardWriter(path, dataset_id=None, shard_id=0, base_id=0, kind=0, serializer=Serializer.UTF8,
                      slot_count=1 << 20) as writer:
@@ -156,7 +156,7 @@ def _library(db, folder, *, scope=1):
                 writer.add(id_, b"x")
             writer.end_group(scope=scope, base_id=lo, slot_count=4)
     file_id = catalog.add_file(db, path, generation_id=gen)
-    catalog.activate_generation(db, gen)
+    catalog.activate_version(db, gen)
     return gen, file_id
 
 

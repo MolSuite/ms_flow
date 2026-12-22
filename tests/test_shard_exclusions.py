@@ -118,8 +118,8 @@ def _registered(tmp_path, path):
     from ms_flow.core.data import catalog
 
     db = _project(tmp_path)
-    gen = catalog.create_generation(db, step="import")
-    catalog.activate_generation(db, gen)
+    gen = catalog.create_version(db, step="import")
+    catalog.activate_version(db, gen)
     catalog.add_file(db, path, generation_id=gen)
     return db
 
