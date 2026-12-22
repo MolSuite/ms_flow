@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import atexit
 import itertools
+import logging
 import multiprocessing
 import multiprocessing.util  # its exit hook first: `_close_live`, registered after it, runs before it
 import os
@@ -31,6 +32,8 @@ import time
 import traceback
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+
+log = logging.getLogger(__name__)
 
 #: Arguments of a call to the engine that stay in the application: the engine calls them back.
 CALLBACKS = frozenset({"on_terminal", "on_line"})
@@ -81,6 +84,18 @@ def callback(fn):
     token = next(_tokens)
     _kept[token] = fn
     return _Stub(_side, token)
+
+
+def _portable(error: BaseException) -> BaseException:
+    """`error` as the other side can read it: some pickle and do not unpickle (an `__init__` with
+    arguments of its own), and the reading thread there would find out."""
+    try:
+        pickle.loads(pickle.dumps(error))
+        return error
+    except Exception:  # noqa: BLE001 - whatever its own `__reduce__` or `__init__` raises
+        plain = RuntimeError(f"{type(error).__name__}: {error}")
+        plain.__notes__ = [str(note) for note in getattr(error, "__notes__", ())]
+        return plain
 
 
 class _Peer:
@@ -148,6 +163,9 @@ class _Peer:
                     slot[0].set()
         except (EOFError, OSError):
             pass
+        except Exception:  # noqa: BLE001 - whoever waits has to hear of it, whatever it was
+            if not self.closed:  # closed while it read: the connection has no handle any more
+                log.exception("the pipe with the engine's process cannot be read")
         self.gone = True
         for slot in list(self._waiting.values()):
             slot[1], slot[2] = False, EngineGone("the engine's process has ended")
@@ -161,7 +179,7 @@ class _Peer:
             reply = ("got", rid, True, value)
         except BaseException as error:  # noqa: BLE001 - it is raised on the other side
             error.add_note(f"in the {_side}'s process:\n{traceback.format_exc()}")
-            reply = ("got", rid, False, error)
+            reply = ("got", rid, False, _portable(error))
         try:
             self._send(reply)
         except (OSError, EOFError, ValueError):

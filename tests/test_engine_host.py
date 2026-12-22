@@ -22,6 +22,17 @@ def numbers(params, project):
     yield from range(params.get("n", 3))
 
 
+class TwoArguments(Exception):
+    """Pickles, and does not unpickle."""
+
+    def __init__(self, what, where):
+        super().__init__(f"{what} at {where}")
+
+
+def _raises(_workspace):
+    raise TwoArguments("broken", "home")
+
+
 def _workspace(tmp_path, monkeypatch):
     from ms_flow.main import Workspace
 
@@ -86,10 +97,7 @@ def test_a_child_that_dies_is_replaced_and_its_jobs_read_interrupted(tmp_path, m
         job_id = ms.submit(numbers, {"n": 400, "nap": 0.2}, executor="thread")
         key = ms.engine.status(job_id).key
         first = ms.engine.process.pid
-        from ms_flow.engine.journal import recorded
-
-        assert _until(lambda: list(recorded(tmp_path / "one" / "executor.db", None)))  # on record
-        os.kill(first, signal.SIGKILL)
+        os.kill(first, signal.SIGKILL)  # the job is on record since `submit` returned
         # with no use of the engine, another starts and the app reads the job as interrupted
         assert _until(lambda: [job.status for job in ms.jobs()] == ["interrupted"], 30)
         # The child can commit the interruption before its open reply publishes the proxy.
@@ -119,6 +127,16 @@ def test_a_shutdown_while_the_engines_process_starts_leaves_none_behind(tmp_path
     ms = _workspace(tmp_path, monkeypatch)
     ms.shutdown()  # right after the project opened: its process may still be starting
     assert ms._engine is None
+
+
+def test_an_error_that_does_not_unpickle_reaches_the_app(tmp_path, monkeypatch):
+    ms = _workspace(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="TwoArguments: broken at home"):
+            ms.request(_raises).result(60)
+        assert ms.engine.wait(ms.submit(numbers, {}, executor="thread"), 60).status == "completed"  # still answers
+    finally:
+        ms.shutdown()
 
 
 def _alive(pid: int) -> bool:
