@@ -285,12 +285,14 @@ def _origin(job, params, options: dict):
     where = f"{job.__module__}:{job.__qualname__}"
     try:
         if named(where) is not job:
+            log.info("%s names another object: a job of it cannot be submitted again from its record", where)
             return None
         params = params.model_dump(mode="json") if hasattr(params, "model_dump") else params
         kept = {name: value for name, value in options.items()
                 if isinstance(value, (bool, int, float, str)) or (name == "resources" and value)}
         return json.loads(json.dumps({"job": where, "params": params, "options": kept}))
-    except Exception:
+    except Exception as error:  # noqa: BLE001 - it runs all the same, only `resume` cannot take it
+        log.info("%s cannot be submitted again from its record: %r", where, error)
         return None
 
 
@@ -319,7 +321,9 @@ class Flow:
         followed from here on a thread, under its identity as its key: when a job of this engine
         follows it already, that job's id is returned.
         """
-        spec = job.__job__
+        spec = getattr(job, "__job__", None)
+        if spec is None:
+            raise TypeError(f"{job!r} is not a job: decorate its source with @job(...)")
         fn, output = spec["task"], spec["output"]
         if spec["params_model"] is not None:
             params = spec["params_model"].model_validate(params or {})
@@ -404,9 +408,11 @@ class Flow:
         """What the job recorded as `key` in `journal` was submitted with: `job` (as `named` reads
         it), `params` and `options`."""
         spec = next((row["spec"] for row in self.engine.recorded(journal) if row["job_id"] == key), None)
-        origin = json.loads(spec or "{}").get("origin")
+        if spec is None:
+            raise ValueError(f"no job {key!r} on record in {journal!r}")
+        origin = json.loads(spec).get("origin")
         if origin is None:
-            raise ValueError(f"job {key!r} is not on record with what it takes to submit it again: "
+            raise ValueError(f"job {key!r} is on record without what it takes to submit it again: "
                              "its function has to be importable and its params JSON")
         return origin
 

@@ -96,7 +96,7 @@ class WorkspaceProjectRuntimeMixin:
             if active_project is not None and active_project.project_db is not None:
                 active_project.project_db.disconnect()
         except Exception:
-            pass
+            self.app_logger.warning("The project's database did not close cleanly", exc_info=True)
         self.logging_manager.clear_project_logging()
         self.project_logger = None
         self._runtime_state = ProjectRuntimeState()
@@ -407,7 +407,7 @@ class WorkspaceProjectRuntimeMixin:
         try:
             self.close_project(cancel_running_tasks=True)
         except Exception:
-            pass
+            self.app_logger.warning("The project did not close cleanly", exc_info=True)
         self._shutdown_runtime_stack()
         try:
             self.logging_manager.stop()

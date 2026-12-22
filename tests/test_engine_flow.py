@@ -322,6 +322,10 @@ def test_a_recorded_job_is_submitted_again_with_what_it_was_submitted_with(proje
             "options": {"executor": "thread", "priority": 3}}
         with pytest.raises(ValueError, match="already ended as completed"):
             flow.resume(engine.status(done).key, journal="project")
+        with pytest.raises(ValueError, match="no job 'nobody' on record"):
+            flow.origin("nobody", "project")
+        with pytest.raises(TypeError, match="is not a job"):
+            flow.submit("coupling")
         cut = flow.submit(every_guest, executor="thread", journal="project")
         _until(lambda: engine.status(cut).chunks_done >= 20)
         key = engine.status(cut).key
