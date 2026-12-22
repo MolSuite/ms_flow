@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 from pathlib import Path
@@ -133,3 +134,48 @@ def test_logging_manager_appends_correlation_fields_when_present(tmp_path):
     assert "project_id=proj-1" in executor_log_text
     assert "job_id=job-2" in executor_log_text
     assert "chunk_id=chunk-3" in executor_log_text
+
+
+def test_two_managers_of_a_namespace_write_each_record_once(tmp_path):
+    log_dir = tmp_path / "logs"
+    first = LoggingManager(global_log_dir=log_dir, root_namespace="dup")
+    second = LoggingManager(global_log_dir=log_dir, root_namespace="dup")
+    first.start()
+    second.start()
+    first.get_app_logger("t").info("once-1")
+    first.stop()  # the second one takes over
+    second.get_app_logger("t").info("once-2")
+    second.stop()
+
+    text = (log_dir / "app.log").read_text()
+    assert text.count("once-1") == 1
+    assert text.count("once-2") == 1
+
+
+def test_ms_flow_module_loggers_reach_the_executor_log(tmp_path):
+    log_dir = tmp_path / "logs"
+    manager = LoggingManager(global_log_dir=log_dir, root_namespace="own")
+    manager.start()
+    logging.getLogger("ms_flow.engine.engine").info("job 1 x: started")
+    manager.stop()
+
+    assert "job 1 x: started" in (log_dir / "executor.log").read_text()
+    assert "job 1 x: started" not in (log_dir / "app.log").read_text()
+    assert logging.getLogger("ms_flow").propagate  # given back when nobody holds it
+
+
+def test_a_tagged_process_follows_the_files_and_leaves_the_console(tmp_path, monkeypatch):
+    from logging.handlers import WatchedFileHandler
+
+    from ms_flow import logger
+
+    monkeypatch.setattr(logger, "PROCESS_TAG", "engine")
+    log_dir = tmp_path / "logs"
+    manager = LoggingManager(global_log_dir=log_dir, root_namespace="tagged")
+    manager.start()
+    assert isinstance(manager._app_handler, WatchedFileHandler)
+    assert manager._console_handler.level == logging.WARNING
+    manager.get_app_logger("t").info("from-the-engine")
+    manager.stop()
+
+    assert "(engine) tagged.app.t: from-the-engine" in (log_dir / "app.log").read_text()

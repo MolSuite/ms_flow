@@ -874,6 +874,8 @@ class Engine:
         job.status, job.after, chunks, job.chunks = RUNNING, (), job.chunks, None
         self._active.append(job)
         self._active.sort(key=lambda j: (-j.priority, j.id))
+        log.info("job %s: started on %s, %s chunks", f"{job.id} {job.name}".rstrip(), job.executor,
+                 "?" if job.total is None else job.total)
         threading.Thread(target=self._feed, args=(job, chunks), name=f"msflow-feed-{job.id}", daemon=True).start()
         if job.timeout is not None:
             self._watch(job)
@@ -1123,6 +1125,10 @@ class Engine:
     def _finish(self, job: _Job, status: str) -> None:
         job.status, job.finished_at, job.chunks, job.skip = status, time.time(), None, None
         job.error = job.fatal or job.error
+        (log.warning if status == FAILED else log.info)(
+            "job %s: %s in %.1f s, %d done, %d failed%s", f"{job.id} {job.name}".rstrip(), status,
+            job.finished_at - job.started_at, job.done, job.failed,
+            f": {job.error.strip().rpartition(chr(10))[2]}" if job.error else "")
         job.ready.clear()
         job.room.set()  # a feeder waiting for room wakes up, sees the status and leaves
         for jobs in (self._active, self._waiting):

@@ -3,13 +3,22 @@ import queue
 import threading
 import time
 from collections import deque
-from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler, WatchedFileHandler
 from pathlib import Path
 from typing import Deque, Optional, Sequence, Union
 
 DEFAULT_MAX_LOG_SIZE = 10 * 1024 * 1024  # 10 MB
 DEFAULT_BACKUP_COUNT = 10
 DEFAULT_RETENTION_DAYS = 30
+
+# What a process that is not the application's own says it is, e.g. "engine" for the engine's
+# process (set before its Workspace starts). Its lines carry the tag, it leaves the console to
+# the application (warnings aside) and it does not rotate the files the application rotates.
+PROCESS_TAG: Optional[str] = None
+_OWN_PACKAGE = "ms_flow"  # ms_flow's own module loggers: they go to the executor channel
+# logger name -> the started managers that want it; only the first one's handler is on it,
+# so two managers of a namespace in one process do not write each record twice.
+_claims: dict[str, list["LoggingManager"]] = {}
 
 
 class ContextAwareFormatter(logging.Formatter):
@@ -83,6 +92,9 @@ class LoggingManager:
         self.executor_level = self._resolve_level(executor_level)
         self.project_level = self._resolve_level(project_level)
         self.console_level = self._resolve_level(console_level)
+        self.process_tag = PROCESS_TAG
+        if self.process_tag:
+            self.console_level = max(self.console_level, logging.WARNING)
 
         if queue_size <= 0:
             self._queue = queue.Queue()
@@ -111,16 +123,19 @@ class LoggingManager:
             raise ValueError(f"Invalid log level: {level}")
         return int(logging._nameToLevel[normalized])
 
-    @staticmethod
-    def _build_formatter() -> logging.Formatter:
+    def _build_formatter(self) -> logging.Formatter:
+        tag = f"({self.process_tag}) " if self.process_tag else ""
         return ContextAwareFormatter(
-            "[{asctime}] [{levelname:^8s}] {name}: {message}",
+            "[{asctime}] [{levelname:^8s}] " + tag + "{name}: {message}",
             style="{",
         )
 
-    def _create_rotating_handler(self, path: Path, level: int) -> RotatingFileHandler:
+    def _create_rotating_handler(self, path: Path, level: int) -> logging.Handler:
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(path, maxBytes=self.max_bytes, backupCount=self.backup_count)
+        if self.process_tag:  # the application rotates the file; this process follows it
+            handler = WatchedFileHandler(path)
+        else:
+            handler = RotatingFileHandler(path, maxBytes=self.max_bytes, backupCount=self.backup_count)
         handler.setLevel(level)
         handler.setFormatter(self._build_formatter())
         return handler
@@ -143,12 +158,13 @@ class LoggingManager:
                 (
                     f"{self.root_namespace}.executor",
                     f"{self.root_namespace}.project",
+                    f"{_OWN_PACKAGE}.",
                 )
             )
         )
 
         self._executor_handler = self._create_rotating_handler(executor_log_path, self.executor_level)
-        self._executor_handler.addFilter(PrefixFilter((f"{self.root_namespace}.executor",)))
+        self._executor_handler.addFilter(PrefixFilter((f"{self.root_namespace}.executor", f"{_OWN_PACKAGE}.")))
 
         self._console_handler = logging.StreamHandler()
         self._console_handler.setLevel(self.console_level)
@@ -185,9 +201,12 @@ class LoggingManager:
                 return
 
             self._configure_core_handlers()
-            base = self._base_logger()
-            if self._queue_handler not in base.handlers:
-                base.addHandler(self._queue_handler)
+            self._base_logger()
+            for name in self._logger_names():
+                claims = _claims.setdefault(name, [])
+                if not claims:
+                    self._attach(name)
+                claims.append(self)
 
             self._started = True
             self._restart_listener()
@@ -205,9 +224,16 @@ class LoggingManager:
                 self._listener.stop()
                 self._listener = None
 
-            base = self._base_logger()
-            if self._queue_handler in base.handlers:
-                base.removeHandler(self._queue_handler)
+            for name in self._logger_names():
+                claims = _claims.get(name, [])
+                if self in claims:
+                    first = claims[0] is self
+                    claims.remove(self)
+                    logging.getLogger(name).removeHandler(self._queue_handler)
+                    if first and claims:  # the next manager that wants it takes over
+                        claims[0]._attach(name)
+                    elif not claims and name == _OWN_PACKAGE:
+                        logging.getLogger(name).propagate = True
 
             for handler in self._active_handlers():
                 try:
@@ -224,6 +250,16 @@ class LoggingManager:
             self._project_handler = None
             self._console_handler = None
             self._project_log_path = None
+
+    def _logger_names(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((self.root_namespace, _OWN_PACKAGE)))
+
+    def _attach(self, name: str) -> None:
+        logger = logging.getLogger(name)
+        if name == _OWN_PACKAGE and name != self.root_namespace:
+            logger.setLevel(min(self.app_level, self.executor_level, self.console_level))
+            logger.propagate = False
+        logger.addHandler(self._queue_handler)
 
     def set_project_logging(self, project_dir: Path):
         with self._lock:

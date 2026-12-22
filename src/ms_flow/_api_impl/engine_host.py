@@ -280,8 +280,10 @@ def _child(conn, init: bytes) -> None:
     _side = "engine"
     sys.setswitchinterval(0.001)  # what asks the engine is answered while the delivery writes
     init = pickle.loads(init)
+    from ms_flow import logger
     from ms_flow.main import Workspace
 
+    logger.PROCESS_TAG = "engine"  # its lines say so; the console stays the application's
     workspace = Workspace(**init["workspace"], engine_host="inline")
     workspace.host_env, workspace.jobs_setup = init["host_env"], init["jobs_setup"]
     ended = threading.Event()
