@@ -184,7 +184,8 @@ class ShardPages:
         return found if keep is None else found & keep
 
     def batches(self, columns):
-        """Every row of the index (``id`` + ``columns``), as Arrow batches in shard order."""
+        """Every row of the index (``id`` + ``columns``) as Arrow batches, one container after another:
+        ids ascend inside a shard, not from one batch to the next."""
         return self._filtered(self._sources(range(len(self._shards["first"]))), columns=tuple(columns))
 
     def _sources(self, ks):
