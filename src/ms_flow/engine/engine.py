@@ -695,6 +695,9 @@ class Engine:
         job.held = [0, 0, time.monotonic(), 0]  # CPUs, GPUs, since when, reads of the cards
         job.ready, job.room, job.hungry, job.fed_all = deque(), threading.Event(), False, False
         job.started_at, job.finished_at, job.finished = time.time(), None, threading.Event()
+        if job.journal is not None:  # on disk before anyone has its id: a crash leaves it interrupted, not unknown
+            job.journal.job_created(job)
+            job.journal.flush()
         self._jobs[job.id] = job
         self._events.put((self._on_submit, job))
         return job.id
@@ -843,11 +846,9 @@ class Engine:
                 log.exception("engine loop: dispatch failed")
 
     def _on_submit(self, job: _Job) -> None:
-        if job.journal is not None:
-            job.journal.job_created(job)
-            if job.journal not in self._journals.values():  # detached between submit() and here
-                job.fatal = "the journal of this job was detached"
-                return self._finish(job, FAILED)
+        if job.journal is not None and job.journal not in self._journals.values():  # detached since submit()
+            job.fatal = "the journal of this job was detached"
+            return self._finish(job, FAILED)
         if job.after:
             self._waiting.append(job)
             self._on_dependency_end(job)

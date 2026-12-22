@@ -45,6 +45,19 @@ def test_a_finished_job_leaves_one_row_and_its_failures(tmp_path):
     assert sum(f.stat().st_size for f in tmp_path.glob("executor.db*")) < 32_000  # 5000 chunks went through
 
 
+def test_a_job_is_on_disk_when_submit_returns(tmp_path):
+    with _engine(tmp_path) as engine:
+        engine._journals["project"].interval = 60  # what the writer does by itself comes too late
+        time.sleep(0.2)  # past the wait it was in
+        gate = threading.Event()
+        jobs = []
+        threads = [threading.Thread(target=lambda: jobs.append(
+            engine.submit("thread", lambda _: gate.wait(30), [1], journal="project"))) for _ in range(8)]
+        [thread.start() for thread in threads], [thread.join() for thread in threads]
+        assert _rows(tmp_path / "executor.db", "SELECT count(DISTINCT n) FROM jobs") == [(8,)] and len(jobs) == 8
+        gate.set()
+
+
 def test_detach_interrupts_and_keeps_what_was_done(tmp_path):
     db = tmp_path / "executor.db"
     with _engine(tmp_path) as engine:

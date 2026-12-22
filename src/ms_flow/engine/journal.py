@@ -1,8 +1,9 @@
 """Journal: what the engine remembers on disk. One SQLite file, one owner, one writer thread.
 
-The engine loop only appends records to a queue. The writer thread puts them on disk, one
-transaction per interval, so a crash loses at most the last interval: those chunks count
-as not done and run again. A chunk is written once, when it ends, and never its payload.
+A job is on disk before `Engine.submit` returns. From there the engine loop only appends
+records to a queue. The writer thread puts them on disk, one transaction per interval, so a
+crash loses at most the last interval: those chunks count as not done and run again. A chunk
+is written once, when it ends, and never its payload.
 """
 from __future__ import annotations
 
@@ -116,13 +117,14 @@ class Journal:
         self._writer = threading.Thread(target=self._write, name="msflow-journal", daemon=True)
         self._writer.start()
 
-    # --- Engine loop: nothing here touches the disk -----------------------------------
-
     def job_created(self, job) -> None:
+        """From the thread that submits it, which then calls `flush`."""
         if job.n is None:  # a job that continues keeps its number
-            job.n = self._next
-            self._next += 1
+            with self._guard:
+                job.n, self._next = self._next, self._next + 1
         self._records.append((job,))
+
+    # --- Engine loop: nothing here touches the disk -----------------------------------
 
     def chunk_finished(self, job, key, attempt: int, error: str | None, label: str | None = None) -> None:
         self._records.append((job.n, key, CHUNK_FAILED if error else CHUNK_DONE, attempt, error, label))
