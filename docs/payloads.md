@@ -1,7 +1,8 @@
 # Payloads
 
 A payload is the bytes of one entity: an CSV, a TSV, a layout. Payloads live in
-append-only volume files under `volumes/`, next to `project.db`. The `ms_payloads`
+append-only volume files under `volumes/`, next to `project.db` (a project on
+[Strata](strata.md) keeps them in its containers, and tasks and sinks are the same). The `ms_payloads`
 table says where each one is. Your tables keep only an id:
 
 ```sql

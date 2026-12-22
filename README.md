@@ -47,17 +47,23 @@ finally:
 ## Install
 
 ```bash
-pip install ms_flow            # engine + projects: SQLite and loky
+pip install ms_flow              # engine + projects: SQLite and loky
+pip install "ms_flow[parquet]"   # tables and storage on Arrow files (Strata)
+pip install "ms_flow[ray]"       # the machines of a network, or the nodes of an HPC job
 ```
 
 ## Documentation
 
 <https://molsuite.github.io/ms_flow/>: a guide to tasks, jobs, sinks, following and
-continuing jobs and where they run, and the API reference.
+continuing jobs and where they run, how a project stores its tables, and the API reference.
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Status
 
-Beta. The public API (`ms_flow`, `ms_flow.api`, `ms_flow.engine`) is the stable surface; `ms_flow.core.*` may change without notice.
+Beta: a minor version may change the API, and the changelog says how. What apps import is
+`ms_flow`, `ms_flow.api`, `ms_flow.engine`, `ms_flow.query`, `ms_flow.sinks`, `ms_flow.table`,
+`ms_flow.strata`, `ms_flow.payloads`, `ms_flow.library` and `ms_flow.campaign`; `ms_flow.core.*`
+may change without notice.
 
 ## License
 

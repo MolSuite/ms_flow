@@ -12,7 +12,8 @@ short without running again what it had done.
 
 ```bash
 pip install ms_flow
-pip install "ms_flow[ray]"   # to run on the machines of a network with Ray
+pip install "ms_flow[ray]"       # to run on the machines of a network with Ray
+pip install "ms_flow[parquet]"   # tables and storage on Arrow files (Strata)
 ```
 
 The package requires Python 3.12 or newer. The desktop widgets (projects,
@@ -67,6 +68,8 @@ finally:
 
 - The [guide](guide.md) explains tasks and jobs, results, following and
   continuing jobs, where jobs run, and the engine without a project.
+- [Tables and storage](strata.md) explains how a project keeps big data in Arrow
+  files, and [Payloads](payloads.md) how it keeps the bytes of each entity.
 - The [API reference](api_reference.md) lists the public names.
 
 ## License
