@@ -46,7 +46,7 @@ def run(project, job, params=None, status="completed"):
 def assert_clean(project, referenced):
     """Every payload is referenced once, and every volume ends where its last payload does: nothing half."""
     assert rows(project, "SELECT COUNT(*) FROM ms_payloads") == [(referenced,)]
-    ends = rows(project, f"SELECT v.id, COALESCE(MAX(p.\"offset\" + 16 + p.length), 32) FROM ms_volumes v"
+    ends = rows(project, "SELECT v.id, COALESCE(MAX(p.\"offset\" + 16 + p.length), 32) FROM ms_volumes v"
                          " LEFT JOIN ms_payloads p ON p.volume_id = v.id GROUP BY v.id")
     assert {project.payloads.path(vid).stat().st_size for vid, _ in ends} and all(
         project.payloads.path(vid).stat().st_size == end for vid, end in ends)

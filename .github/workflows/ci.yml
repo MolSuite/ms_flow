@@ -6,6 +6,12 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run ruff check
+
   tests:
     strategy:
       fail-fast: false
@@ -22,3 +28,17 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: pytest -q -m "not slow and not lab"
+
+  ray:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev,ray]"
+      # The 2 GiB part needs more disk than a runner is sure to have.
+      - run: pytest -q -m "not lab" -k "ray and not 2_gib"

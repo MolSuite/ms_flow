@@ -18,7 +18,6 @@ import json
 import os
 import shutil
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -108,7 +107,6 @@ def main() -> None:
 
         got = []
         job = engine.submit("ray", nap, [{"n": n} for n in range(80)], batch=1, retries=1, on_results=got.extend)
-        seen = set()
         while len(got) < 10:
             time.sleep(0.2)
         Host(a.host).run(f"{a.env}/bin/ray stop --force >/dev/null 2>&1; :", timeout=60)  # the node goes

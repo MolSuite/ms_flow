@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77,<=84.0.0", "setuptools-scm>=8", "wheel"]
+requires = ["setuptools>=77", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -41,7 +41,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Test + development tooling.
-dev = ["pytest>=7.0", "pyarrow>=15", "numpy>=1.24", "pandas", "tqdm", "psutil"]  # pandas: frames given to the writers; tqdm: ms_flow.progress; psutil: busy CPU time on macOS
+dev = ["pytest>=7.0", "pytest-timeout", "pyarrow>=15", "numpy>=1.24", "pandas", "tqdm", "psutil"]  # pandas: frames given to the writers; tqdm: ms_flow.progress; psutil: busy CPU time on macOS
 # `ms_flow.core.data.shard`: shards are Arrow IPC containers; tables and sidecars are Parquet. numpy does the id set algebra in
 # `exclusions` (pyarrow stopped requiring it in 16).
 parquet = ["pyarrow>=15", "numpy>=1.24"]
@@ -64,21 +64,27 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-ms_flow = ["core/settings/*.toml"]
+ms_flow = ["core/settings/*.toml", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# `ms_flow` vive en src/ y los benchmarks en benchmarks/. Con esto pytest los pone en
-# sys.path el solo: ningun test necesita tocar sys.path a mano.
+# `ms_flow` lives in src/ and the benchmarks in benchmarks/: pytest puts both on sys.path, so no
+# test has to.
 pythonpath = ["src", "."]
 # In parallel: `pytest -n 8 --dist loadgroup` (tests/conftest.py groups the Ray and queue modules).
 timeout = 300
 timeout_method = "thread"
 markers = [
-    "slow: tarda segundos (benchmarks y escenarios de concurrencia). Excluir con -m 'not slow'.",
+    "slow: takes seconds (benchmarks and concurrency scenarios). Left out with -m 'not slow'.",
     "lab: needs the vHPC lab (MS_FLOW_LAB=<its lab/ dir>); skipped without it. Run with -m lab.",
 ]
 # Quieten the multiprocessing fork warning emitted by process-pool benchmarks.
 filterwarnings = [
     "ignore::DeprecationWarning:multiprocessing.popen_fork",
 ]
+
+[tool.ruff.lint]
+select = ["E9", "F"]  # errors only, no style
+
+[tool.ruff.lint.per-file-ignores]
+"src/ms_flow/api.py" = ["F822"]  # its names are loaded on first use

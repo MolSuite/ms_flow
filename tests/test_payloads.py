@@ -373,8 +373,6 @@ def test_referencing_columns_come_from_the_app_schema(project):
 # -- V2-1 the type that travels -----------------------------------------------
 
 import pickle
-import subprocess
-import sys
 
 
 def test_payload_pickles_its_bytes_once_and_loads_without_sql():

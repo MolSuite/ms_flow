@@ -2,7 +2,6 @@
 import json
 import random
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest

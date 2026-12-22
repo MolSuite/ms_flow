@@ -283,8 +283,6 @@ _KNOWN: dict = {}  # (project root, the active cuts and their files) -> their un
 def active_exclusions(project_db) -> Exclusions:
     """What is out now: the union of every active cut, read again only when a cut or its file
     changed (every read of the dataset asks for it)."""
-    from ms_flow.core.data.idset import IdSet
-
     # Newest first; a cut rewritten by `restore` keeps the place of the one it replaced.
     registry = _registry(project_db)
     rows = sorted(registry.find(entity_kind=KIND, status=ACTIVE),
