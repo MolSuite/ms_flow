@@ -1144,9 +1144,7 @@ def test_a_chunk_computed_waits_as_delivering_and_counts_in_the_progress():
 @pytest.mark.slow
 def test_a_ray_says_where_each_machine_tells_what_it_uses():
     pytest.importorskip("ray")
-    import urllib.request
-
-    from ms_flow.engine import RayExecutor
+    from ms_flow.engine import RayExecutor, read_metrics
 
     ray = RayExecutor(num_cpus=1)
     try:
@@ -1156,7 +1154,7 @@ def test_a_ray_says_where_each_machine_tells_what_it_uses():
         while "ray_node_cpu_utilization" not in text and time.monotonic() < limit:  # the agent samples every few seconds
             time.sleep(1)
             try:
-                text = urllib.request.urlopen(urls["local"], timeout=5).read().decode()
+                text = read_metrics(urls["local"], timeout=5)
             except OSError:
                 pass
         assert "ray_node_mem_total" in text

@@ -209,6 +209,8 @@ JOB_SH = "#!/bin/sh\n@setup@\nexec @python@ -m ms_flow.runner . @runner@\n"
 # The site's `#SBATCH` (`#$`) lines go first in `@setup@`. The Ray of each job takes a free port
 # (`MS_FLOW_RAY_PORT` to choose one), and `MS_FLOW_RAY_IP` is the address its nodes reach the first
 # one at (by default its first one). What the job ends stops its own Ray, never another job's.
+# Its nodes and the runner show it the job's own token, which Ray asks for since 2.61: in the
+# environment, so no `ps` lists it.
 # `ray start` keeps the limit of open files it is given, often 1024: too few for its sockets.
 TEMPLATES = {
     "none": JOB_SH,
@@ -222,6 +224,7 @@ TEMPLATES = {
              "trap 'p=$(pgrep -d, -f \"/tmp/ray_$job/\"); [ -z \"$p\" ] || "
              "{ pkill -KILL -P \"$p\"; pkill -KILL -f \"/tmp/ray_$job/\"; }' EXIT\n"
              'ulimit -Sn "$(ulimit -Hn)" || :\n'
+             'export RAY_AUTH_TOKEN="${RAY_AUTH_TOKEN:-$(od -An -tx1 -N32 /dev/urandom | tr -d " \\n")}"\n'
              'ray start --head --node-ip-address="$ip" --port="$port" --num-cpus="$cpus" --temp-dir="/tmp/ray_$job" \\\n'
              "    --include-dashboard=false >/dev/null\n"
              'srun --nodes=$((n - 1)) --ntasks=$((n - 1)) --exclude="$SLURMD_NODENAME" sh -c \\\n'

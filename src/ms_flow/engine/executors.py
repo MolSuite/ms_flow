@@ -254,6 +254,25 @@ def _cluster(ray, capacity: int | None = None) -> tuple[int, tuple]:
     return capacity or int(total[0]), total
 
 
+def read_metrics(url: str, timeout: float = 10) -> str:
+    """The Prometheus text at one of the URLs of `RayExecutor.nodes`, with the token of this
+    process's Ray where Ray asks for one (by default since 2.61)."""
+    from urllib.request import Request, urlopen
+
+    headers = {}
+    try:
+        from ray._private.authentication.authentication_utils import is_token_auth_enabled
+
+        if is_token_auth_enabled():
+            from ray._raylet import AuthenticationTokenLoader
+
+            headers = AuthenticationTokenLoader.instance().get_token_for_http_header() or {}
+    except ImportError:  # a Ray that knows no tokens
+        pass
+    with urlopen(Request(url, headers=headers), timeout=timeout) as answer:
+        return answer.read().decode()
+
+
 class RayExecutor:
     """Tasks on a Ray cluster, which shares out its own CPUs, GPUs and memory.
 
@@ -450,8 +469,8 @@ class RayExecutor:
 
     def nodes(self) -> dict:
         """Where each node of the cluster says what its machine is using, by the name `hosts`
-        gives it (this machine is `local`): the URL of the metrics Ray exports there, as
-        Prometheus text, CPU, memory and GPUs of the whole machine. Asks Ray, so not from a
+        gives it (this machine is `local`): the URL of the metrics Ray exports there, for
+        `read_metrics`, CPU, memory and GPUs of the whole machine. Asks Ray, so not from a
         thread that cannot wait."""
         here, names, urls = self._ray.get_runtime_context().get_node_id(), self._names or {}, {}
         # ponytail: two nodes on one machine are shown as the first, the head before any other.

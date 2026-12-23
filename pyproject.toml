@@ -46,7 +46,7 @@ dev = ["pytest>=7.0", "pytest-timeout", "pyarrow>=15", "numpy>=1.24", "pandas", 
 # `exclusions` (pyarrow stopped requiring it in 16).
 parquet = ["pyarrow>=15", "numpy>=1.24"]
 # `ms_flow.engine.RayExecutor`: the machines of a network, or the nodes of an HPC job.
-ray = ["ray>=2.9"]
+ray = ["ray[default]>=2.9"]  # plain Ray has no metrics of its nodes
 
 [project.urls]
 Homepage = "https://github.com/MolSuite/ms_flow"

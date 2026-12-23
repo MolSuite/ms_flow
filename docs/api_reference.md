@@ -43,6 +43,7 @@ with an underscore are implementation details.
         - ProcessExecutor
         - ThreadExecutor
         - RayExecutor
+        - read_metrics
         - Flow
 
 ## Hosts and executors

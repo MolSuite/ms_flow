@@ -35,6 +35,8 @@ change is under **Removed** and **Changed**. Before 0.14, see the
 - An error of the engine process that cannot be unpickled reaches the app instead of hanging it.
 - A task on a thread that takes its process down fails its chunk instead of leaving the job running.
 - Ray: a full disk while bringing a result is reported as such, not as a lost worker.
+- Ray 2.61, which asks for a token: the Ray of a Slurm job on several nodes makes its own, and `read_metrics`
+  shows it. The `ray` extra installs `ray[default]`, without which a node has no metrics.
 - Volumes read more than 2 GiB at once and keep payloads of more than 4 GiB.
 
 ### Removed
