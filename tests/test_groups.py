@@ -205,7 +205,8 @@ def test_a_read_holds_bounded_files_across_many_writes(db):
     for i in range(120):  # every write touches the same shard
         t.write("state", {"id": [1], "status": [f"v{i}"]})
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 60, hard))
+    fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir(fds)) + 60, hard))
     try:
         assert t.read(["status"]).to_pylist() == [{"id": 1, "status": "v119"}]
         assert t.repack(["state"]) == ["state"]
