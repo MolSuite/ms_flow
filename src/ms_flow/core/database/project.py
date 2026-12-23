@@ -160,12 +160,12 @@ class ProjectStore:
         """Reserve a contiguous range and return its first positive ID."""
         count = max(1, int(count))
         with self.engine.begin() as conn:
-            end = conn.exec_driver_sql(
+            conn.exec_driver_sql(  # no RETURNING: an old SQLite, as in `strata_layout`
                 "INSERT INTO ms_project_meta (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value "
-                "RETURNING value",
+                "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value",
                 (f"seq:{name}", count),
-            ).scalar_one()
+            )
+            end = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (f"seq:{name}",)).scalar_one()
         return int(end) - count + 1
 
     @classmethod

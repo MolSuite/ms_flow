@@ -77,14 +77,14 @@ def ensure_collection_conn(
                              (str(domain), str(policy_json), int(existing.id)))
     if existing is not None and (existing.directory or not directory):
         return int(existing.id)
-    row = conn.exec_driver_sql(
+    # No RETURNING here nor below: it needs SQLite 3.35, and the Python of a cluster may bring an older one (RHEL 9: 3.34).
+    conn.exec_driver_sql(
         "INSERT INTO ms_collections "
         "(name, domain, mode, directory, spec_json, schema_version, policy_json, "
         "parent_collection_id, immutable, next_seq, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP) "
         "ON CONFLICT(name) DO UPDATE SET "
-        "directory = CASE WHEN directory = '' AND excluded.directory != '' THEN excluded.directory ELSE directory END "
-        "RETURNING id",
+        "directory = CASE WHEN directory = '' AND excluded.directory != '' THEN excluded.directory ELSE directory END",
         (
             str(name),
             str(domain),
@@ -96,8 +96,8 @@ def ensure_collection_conn(
             parent_collection_id,
             1 if immutable else 0,
         ),
-    ).first()
-    return int(row[0])
+    )
+    return int(conn.exec_driver_sql("SELECT id FROM ms_collections WHERE name=?", (str(name),)).scalar_one())
 
 
 def configure(project_db, series: dict[str, str], *, directory: str = "data", version: int = 1) -> None:
@@ -158,17 +158,17 @@ def _allocate_with_collection(
 ) -> tuple[int, Path]:
     rel_dir = folder.relative_to(project_base).as_posix() if folder.is_relative_to(project_base) else folder.as_posix()
     name = str(role) if role else f"dir:{rel_dir}"
-    row = conn.exec_driver_sql(
+    conn.exec_driver_sql(
         "INSERT INTO ms_collections "
         "(name, domain, mode, directory, spec_json, schema_version, policy_json, "
         "parent_collection_id, immutable, next_seq, created_at) "
         "VALUES (?, ?, 'strata', ?, '{}', 1, '{}', NULL, 0, 1, CURRENT_TIMESTAMP) "
         "ON CONFLICT(name) DO UPDATE SET "
         "next_seq = next_seq + 1, "
-        "directory = CASE WHEN directory = '' THEN excluded.directory ELSE directory END "
-        "RETURNING id, next_seq",
+        "directory = CASE WHEN directory = '' THEN excluded.directory ELSE directory END",
         (name, str(domain), rel_dir),
-    ).first()
+    )
+    row = conn.exec_driver_sql("SELECT id, next_seq FROM ms_collections WHERE name=?", (name,)).one()
     collection_id, n = int(row[0]), int(row[1])
     return collection_id, folder / f"{(n - 1) // _BUCKET_SIZE:04d}" / f"c{n:06d}{suffix}"
 
