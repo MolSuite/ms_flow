@@ -224,7 +224,7 @@ TEMPLATES = {
              "trap 'p=$(pgrep -d, -f \"/tmp/ray_$job/\"); [ -z \"$p\" ] || "
              "{ pkill -KILL -P \"$p\"; pkill -KILL -f \"/tmp/ray_$job/\"; }' EXIT\n"
              'ulimit -Sn "$(ulimit -Hn)" || :\n'
-             'export RAY_AUTH_TOKEN="${RAY_AUTH_TOKEN:-$(od -An -tx1 -N32 /dev/urandom | tr -d " \\n")}"\n'
+             'export RAY_AUTH_MODE=token RAY_AUTH_TOKEN="${RAY_AUTH_TOKEN:-$(od -An -tx1 -N32 /dev/urandom | tr -d " \\n")}"\n'
              'ray start --head --node-ip-address="$ip" --port="$port" --num-cpus="$cpus" --temp-dir="/tmp/ray_$job" \\\n'
              "    --include-dashboard=false >/dev/null\n"
              'srun --nodes=$((n - 1)) --ntasks=$((n - 1)) --exclude="$SLURMD_NODENAME" sh -c \\\n'
