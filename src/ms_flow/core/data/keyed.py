@@ -15,6 +15,7 @@ import pickle
 import threading
 import time
 from collections import OrderedDict
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -28,6 +29,7 @@ from ms_flow.core.data.plan import _TablePlan, cached_read
 from ms_flow.core.data.snapshots import _Snapshots, stage_snapshot
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode, _SQLiteTable, open_sql_table
 from ms_flow.core.data.groups import DOMAIN, KEY, SPAN, GroupedTable, _root
+from ms_flow.core.data.held import ram
 from ms_flow.core.data.idset import IdSet
 from ms_flow.core.data.orders import OrderIndex
 from ms_flow.table import Expr, Order, SortedIndex, ValueIndex, all_of, sort_indices
@@ -37,9 +39,6 @@ KINDS = {"value": ValueIndex, "sorted": SortedIndex}
 _LOADED: dict[tuple, tuple] = {}  # (root, table, column) -> (version json, index): one per process
 _LOCK = threading.Lock()
 
-HELD_BYTES = int(os.environ.get("MSFLOW_TABLE_CACHE_MB", "512")) << 20
-# Order indexes held per process, the last one asked for always (it is the view on screen).
-ORDER_BYTES = int(os.environ.get("MSFLOW_ORDER_CACHE_MB", "4096")) << 20
 ORDER_FILES = 16  # per table on disk, the least recently written go
 _ORDERS: "OrderedDict[tuple, _Order]" = OrderedDict()  # (root, table, spec digest) -> its state
 _ORDER_LOCKS: dict[tuple, threading.Lock] = {}
@@ -47,16 +46,21 @@ _HELD: "OrderedDict[tuple[str, str], tuple[tuple, pa.Table]]" = OrderedDict()  #
 
 
 def _hold(slot: tuple[str, str], version: tuple, table: pa.Table) -> None:
-    """LRU of the tables' held columns within ``HELD_BYTES``; one larger is not kept."""
+    """Hold a table's columns, counted by `ram`; more than its limit is not kept."""
+    fits = table.nbytes <= ram.limit
     with _LOCK:
         _HELD.pop(slot, None)
-        if table.nbytes > HELD_BYTES:
-            return
-        _HELD[slot] = (version, table)
-        total = sum(t.nbytes for _v, t in _HELD.values())
-        while total > HELD_BYTES:
-            _old, (_v, gone) = _HELD.popitem(last=False)
-            total -= gone.nbytes
+        if fits:
+            _HELD[slot] = (version, table)
+    if fits:
+        ram.keep(("table", *slot), table.nbytes, partial(_let_go, _HELD, slot))
+    else:
+        ram.forget(("table", *slot))
+
+
+def _let_go(held: OrderedDict, slot: tuple) -> None:
+    with _LOCK:
+        held.pop(slot, None)
 
 
 def _aligned(ids: np.ndarray, table: pa.Table) -> pa.Table:
@@ -86,8 +90,9 @@ class Table:
     allocates one), and ``indexes`` ({column: "value" | "sorted"})."""
 
     def __init__(self, project, name: str, groups: Mapping[str, pa.Schema | Sequence[pa.Field]], *,
-                 key: Sequence[str] = (), indexes: Mapping[str, str] | None = None, folder: str | None = None):
-        self.store = GroupedTable(project, name, groups, folder=folder)
+                 key: Sequence[str] = (), indexes: Mapping[str, str] | None = None, folder: str | None = None,
+                 join_after: int | None = None):
+        self.store = GroupedTable(project, name, groups, folder=folder, join_after=join_after)
         self.db, self.name, self.key = self.store.db, self.store.name, tuple(key)
         self.indexes = dict(indexes or {})
         for name_ in (*self.key, *self.indexes):
@@ -98,21 +103,25 @@ class Table:
                 raise ValueError(f"index of {name_!r}: {kind!r} is not one of {sorted(KINDS)}")
 
     @classmethod
-    def declare(cls, project, name, groups, *, mode: StorageMode = "strata", key=(), indexes=None, folder=None):
+    def declare(cls, project, name, groups, *, mode: StorageMode = "strata", key=(), indexes=None, folder=None,
+                join_after=None):
         """Declare an Arrow table on Strata, SQLite, or SQLite with binary columns in volumes."""
         if mode == "strata":
-            return cls(project, name, groups, key=key, indexes=indexes, folder=folder)
+            return cls(project, name, groups, key=key, indexes=indexes, folder=folder, join_after=join_after)
         if mode not in STORAGE_MODES:
             raise ValueError(f"unsupported storage mode {mode!r}; expected one of {STORAGE_MODES}")
         if folder is not None:
             raise ValueError("folder is only used by Strata tables")
+        if join_after is not None:
+            raise ValueError("join_after is only used by Strata tables")
         layout = GroupedTable(project, name, groups)
         return _SQLiteTable(layout.db, layout.name, layout.schema, mode=mode, key=key, indexes=indexes)._declare()
 
     @staticmethod
-    def grouped(project, name, groups, *, folder=None, span=SPAN):
-        """Open a Strata table for explicit writes to its declared column groups."""
-        return GroupedTable(project, name, groups, folder=folder, span=span)
+    def grouped(project, name, groups, *, folder=None, span=SPAN, join_after=None):
+        """Open a Strata table for explicit writes to its declared column groups. ``join_after``:
+        join an id range spread over more shards than this while it is written."""
+        return GroupedTable(project, name, groups, folder=folder, span=span, join_after=join_after)
 
     @staticmethod
     def versioned(project, name):
@@ -288,8 +297,7 @@ class Table:
             tag = json.dumps(version)
             with _LOCK:
                 held = _ORDERS.get(slot)
-                if held is not None:
-                    _ORDERS.move_to_end(slot)
+            ram.touch(("order", *slot))
             if held is None:
                 held = _Order.load(self._order_file(digest), spec)
             if held is not None and held.tag == tag:
@@ -311,11 +319,8 @@ class Table:
             held.save(self._order_file(digest))
             with _LOCK:
                 _ORDERS[slot] = held
-                _ORDERS.move_to_end(slot)
-                total = sum(h.index.nbytes for h in _ORDERS.values())
-                while total > ORDER_BYTES and len(_ORDERS) > 1:
-                    _old, gone = _ORDERS.popitem(last=False)
-                    total -= gone.index.nbytes
+            # Whatever its size: it is the view on screen.
+            ram.keep(("order", *slot), index.nbytes, partial(_let_go, _ORDERS, slot))
             return index
 
     def _order_file(self, digest: str) -> Path:
@@ -334,8 +339,7 @@ class Table:
         slot = (str(_root(self.db)), self.name)
         with _LOCK:
             hit = _HELD.get(slot)
-            if hit is not None:
-                _HELD.move_to_end(slot)
+        ram.touch(("table", *slot))
         for _ in range(3):  # a write landing between two reads: again, so every column is of one version
             version = self.store.version()
             if hit is None or hit[0] != version:
@@ -382,7 +386,7 @@ class Table:
     def read(self, columns: Sequence[str] | None = None, *, where: Expr | None = None,
              ids: IdSet | None = None) -> pa.Table:
         """`scan` as one table, for the columns that fit in memory: those of a whole read, of
-        ``where`` and of a small table are held (``HELD_BYTES``, all tables together), so the next
+        ``where`` and of a small table are held (`held.ram`, all tables together), so the next
         read costs no file; a narrow read of a big table reads only its rows."""
         names = [n for n in (self.schema.names[1:] if columns is None else columns) if n != KEY]
         ids, rest = self._narrow(where, ids)
@@ -512,6 +516,7 @@ class Table:
                 kept.save(self._order_file(digest), force=True)
                 with _LOCK:
                     _ORDERS[(*slot, digest)] = kept
+                ram.keep(("order", *slot, digest), index.nbytes, partial(_let_go, _ORDERS, (*slot, digest)))
         return done
 
     def tidy(self, shards: int = 8) -> list[str]:
@@ -576,7 +581,10 @@ def tidy_groups(tables, *, min_deltas: int = 9) -> list[str]:
             if table.has_segments(group):
                 if table.compact_segments(group):
                     changed.append(f"{table.name}:{group}")
-            elif table.deltas(group) >= min_deltas:
+                continue
+            while table.join_after is not None and table.join_crowded(group)[1]:
+                pass  # ranges crowded before the table was declared to join them
+            if table.deltas(group) >= min_deltas:
                 normal.append(group)
         if normal:
             changed.extend(f"{table.name}:{group}" for group in table.repack(normal))

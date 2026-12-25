@@ -77,6 +77,7 @@ class WorkspaceProjectRuntimeMixin:
 
     def _close_project_runtime(self):
         active_project = self._runtime_state.active_project
+        self._close_reader()
         with self._hosting:  # a start of the engine's process opens the project first: see `_warm`
             flow, self._flow = self._flow, None
         if flow is not None:  # before the project goes: what its jobs delivered is written first
@@ -373,6 +374,7 @@ class WorkspaceProjectRuntimeMixin:
         )
         if touch_master:
             self.project_manager.touch_project(context.id)
+        self._start_reader()  # ahead of the first table
         if self._host != "process":
             return
         with self._hosting:  # one at a time with a start of the engine's process

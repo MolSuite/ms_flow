@@ -244,7 +244,7 @@ def test_a_library_part_writer_commits_into_its_segment_folder(db, tmp_path):
         writer.commit([receipt], role_mask=2)
     [row] = library.files(role_mask_any=2)
     path = Path(Table.file(row["path"]).path)
-    assert is_segment(folder, path) and path.parent == segment_folder(folder, "run-1")
+    assert is_segment(path) and path.parent == segment_folder(folder, "run-1")
 
 
 def test_snapshot_failed_replace_keeps_previous_table(db, tmp_path):

@@ -1,9 +1,10 @@
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
-from ms_flow.core.data import catalog
+from ms_flow.core.data import catalog, groups
 from ms_flow.core.data.groups import GroupedTable, compare
 from ms_flow.core.data.idset import IdSet
 from ms_flow.core.database import ProjectStore
@@ -89,7 +90,7 @@ def test_an_abandoned_open_segment_is_sealed_at_open_and_does_not_block_tidy(db)
     assert seal_open_segments(db) == 1
     assert seal_open_segments(db) == 0
     assert table.has_segments("flags")
-    tidy_groups([table])  # one row: not worth a packed file, only marked checked
+    tidy_groups([table])
     assert not table.has_segments("flags")
     assert rows(table.read(["pains"])) == {1: (False,), 2: (True,)}
 
@@ -100,29 +101,81 @@ def test_sealed_segment_cannot_shadow_a_later_update(db):
     table.write("flags", {"id": [2], "pains": [True]}, segment="job")
     table.seal_segment("flags", "job")
     table.write("flags", {"id": [1], "pains": [False]})
-    before = table.version()
+    before = table.version()  # that write took what the segment held of its range out of its way
     assert table.compact_segments("flags") == 0
     assert table.version() == before
     assert rows(table.read(["pains"])) == {1: (False,), 2: (True,)}
+    table.write("flags", {"id": [2], "pains": [False]}, segment="job")  # and a segment's later row wins too
+    assert rows(table.read(["pains"])) == {1: (False,), 2: (False,)}
+    with table.buffered():
+        table.write("flags", {"id": [2], "pains": [None]})
+    assert rows(table.read(["pains"])) == {1: (False,), 2: (None,)}
 
 
-def test_running_jobs_fold_small_writes_into_whole_shards_and_reads_only_patch(db, monkeypatch):
+@pytest.mark.parametrize("seed", range(2))
+def test_jobs_small_writes_reach_the_container_as_whole_shards_once(db, monkeypatch, seed):
+    from ms_flow.core.data import segments
+
+    monkeypatch.setattr(segments, "FOLD_SHARDS", 8)
+    rng = np.random.default_rng(seed)
+    table, cold = GroupedTable(db, "mols", GROUPS, span=16), GroupedTable(db, "mols", GROUPS, span=16)
+    start, expected, moved, middle = table.version(), {}, 0, None
+    chunks = np.arange(1, 641).reshape(-1, 2)
+    chunks = [chunks[i] for i in np.argsort(np.arange(len(chunks)) + rng.normal(0, 12, len(chunks)))]
+    for at, ids in enumerate(chunks):  # two jobs at once, their chunks out of order
+        if at == 200:
+            middle = table.version()
+        value = [bool(v) for v in rng.integers(0, 2, len(ids))]
+        table.write("flags", {"id": ids, "pains": value}, segment="ab"[at % 2])
+        expected.update(zip(ids.tolist(), value))
+        moved += table.fold_segments("flags")
+        if at % 37 == 5:  # an id a job wrote, written again by something else, then by the other job
+            again = int(ids[0])
+            table.write("flags", {"id": [again], "pains": [None]})
+            if at % 2:
+                table.write("flags", {"id": [again], "pains": [True]}, segment="ab"[(at + 1) % 2])
+            expected[again] = True if at % 2 else None
+        if at % 25 == 0:
+            assert rows(table.read(["pains"])) == {i: (v,) for i, v in expected.items()}
+    assert 30 <= moved <= 70  # 40 ranges, 320 writes: each about once
+    for job in "ab":
+        table.seal_segment("flags", job)
+    assert table.compact_segments("flags") >= 2 and not table._in_segments("flags")
+    wanted = {i: (v,) for i, v in expected.items()}
+    held = table._state("flags")
+    groups._CACHE.clear()  # what a new process reads is what this one brought up to date
+    assert rows(cold.read(["pains"])) == wanted
+    again = cold._state("flags")
+    assert held[0] == again[0] and held[2] == again[2]
+    assert [(e.path, e.row["shard"]) for e in held[1]] == [(e.path, e.row["shard"]) for e in again[1]]
+    # moving rows changes no value: what was written since a version is still known, never less
+    assert table.written_since(start, ["pains"]).ids().tolist() == sorted(expected)
+    since = table.written_since(middle, ["pains"])
+    assert since.contains(np.concatenate(chunks[200:])).all() and len(since) < len(expected)
+
+
+def test_a_range_that_comes_whole_or_stops_growing_leaves_the_segment(db, monkeypatch):
     from ms_flow.core.data import segments
 
     monkeypatch.setattr(segments, "FOLD_SHARDS", 4)
-    table = GroupedTable(db, "mols", GROUPS)
-    start = table.version()
-    for i in range(1, 33):  # two jobs at once, their fresh ids interleaved, one row a write
-        job = "a" if i % 2 else "b"
-        table.write("flags", {"id": [i], "pains": [i % 3 == 0]}, segment=job)
-        table.fold_segment("flags", job)
-        if i == 13:
-            middle = table.version()
-    assert table.crowding() <= 4  # 32 without folding
-    assert rows(table.read(["pains"])) == {i: (i % 3 == 0,) for i in range(1, 33)}
-    # a fold moves rows: what was new since a version is still known, nothing else
-    assert table.written_since(start, ["pains"]).ids().tolist() == list(range(1, 33))
-    assert table.written_since(middle, ["pains"]).ids().tolist() == list(range(14, 33))
+    table = GroupedTable(db, "mols", GROUPS, span=8)
+    table.write("flags", {"id": range(8), "pains": [True] * 8}, segment="job")
+    assert table._segment_files("flags") == []  # whole: nothing to wait for
+    for i in (8, 9, 10):  # the rest of 8..15 never comes
+        table.write("flags", {"id": [i], "pains": [False]}, segment="job")
+    for i in range(16, 24):
+        table.write("flags", {"id": [i], "pains": [False]}, segment="job")
+        table.fold_segments("flags")
+    assert table._in_segments("flags") == []
+    assert sorted(e.k for e in table._state("flags")[1]) == [0, 1, 2]
+
+
+def test_copying_a_group_with_an_open_segment_keeps_the_later_write(db):
+    table, copy = GroupedTable(db, "mols", GROUPS), GroupedTable(db, "copy", GROUPS)
+    table.write("flags", {"id": [1, 2], "pains": [True, True]}, segment="job")
+    table.write("flags", {"id": [1], "pains": [False]})
+    assert copy.copy_group_from(table, "flags", table.ids())
+    assert rows(copy.read(["pains"])) == {1: (False,), 2: (True,)}
 
 
 def test_groups_merge_latest_wins_and_repack(db):
@@ -238,9 +291,9 @@ def test_places_find_the_latest_bytes_and_reads_skip_entries_out_of_range(db, mo
 
 def test_point_reads_decode_only_their_batches(db, monkeypatch):
     """A write is cut into small batches; a read of a few ids decodes only the batches holding them."""
-    from ms_flow.core.data import container, groups
+    from ms_flow.core.data import container
 
-    monkeypatch.setattr(groups, "BATCH_BYTES", 64)  # a few rows per batch
+    monkeypatch.setattr("ms_flow.core.data.encoded.BATCH_BYTES", 64)  # a few rows per batch
     t = GroupedTable(db, "mols", GROUPS)
     t.write("state", {"id": list(range(1000)), "status": [f"s{i}" for i in range(1000)],
                       "score": [float(i) for i in range(1000)]})
@@ -287,3 +340,125 @@ def test_repack_keeps_the_write_structure(db):
     got = rows(t.read(["status"]))
     assert len(got) == 998 and got[150] == ("y",) and 420 not in got
     assert t.repack() == []
+
+
+def test_small_writes_are_joined_as_they_come(db):
+    """Random writes, partial ones, deletes and rollbacks read the same as with no joining."""
+    joining = GroupedTable(db, "joining", GROUPS, span=64, join_after=4)
+    plain = GroupedTable(db, "plain", GROUPS, span=64)
+    rng, gone = np.random.default_rng(3), set()
+    for step in range(60):
+        ids = [int(i) for i in rng.choice(200, 6, replace=False) if i not in gone]
+        data = {"id": ids, "status": [f"{step}.{i}" for i in ids]}
+        if step % 3 == 0:
+            data = {"id": ids, "score": [float(step)] * len(ids)}
+        elif step % 3 == 1:
+            data["score"] = [None] * len(ids)
+        before = joining.version()
+        for table in (joining, plain):
+            if step % 10 == 9:
+                with pytest.raises(KeyError), db.publish():
+                    for _ in range(6):
+                        table.write("state", {"id": ids, "status": ["lost"] * len(ids)})
+                    raise KeyError
+            table.write("state", data)
+            if step == 30:
+                table.delete(ids[:2])
+        # What a held copy patches: the ids written, not those a join moved.
+        assert joining.written_since(before, ["status"], deletes=True) == IdSet.from_ids(
+            ids if "status" in data else [])
+        if step == 30:
+            gone.update(ids[:2])
+        if step % 7 == 0:
+            some = IdSet.from_ids(ids)
+            assert joining.read().equals(plain.read())
+            assert joining.read(["score"], ids=some).equals(plain.read(["score"], ids=some))
+    assert joining.crowding() <= 32 < plain.crowding()
+    assert joining.deltas("state") > 30
+    groups._CACHE.clear()  # read from the files again
+    want = plain.read()
+    assert joining.read().equals(want) and joining.presence("state") == plain.presence("state")
+    fresh = GroupedTable(db, "fresh", GROUPS, span=64)
+    assert fresh.copy_group_from(joining, "state", IdSet.from_ids(range(0, 200, 2)))
+    assert rows(fresh.read()) == {i: v for i, v in rows(want).items() if i % 2 == 0}
+    assert joining.repack() == ["state"] and joining.deltas("state") == 0
+    assert joining.read().equals(want) and not joining.deleted()
+
+
+def test_only_light_crowded_ranges_are_joined(db, monkeypatch):
+    from ms_flow.core.data.keyed import tidy_groups
+
+    table = GroupedTable(db, "t", GROUPS, span=100)
+    for i in range(40):
+        table.write("state", {"id": [i], "status": [f"v{i}"]})
+    want = table.read()
+    assert table.crowding() == 40 and table.join_crowded("state")[1] == 0  # not declared: never
+    table.join_after = 4
+    monkeypatch.setattr(groups, "JOIN_BYTES", 1000)
+    table.write("state", {"id": [40], "status": ["v40"]})
+    assert table.join_crowded("state") == ({0}, 0) and table.crowding() == 41  # too heavy
+    monkeypatch.undo()
+    assert tidy_groups([table]) == ["t:state"]  # crowded from before: joined when idle
+    assert table.crowding() == 1 and table.deltas("state") == 0
+    assert table.read(ids=IdSet.from_ids(range(40))).equals(want)
+
+
+def test_a_failed_join_does_not_fail_the_write(db, monkeypatch):
+    table = GroupedTable(db, "t", GROUPS, join_after=4)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("no")
+
+    monkeypatch.setattr(table, "read_plan", broken)
+    for i in range(10):
+        table.write("state", {"id": [i], "status": [f"v{i}"]})
+    monkeypatch.undo()
+    assert table.read(["status"])["status"].to_pylist() == [f"v{i}" for i in range(10)]
+
+
+def test_small_reads_go_over_the_shards_once_and_see_later_writes(db):
+    table = GroupedTable(db, "t", GROUPS, span=4)
+    table.write("state", {"id": list(range(0, 400, 2)), "status": ["a"] * 200})
+    table.write("flags", {"id": [1, 4, 900], "pains": [True] * 3})
+    assert rows(table.read(ids=IdSet.from_ids([1, 2, 900]))) == {
+        1: (None, None, True), 2: ("a", None, None), 900: (None, None, True)}
+    entries = table._state("state")[1]
+    kept = table._by_range("state", entries)[0]
+    table.read(["status"], ids=IdSet.from_ids([8]))
+    assert table._by_range("state", table._state("state")[1])[0] is kept
+    table.write("state", {"id": [8, 5000], "status": ["b", "c"]})
+    assert rows(table.read(["status"], ids=IdSet.from_ids([6, 8, 5000]))) == {6: ("a",), 8: ("b",), 5000: ("c",)}
+
+
+def test_what_a_worker_encoded_is_appended_as_it_is(db, monkeypatch):
+    import pickle
+
+    from ms_flow.core.data import container
+    from ms_flow.core.data.encoded import encode_table
+
+    def encoded(ids, value):
+        table = pa.table({"id": pa.array(ids, pa.int64()), "status": [f"{value}{i}" for i in ids],
+                          "score": [float(i) for i in ids]})
+        return pickle.loads(pickle.dumps(encode_table(table, group="state", span=64)))
+
+    written, joined = GroupedTable(db, "w", GROUPS, span=64), GroupedTable(db, "e", GROUPS, span=64)
+    parts = [encoded([130, 3, 1, 3], "a"), encoded([3, 200], "b")]
+    assert parts[0].keys.tolist() == [1, 3, 130] and parts[0].table()["id"].to_pylist() == [1, 3, 130]
+    for part in parts:
+        written.write("state", part.table())
+    monkeypatch.setattr(container, "encode", None)  # nothing is encoded, so nothing compressed, here
+    assert joined.write_encoded(parts) == 5
+    monkeypatch.undo()
+    assert joined.read().equals(written.read())
+    assert joined.read(["status"], ids=IdSet.from_ids([3]))["status"].to_pylist() == ["b3"]
+
+    joined.write_encoded(encoded(list(range(64)), "c"), segment="job")  # a whole range: not kept apart
+    joined.write_encoded(encoded([70, 3], "d"), segment="job")
+    joined.write_encoded(encoded([3], "e"))  # hides the row a segment holds
+    assert joined.read(["status"], ids=IdSet.from_ids([2, 3, 70]))["status"].to_pylist() == ["c2", "e3", "d70"]
+
+    with pytest.raises(ValueError, match="not encoded as"):
+        GroupedTable(db, "other", GROUPS, span=32).write_encoded(parts[0])
+    joined.delete([130])
+    with pytest.raises(ValueError, match="not reused"):
+        joined.write_encoded(parts[0])

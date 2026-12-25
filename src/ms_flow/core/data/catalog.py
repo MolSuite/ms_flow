@@ -158,33 +158,18 @@ def list_collections(project_db, *, domain: str | None = None) -> list[dict[str,
         ]
 
 
-def _resolve_collection_id(session, collection: str | int) -> int | None:
-    from sqlmodel import select
-
-    from ms_flow.core.database.project_models import StrataCollection
-
-    if isinstance(collection, int):
-        return int(collection)
-    found = session.exec(select(StrataCollection.id).where(StrataCollection.name == str(collection))).first()
-    return int(found) if found is not None else None
-
-
 def active_version_id(project_db, collection: str | int = SOURCE) -> int | None:
     """Active version id of ``collection`` (defaults to ``SOURCE``). None before first activation."""
-    from sqlmodel import select
-
-    from ms_flow.core.database.project_models import CollectionVersion
-
-    with project_db.get_session() as session:
-        col_id = _resolve_collection_id(session, collection)
-        if col_id is None:
-            return None
-        row = session.exec(
-            select(CollectionVersion.id)
-            .where(CollectionVersion.collection_id == col_id, CollectionVersion.is_active == True)  # noqa: E712
-            .order_by(CollectionVersion.id.desc())
-        ).first()
-        return int(row) if row is not None else None
+    # Asked several times per write and per read: plain SQL, not an ORM session.
+    if isinstance(collection, int):
+        owner, value = "?", int(collection)
+    else:
+        owner, value = "(SELECT id FROM ms_collections WHERE name=?)", str(collection)
+    with project_db.engine.connect() as conn:
+        found = conn.exec_driver_sql(
+            f"SELECT id FROM ms_collection_versions WHERE collection_id={owner} AND is_active ORDER BY id DESC LIMIT 1",
+            (value,)).scalar()
+    return None if found is None else int(found)
 
 
 def active_generation_id(project_db, collection: str | int = SOURCE) -> int | None:
@@ -770,6 +755,7 @@ class ContainerWriter:
                     .order_by(CatalogFile.id)
                 ).all()
             rows = [row for row in rows if str(row.path).endswith(SUFFIX)]
+            newest = max((row.id for row in rows if Path(str(row.path)).parent.parent.name != SEGMENT_DIRECTORY), default=0)
             if self.isolated:
                 rows = [row for row in rows if Path(resolve_path(self.db, row.path)).parent == folder]
             for file_id, path, _status, location, _n_rows in ([] if self.append_in_publication else rows):
@@ -778,7 +764,13 @@ class ContainerWriter:
                 for row in container.read_index(resolve_path(self.db, path))[1]:
                     if row["part"] and row["part"].startswith(self.prefix):
                         self._done.setdefault(row["part"], []).append(shard_id(file_id, row["shard"]))
+            if self.append_in_publication and not self.isolated:  # jobs' own files: never this writer's
+                rows = [row for row in rows if Path(str(row.path)).parent.parent.name != SEGMENT_DIRECTORY]
             last = rows[-1] if rows else None
+            if (self.isolated and self.append_in_publication and last is not None and last.status == READY
+                    and newest > last.id):
+                seal(self.db, last.id)  # the latest file wins: these rows go in one newer than the table's own
+                last = None
             last_path = Path(resolve_path(self.db, last.path)) if last and not last.location else None
             if (last_path is not None and last.status == READY
                     and (self.isolated or last_path.parent.parent.name != SEGMENT_DIRECTORY)

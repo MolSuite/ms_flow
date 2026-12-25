@@ -12,12 +12,26 @@ change is under **Removed** and **Changed**. Before 0.14, see the
   containers that become visible when `project.db` commits. `sqlite` and `sqlite+volumes` stay.
 - `ms_flow.strata.Table`: declared tables with column groups, natural keys, indexes, sorted pages,
   streamed reads and idle upkeep, the same on the three modes.
+- `join_after` on a table: the small shards a job writes little by little are joined while it runs, so
+  reads stay fast without waiting for the job to end.
+- Segments (`GroupedTable.write(..., segment=)`): the small writes of a long job wait in files of its own
+  and pass to the table's container once, as whole shards.
+- `ms_flow.table.encode_table` and `GroupedTable.write_encoded`: a worker returns its rows as shards
+  already compressed, and the process that stores them appends the bytes.
+- `ms_flow.table_reads.HeldColumns`: filters over columns held in RAM, from any source keyed by an
+  integer id. After a write only what changed is read again.
+- What a process holds in RAM (table columns, order indexes, `HeldColumns`) is under one limit: a
+  tenth of the machine's memory, or `MSFLOW_CACHE_MB`.
 - `ms_flow.table`: filters as expressions that run on Arrow and on SQL.
 - `IdSet`, named entity sets, exclusions that can be restored, and relations between tables
   (cascade, set null, restrict, orphan check).
 - Shard containers: merge, repack into fuller files with the same ids, and references from one
   project to the data of another.
 - `ms_flow.library`: projects others read from, with an edit mode, revisions, a log and a card.
+- `Workspace(read_host="process")`, or `MSFLOW_READ_HOST=process`: a project's reads for its window
+  (`Workspace.read`) run in a process of their own, so a busy job does not slow them down. Off by
+  default; Linux and macOS. An `AppRuntime` takes `read_host` too.
+- `general.zstd_level`, or `MSFLOW_ZSTD_LEVEL`: how hard zstd compresses what a project writes.
 - `Workspace.request` runs an app's function where the engine runs. `Engine.cancel(keep_dependents=True)`.
 - A job can stop after a streak of failed chunks, and says how many it has computed and delivered.
 - Ray without a shared disk: files land once per node; tasks that read this disk stay on this machine.
@@ -26,6 +40,7 @@ change is under **Removed** and **Changed**. Before 0.14, see the
 ### Changed
 
 - The SQLite write lock is waited for up to 120 s.
+- Containers and volumes are written with zstd level 1, not 3: about a third less CPU for much the same size.
 - A task's peak memory is its own, not what its worker inherited from the app.
 - The Ray of a Slurm job and of machines over ssh starts with the highest limit of open files allowed.
 

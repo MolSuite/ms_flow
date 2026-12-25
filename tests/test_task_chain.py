@@ -3,6 +3,7 @@ and what a step leaves for `cleanup` waits for the last one."""
 import pickle
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 from ms_flow.engine import ThreadExecutor, chain, cleanup, task
@@ -53,6 +54,23 @@ def test_a_failed_step_stops_only_what_builds_on_it(tmp_path):
     with pytest.raises(ValueError, match="no layout"):  # every step failed or was skipped: the element fails
         run("bad", params={"dir": str(tmp_path)})
     assert not list(tmp_path.iterdir())
+
+
+def test_a_packed_table_stays_whole():
+    @task()
+    def packed(element):
+        return {"rows": b"a table"}
+
+    assert chain(packed)("a") == {"rows": [b"a table"]}
+
+    from ms_flow.strata import EncodedTable, encode_table
+
+    @task()
+    def encoded(element):
+        return {"rows": encode_table(pa.table({"id": pa.array([1], pa.int64())}), group="g", span=8), "none": None}
+
+    result = chain(encoded)("a")
+    assert [type(part) for part in result["rows"]] == [EncodedTable] and result["none"] == []
 
 
 def test_a_chain_says_its_steps():

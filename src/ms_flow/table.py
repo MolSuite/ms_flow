@@ -6,6 +6,8 @@ and compiles to SQL for SQLite backends (``expr.to_sql()``). Both sides follow S
 logic: ``false AND null`` is false, ``true AND null`` is null, and a comparison with a null is null.
 An expression is plain data, so a job can carry it to a worker.
 
+Also what a worker needs to send Arrow rows (`encode_table`, `pack_table`): nothing here loads SQL.
+
 Eager kernels, not ``pyarrow.dataset`` expressions: on 8192-row batches they evaluate ~4x faster
 (no Acero plan per batch), and ~12x faster than registering each batch in DuckDB.
 """
@@ -19,10 +21,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ms_flow.core.data.container import pack_table, unpack_table  # noqa: F401 - what a worker sends
+from ms_flow.core.data.encoded import EncodedTable, encode_table  # noqa: F401
 from ms_flow.core.data.idset import IdSet
 
-__all__ = ["Expr", "SortedIndex", "Source", "ValueIndex", "all_of", "any_of", "coalesce", "col", "concat",
-           "if_else", "lit", "lookup", "query", "scan", "sort_indices", "top"]
+__all__ = ["EncodedTable", "Expr", "SortedIndex", "Source", "ValueIndex", "all_of", "any_of", "coalesce", "col", "concat",
+           "encode_table", "if_else", "lit", "lookup", "pack_table", "query", "scan", "sort_indices", "top", "unpack_table"]
 
 _COMPARE = {
     "<": (pc.less, "<"), "<=": (pc.less_equal, "<="), ">": (pc.greater, ">"),

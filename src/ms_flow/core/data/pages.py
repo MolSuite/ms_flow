@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import OrderedDict, defaultdict
+from itertools import chain, groupby
 from threading import Lock
 from typing import Self
 
@@ -93,6 +94,19 @@ def _container_shards(path, n_rows, n_retired):
         while len(_PARSED) > _PARSED_MAX:
             _PARSED.popitem(last=False)
     return shards
+
+
+def shards_with_ids(row, ids: np.ndarray) -> np.ndarray | None:
+    """The index rows of the live shards of a container (its `Table.files` row) whose id range holds
+    one of ``ids`` (sorted), in file order; None when a shard does not say its range. The ranges are
+    kept parsed: a lookup of a few ids does not go over the whole index again."""
+    try:
+        shards = _container_shards(row["path"], row["n_rows"], row["n_retired"])
+    except KeyError:
+        shards = None
+    if shards is None:
+        return None
+    return shards["row"][np.searchsorted(ids, shards["first"]) < np.searchsorted(ids, shards["last"], "right")]
 
 
 class ShardPages:
@@ -253,19 +267,22 @@ class ShardPages:
             return []
         at = int(np.searchsorted(self.ends, offset, "right"))
         leading = offset - (int(self.ends[at - 1]) if at else 0)
-        sources = []
+        wanted = []
         available = -leading
         for k in range(at, len(self.ends)):
             if not (count := int(self._shards["count"][k])):
                 continue  # a filter's few rows: a short last page must not read every empty shard
-            sources.append(self._source_of(self._shards, k))
+            wanted.append(k)
             available += count
             if available >= size:
                 break
 
+        # Neighbours of one container are read together: what a read costs besides its rows (the
+        # app's overlays, above all) is paid once, not per shard.
+        runs = groupby(wanted, key=self._shards["container"].__getitem__)
         rows = []
         remaining = size
-        for table in self._filtered(sources):
+        for table in self._filtered(chain.from_iterable(self._sources(list(run)) for _, run in runs)):
             used = min(leading, table.num_rows)
             leading -= used
             page = table.slice(used, remaining)

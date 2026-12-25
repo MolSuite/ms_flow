@@ -40,7 +40,7 @@ from itertools import accumulate, islice
 from pathlib import Path
 from typing import Any, Iterable
 
-from ms_flow.core.data.shard import _fsync_dir
+from ms_flow.core.data.shard import _fsync_dir, zstd_level
 
 try:
     import fcntl
@@ -61,7 +61,6 @@ _STRATA_KEY = "strata_payload_storage"
 CODECS = {"none": CODEC_NONE, "zlib": CODEC_ZLIB, "zstd": CODEC_ZSTD}
 DEFAULT_CODEC = "zstd"
 ZLIB_LEVEL = 6
-ZSTD_LEVEL = 3
 _VOLUME_HEADER = struct.Struct("<5sBHQ16s")  # magic, version, reserved, volume id, series
 _NEEDLE = struct.Struct("<IIIHH")  # crc32, stored length, raw length, codec, flags
 _LOW32 = 0xFFFF_FFFF  # the needle's lengths are uint32; a longer payload keeps the low bits there
@@ -232,7 +231,7 @@ def _compress(codec: str, data: bytes) -> bytes:
     if codec == "zlib":
         return zlib.compress(data, ZLIB_LEVEL)
     if (compressor := getattr(_codecs, "compressor", None)) is None:
-        compressor = _codecs.compressor = _zstd().ZstdCompressor(level=ZSTD_LEVEL)
+        compressor = _codecs.compressor = _zstd().ZstdCompressor(level=zstd_level())
     return compressor.compress(data)
 
 

@@ -2,6 +2,7 @@
 poll_interval = 0.1
 log_level = "INFO"
 prune_missing_projects = true
+zstd_level = 1
 
 [logging]
 max_file_size_mb = 10

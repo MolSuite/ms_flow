@@ -19,11 +19,12 @@ from ms_flow.collection_schema import (
     compile_columns,
 )
 from ms_flow.core.data import catalog, container as ipc
+from ms_flow.core.data.encoded import EncodedTable, encode_table
 from ms_flow.core.data.exclusions import active_exclusions, exclude, restore
 from ms_flow.core.data.idset import IdSet, is_dense
 from ms_flow.core.data.groups import compare as compare_protocols, read_places
 from ms_flow.core.data.keyed import Table, container_usage, open_table, tidy_groups, tidy_tables
-from ms_flow.core.data.pages import ShardPages
+from ms_flow.core.data.pages import ShardPages, shards_with_ids
 from ms_flow.core.data.references import ContainerReferences
 from ms_flow.core.data.segments import release_retained_segments, seal_open_segments
 from ms_flow.core.data.sql_table import STORAGE_MODES, StorageMode
@@ -306,7 +307,10 @@ __all__ = [
     "encode_shard",
     "MAX_FILE_SHARDS",
     "MAX_FILE_BYTES",
+    "EncodedTable",
+    "encode_table",
     "pack_table",
+    "shards_with_ids",
     "split_shard_id",
     "unpack_table",
     "IdSet",

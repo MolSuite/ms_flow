@@ -2,12 +2,13 @@
 import json
 import random
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
 from ms_flow.core.data import container
-from ms_flow.strata import IdSet, ShardLookup, ShardPages, decode_shard, encode_shard
+from ms_flow.strata import IdSet, ShardLookup, ShardPages, decode_shard, encode_shard, shards_with_ids
 
 SCHEMA = pa.schema([("id", pa.int64()), ("kind", pa.string()), ("value", pa.int64())])
 
@@ -112,6 +113,30 @@ def test_a_dense_shard_is_answered_without_being_read(tmp_path):
     assert pages.opened == []
     assert [r["id"] for r in pages.page(6, 3)] == [7, 8, 9]
     assert len(pages.opened) == 1
+
+
+def test_a_page_reads_the_neighbours_of_a_container_in_one_go(tmp_path):
+    shards = [[{"id": i, "kind": "a", "value": i} for i in range(at, at + 4)] for at in range(1, 25, 4)]
+    files = [make_file(tmp_path / "one.arrows", [shards[0], shards[1], shards[4], shards[5]]),
+             make_file(tmp_path / "two.arrows", shards[2:4])]
+    pages, runs = Pages(files), []
+    scan = pages._scan
+    def spy(sources, columns=None):
+        for source in sources:
+            runs.append(len(source[2]))
+            yield from scan([source], columns)
+    pages._scan = spy
+    assert [row["id"] for row in pages.page(0, 24)] == list(range(1, 25))
+    assert runs == [2, 2, 2]
+
+
+def test_the_shards_of_a_few_ids_are_those_whose_range_holds_them(tmp_path):
+    spans = [(20, 24), (1, 4), (10, 14)]
+    row = make_file(tmp_path / "one.arrows", [[{"id": i, "kind": "a", "value": i} for i in range(a, b + 1)]
+                                              for a, b in spans])
+    for ids in ([4], [5, 9, 15], [1, 24], [0, 12, 30], []):
+        assert shards_with_ids(row, np.array(ids, dtype=np.int64)).tolist() == [
+            at for at, (a, b) in enumerate(spans) if any(a <= i <= b for i in ids)]
 
 
 def test_an_index_that_cannot_page_is_refused(tmp_path):

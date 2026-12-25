@@ -214,6 +214,10 @@ class WorkspaceJobApiMixin:
     #: app's sources and writers read of the project and not of their params is said there.
     #: A module-level function: it travels by name.
     jobs_setup = None
+    #: Set by the app: `reads_setup(project_db)` is called in the process of the reads (see
+    #: `Workspace.read`) once it has the project, to say what the app's own reads need said of
+    #: the store. A module-level function: it travels by name.
+    reads_setup = None
 
     @property
     def engine(self):
@@ -280,6 +284,65 @@ class WorkspaceJobApiMixin:
     @hosted()
     def _request(self, fn, args, kwargs):
         return fn(self, *args, **kwargs)
+
+    @property
+    def read_host(self) -> str:
+        """Where `read` runs: `process` or `engine` (see `Workspace`)."""
+        return self._read_host
+
+    def read(self, fn, /, *args, **kwargs) -> Future:
+        """`request` for what only reads the project's store, as a table's pages and counts do.
+
+        With `read_host="process"` it runs in a process that does nothing else, so a job that keeps
+        the engine busy does not slow it down, nor it the job. There `fn` is given a namespace with
+        `project_db` and no more of the workspace. If that process dies the read runs where the
+        engine does, and the next one starts another.
+        """
+        return _requests().submit(self._read, fn, args, kwargs)
+
+    def _read(self, fn, args, kwargs):
+        from ms_flow._api_impl.engine_host import EngineGone
+
+        if (reader := self._start_reader()) is not None:
+            try:
+                return reader._timed(("read", getattr(fn, "__name__", "fn")), (fn, *args), kwargs)
+            except EngineGone:
+                if reader.closed:  # the project closed meanwhile
+                    raise
+        return self._request(fn, args, kwargs)
+
+    def _start_reader(self):
+        """The process of the reads of the active project, started at its first use; None when the
+        reads go with the engine."""
+        if self._read_host != "process":
+            return None
+        with self._reading:
+            context = self.active_context
+            if self._reader is None and context is not None:
+                from ms_flow._api_impl.engine_host import start_reader
+
+                proxy = start_reader({"project": str(context.path), "setup": self.reads_setup},
+                                     lambda: self._reader_gone(proxy))
+                proxy.started, self._reader = time.monotonic(), proxy
+            return self._reader
+
+    def _reader_gone(self, proxy) -> None:
+        if proxy.closed:
+            return
+        proxy.process.join(5)
+        with self._reading:  # the start that made it ends first
+            if self._reader is proxy:
+                self._reader = None
+            if time.monotonic() - proxy.started < self._restart_after:
+                self._read_host = "engine"  # one that dies young would only die again
+        self.app_logger.error("The process of the reads ended: %s.", "another starts at the next one"
+                              if self._read_host == "process" else "they run with the engine from now on")
+
+    def _close_reader(self) -> None:
+        with self._reading:
+            reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.close()
 
     def _engine_gone(self, proxy) -> None:
         if not proxy.closed:

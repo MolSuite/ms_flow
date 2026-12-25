@@ -116,7 +116,8 @@ class _Chain:
                         log.warning("chain %s: step %s failed", self.__name__, name, exc_info=True)
                         result = self.on_error(name, element, error) if self.on_error is not None else None
                     for node, rows in (result if isinstance(result, dict) else {name: result or ()}).items():
-                        merged.setdefault(node, []).extend([rows] if isinstance(rows, dict) else rows or ())
+                        merged.setdefault(node, []).extend(
+                            [rows] if isinstance(rows, (dict, bytes)) or not hasattr(rows or (), "__iter__") else rows or ())
             finally:
                 _scope.stack = outer
         if len(failed) == len(self.steps):
@@ -139,6 +140,7 @@ def chain(*steps, needs=None, on_error=None, thread=None):
     before it: a step whose needs failed is skipped, the others still run and what they returned
     is written. The element fails only when every step did. `on_error(step, element, error)` may
     return `{node: rows}` for the step that failed (a failures table); otherwise it is only logged.
+    Bytes (a packed table) and an `EncodedTable` are one item of their node's list, for a writer that knows them.
 
     The chain needs what its hungriest step needs and keeps the first step's retries, batch and
     label. It runs on a thread only if every step does (`thread` overrides that).

@@ -157,6 +157,13 @@ class GeneralConfig(BaseModel):
         description="On startup, drop registry entries whose project folder no longer exists (e.g. tmp test projects).",
     )
 
+    zstd_level: int = Field(
+        default=1, ge=1, le=22,
+        description="How hard zstd looks for repetitions when a project's data is written: a higher level "
+                    "spends more CPU for files that may be smaller. Reading costs the same, and one project "
+                    "can hold several levels. Used from the next start.",
+    )
+
     # Chosen where the executors are started and stopped, not typed into a grid.
     default_executor: str = Field(
         default="local", description="Who runs a job that names nobody.", json_schema_extra={"settings_hidden": True})

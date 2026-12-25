@@ -12,17 +12,23 @@ column as it was. Which ids a group holds is the union of its shards' keys, read
 only for the shards appended since. Deleted ids are rows of a tombstone collection: reads hide
 them, and `repack` purges them. Writing an id that is still tombstoned is an error.
 
+Small writes leave a range spread over many shards, and a read of it opens them all. A table
+declared with ``join_after`` joins them while they are written (`GroupedTable.join_crowded`): once
+a range is spread over more shards than that, its rows are appended as one shard that stands for
+them. Nothing is rewritten in place, so a rollback leaves the shards as they were; the next
+`repack` frees the bytes. It looks only at shards and bytes, never at what the columns mean.
+
 Each group keeps a protocol, the app's JSON, which stays opaque here. `compare` says what changed
 between two protocols, so the app can warn that results may be recalculated.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 import zlib
-from bisect import bisect_left
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -32,26 +38,30 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container, segments
+from ms_flow.core.data.encoded import BATCH_ROWS, KEY, EncodedTable, encode_ranges, in_order
 from ms_flow.core.data.idset import IdSet
+
+logger = logging.getLogger(__name__)
 
 KIND = "grouped_table"
 DOMAIN = "grouped"
 FOLDER = "tables"
 ACTIVE, INACTIVE = "active", "inactive"
-KEY = "id"
 DELETED = "#deleted"
 SPAN = 1 << 16  # ids per shard: shard k holds ids [k * span, (k + 1) * span)
-BATCH_BYTES = 64 << 10  # of raw data per batch inside a shard: what one point read decodes
-BATCH_ROWS = 4096  # most rows per batch (narrow columns)
 _READERS = min(8, os.cpu_count() or 1)  # shards `read` decodes at once
 BUFFER_BYTES = 64 << 20  # a buffered writer commits when it holds this much
 
 _CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()  # (root, collection) -> (signature, entries, IdSet)
+_RANGES: OrderedDict[tuple, tuple] = OrderedDict()  # the entries of a `_CACHE` state, by id range
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 64
+
+JOIN_BYTES = 16 << 20  # a range holding more than this is never joined, nor much more in one write
+_JOIN_SHARD = 16 << 10  # what opening one more shard counts as, in bytes
+_ADDED: dict[tuple, dict[int, int]] = {}  # (root, collection) -> shards written per range since checked
 
 
 def _root(project_db) -> Path:
@@ -87,13 +97,14 @@ def _dense(row) -> tuple[int, int] | None:
 class _Entry:
     """A shard of a group's containers: range ``k``, the columns it names (None: all)."""
 
-    __slots__ = ("path", "info", "row", "k", "columns", "lo", "hi", "marks")
+    __slots__ = ("path", "info", "row", "k", "columns", "lo", "hi", "marks", "joined")
 
     def __init__(self, path, info, row):
         meta = json.loads(row["meta"] or "{}")
         self.path, self.info, self.row = path, info, row
         self.k = int(meta.get("k", 0))
         self.columns = None if meta.get("columns") is None else frozenset(meta["columns"])
+        self.joined = meta.get("joined")  # {file name: shards}: it stands for those of its range
         self.lo = -np.inf if row.get("stat_min") is None else row["stat_min"]  # its first and last key
         self.hi = np.inf if row.get("stat_max") is None else row["stat_max"]
         self.marks = container.batch_marks(row)  # (offset, first key, crc) per batch, or None
@@ -123,10 +134,13 @@ class GroupedTable:
     """A keyed table whose columns live in declared groups (``{group: schema}``)."""
 
     def __init__(self, project_db, name: str, groups: Mapping[str, pa.Schema | Sequence[pa.Field]], *,
-                 span: int = SPAN, folder: str | None = None):
+                 span: int = SPAN, folder: str | None = None, join_after: int | None = None):
+        """``join_after``: join an id range spread over more shards than this as it is written
+        (None: only `repack` joins). For columns written little by little."""
         from ms_flow.core.database import resolve_project_store
 
         self.db, self.name, self.span = resolve_project_store(project_db), str(name), int(span)
+        self.join_after = int(join_after) if join_after else None
         self.groups = {str(group): pa.schema(schema) for group, schema in groups.items()}
         self.group_of: dict[str, str] = {}
         for group, schema in self.groups.items():
@@ -186,33 +200,13 @@ class GroupedTable:
     def _state(self, group: str) -> tuple[tuple, list[_Entry], IdSet]:
         """``(signature, entries oldest first, ids they hold)``, kept per group and brought up to
         date from the catalog: a container that only grew is read from where the cache stopped."""
-        from ms_flow.strata_layout import resolve_path
-
         sig = self._containers(group)
         key = (str(_root(self.db)), self._collection(group))
         with _CACHE_LOCK:
             hit = _CACHE.get(key)
         if hit is not None and hit[0] == sig:
             return hit
-        before = {c[0]: c[2] for c in hit[0][1]} if hit is not None and hit[0][0] == sig[0] else None
-        grew = before is not None and set(before) <= {c[0] for c in sig[1]} and all(
-            before.get(c[0], 0) <= c[2] for c in sig[1])
-        entries, ids = (list(hit[1]), hit[2]) if grew else ([], IdSet())
-        for cid, path, n_rows in sig[1]:
-            first = before.get(cid, 0) if grew else 0
-            if first >= n_rows:
-                continue
-            path = resolve_path(self.db, path)
-            info, rows = container.read_index(path)
-            new = [_Entry(path, info, row) for row in rows[first:n_rows] if not row["retired"]]
-            dense = [_dense(e.row) for e in new]
-            if sparse := [e.row for e, d in zip(new, dense) if d is None]:
-                keys = container.read_table(path, info, sparse, [KEY])[KEY]
-                ids = ids | IdSet.from_ids(keys.to_numpy())
-            if ranges := [d for d in dense if d is not None]:  # no read: the stats say every id
-                ids = ids | IdSet.from_ids(np.concatenate([np.arange(lo, hi + 1) for lo, hi in ranges]))
-            entries += new
-        out = (sig, entries, ids)
+        out = (self._brought_up(sig, hit) if hit is not None and hit[0][0] == sig[0] else None) or self._brought_up(sig, None)
         if self.db.publication is None:  # a catalog seen inside one may still roll back
             with _CACHE_LOCK:
                 _CACHE[key] = out
@@ -221,11 +215,76 @@ class GroupedTable:
                     _CACHE.popitem(last=False)
         return out
 
+    def _brought_up(self, sig: tuple, hit: tuple | None) -> tuple | None:
+        """The state of ``sig`` from ``hit``, an older one of the same version (None: from nothing).
+        None when ``hit`` cannot grow into it: a file shrank, or one went that still held rows."""
+        from ms_flow.strata_layout import resolve_path
+
+        old, entries, ids = hit if hit is not None else ((None, ()), [], IdSet())
+        before = {cid: n for cid, _, n in old[1]}
+        if any(before.get(cid, 0) > n for cid, _, n in sig[1]):
+            return None
+        gone = {os.path.basename(path) for cid, path, _ in old[1]} - {os.path.basename(path) for _, path, _ in sig[1]}
+        added = []
+        for cid, path, n_rows in sig[1]:
+            first = before.get(cid, 0)
+            if first >= n_rows:
+                continue
+            path = resolve_path(self.db, path)
+            info, rows = container.read_index(path)
+            added.append((path, info, [_Entry(path, info, row) for row in rows[first:n_rows] if not row["retired"]]))
+        covered: dict[tuple[str, int], int] = {}
+        for entry in (entry for *_file, new in added for entry in new if entry.joined):
+            for name, n in entry.joined.items():
+                covered[name, entry.k] = max(n, covered.get((name, entry.k), 0))
+        entries = list(entries)
+        if covered:
+            def stands(entry):
+                return entry.row["shard"] >= covered.get((os.path.basename(entry.path), entry.k), 0)
+
+            entries = list(filter(stands, entries))
+            added = [(path, info, list(filter(stands, new))) for path, info, new in added]
+        if gone and any(os.path.basename(entry.path) in gone for entry in entries):
+            return None
+        for path, info, new in added:
+            dense = [_dense(e.row) for e in new]
+            if sparse := [e.row for e, d in zip(new, dense) if d is None]:
+                keys = container.read_table(path, info, sparse, [KEY])[KEY]
+                ids = ids | IdSet.from_ids(keys.to_numpy())
+            if ranges := [d for d in dense if d is not None]:  # no read: the stats say every id
+                ids = ids | IdSet.from_ids(np.concatenate([np.arange(lo, hi + 1) for lo, hi in ranges]))
+            entries += new
+        return sig, entries, ids
+
+    def _by_range(self, group: str, entries: list[_Entry]) -> tuple[dict[int, list[_Entry]], np.ndarray]:
+        """``entries`` of a `_state` per id range, and the ranges in order: made once per state, so
+        a small read of a table of many shards does not go over all of them."""
+        key = (str(_root(self.db)), self._collection(group))
+        with _CACHE_LOCK:
+            hit = _RANGES.get(key)
+        if hit is not None and hit[0] is entries:
+            return hit[1:]
+        of: dict[int, list[_Entry]] = defaultdict(list)
+        for entry in entries:
+            of[entry.k].append(entry)
+        out = dict(of), np.array(sorted(of), dtype=np.int64)
+        with _CACHE_LOCK:
+            _RANGES[key] = (entries, *out)
+            _RANGES.move_to_end(key)
+            while len(_RANGES) > _CACHE_MAX:
+                _RANGES.popitem(last=False)
+        return out
+
     def deltas(self, group: str) -> int:
         """What a `repack` would clean: shards holding rows no read can see (deleted, or written
-        again later)."""
-        entries = self._state(group)[1]
-        return sum(1 for cut in self._dead_rows(group, entries, self.deleted()) if cut)
+        again later), and those a joined one stands for."""
+        sig, entries, _ = self._state(group)
+        return self._covered(sig, entries) + sum(1 for cut in self._dead_rows(group, entries, self.deleted()) if cut)
+
+    @staticmethod
+    def _covered(sig: tuple, entries: list[_Entry]) -> int:
+        """How many committed shards no read opens."""
+        return sum(n for *_file, n in sig[1]) - len(entries)
 
     def crowding(self) -> int:
         """The most shards one id range is spread over, in any group: what a read of it opens."""
@@ -259,52 +318,39 @@ class GroupedTable:
             entries = self._appended(new, {cid: n for cid, _, n in old}, read=wanted)
             if entries is None:
                 return None
+            files = {os.path.basename(path) for _, path, _ in new}
             for entry in entries:
+                if entry.joined and files >= entry.joined.keys():
+                    continue  # it changed no value: the shards it stands for say what was written
+                # (those of a file gone since cannot: all its rows count as written, some may not be)
                 if KEY in columns or any(entry.names(name) for name in columns if self.group_of.get(name) == group):
                     keys = container.read_table(entry.path, entry.info, [entry.row], [KEY])[KEY]
                     out = out | IdSet.from_ids(keys.to_numpy())
         return out
 
     def _appended(self, live: tuple, before: Mapping[int, int], *, read: bool = True) -> list[_Entry] | None:
-        """The shards of ``live`` containers written past the row counts in ``before``: appended to
-        one it knew, in a new one, or in one a compaction replaced (`segments.compact` names them;
-        they stay on disk). None when a container ``before`` knew is gone otherwise, or shrank."""
+        """The shards of ``live`` containers written past the row counts in ``before``. None when one
+        shrank, or is gone and not because its rows moved to another (`_move`)."""
         from ms_flow.strata_layout import resolve_path
 
-        known = self._files([cid for cid, _, _ in live if cid not in before])
-        paths = {cid: path for cid, path, _ in live}
-        pending, seen, out = [(cid, n) for cid, _, n in live], set(), []
-        while pending:
-            cid, n = pending.pop()
+        gone = set(before) - {cid for cid, _, _ in live}
+        if gone:
+            with self.db.engine.connect() as conn:
+                moved = conn.exec_driver_sql(
+                    f"SELECT count(*) FROM ms_containers WHERE status=? AND id IN ({','.join('?' * len(gone))})",
+                    (catalog.RETAINED, *map(int, gone))).scalar()
+            if moved != len(gone):
+                return None
+        out = []
+        for cid, path, n in live:
             start = before.get(cid, 0)
             if start > n:
                 return None
-            moves = None if cid in before else segments.moved(known.get(cid, ("", ""))[1])
-            if moves is not None:  # the same rows as the files it replaced: what is new is in them
-                more = self._files([c for c, _ in moves])
-                if len(more) != len(moves):
-                    return None
-                known.update(more)
-                paths.update((c, path) for c, (path, _) in more.items())
-                pending += moves
-                continue
-            seen.add(cid)
             if read and start < n:
-                path = resolve_path(self.db, paths[cid])
-                if not Path(path).is_file():  # a replaced file released since
-                    return None
+                path = resolve_path(self.db, path)
                 info, rows = container.read_index(path)
                 out += [_Entry(path, info, row) for row in rows[start:n] if not row["retired"]]
-        return out if set(before) <= seen else None
-
-    def _files(self, ids: Sequence[int]) -> dict[int, tuple[str, str]]:
-        """``{id: (path, summary)}`` of catalog files, replaced ones too."""
-        if not ids:
-            return {}
-        with self.db.engine.connect() as conn:
-            rows = conn.exec_driver_sql(f"SELECT id, path, summary_json FROM ms_containers WHERE id IN ({','.join('?' * len(ids))})",
-                                        tuple(int(i) for i in ids)).all()
-        return {int(i): (str(path), summary or "") for i, path, summary in rows}
+        return out
 
     def presence(self, group: str) -> IdSet:
         """Every id the group holds a row for (deleted ones included until a repack)."""
@@ -342,7 +388,8 @@ class GroupedTable:
         with self.db.publish():
             if self._version(group) is not None or self.deleted():
                 return False
-            if not outside and catalog.copy_committed_files(
+            # a copy has another name, so a shard moved out of a segment would no longer hide what it stands for
+            if not outside and not any(segments.is_segment(row["path"]) for row in files) and catalog.copy_committed_files(
                 self.db, files, role=self._collection(group),
                 destination=lambda: self._copy_destination(group),
             ):
@@ -377,7 +424,7 @@ class GroupedTable:
                         continue
                     if not keep.all():
                         table = container.read_table(path, entry.info, [entry.row]).filter(pa.array(keep))
-                        encoded, = self._encode(table, entry.columns)
+                        encoded, = encode_ranges(table, self.span, entry.columns)
                     else:
                         encoded = entry.row, container.read_raw(path, entry.row)
                 else:
@@ -411,8 +458,30 @@ class GroupedTable:
 
     def _append(self, group: str, version_id: int, table: pa.Table, columns: Sequence[str] | None,
                 *, segment: str = "") -> None:
-        """``table`` (sorted, unique keys, the group's full schema) as one shard per id range."""
-        self._commit(group, version_id, self._encode(table, columns, sizes=bool(segment)), segment=segment)
+        """``table`` (sorted, unique keys, the group's full schema) as one shard per id range. With
+        a ``segment``, the ranges that come whole still go to the group's own container."""
+        self._add(group, version_id, encode_ranges(table, self.span, columns), table[KEY].to_numpy(), segment)
+
+    def _add(self, group: str, version_id: int, entries: list, ids: np.ndarray, segment: str) -> None:
+        """Append encoded shards, which hold ``ids``."""
+        held = self._in_segments(group)
+        if held:  # a segment is read after the container: a row of these ids there would hide this write
+            keys = IdSet.from_ids(ids)
+            if keys & self._state(group)[2]:
+                self._move(group, version_id, {e.k for e in held
+                                               if keys.count(int(e.lo), int(e.hi) + 1) and self._keys(e) & keys}, held)
+        if segment:
+            small, whole = [], []
+            for row, data in entries:
+                (whole if row["n_records"] >= self._whole or len(data) >= segments.WHOLE_BYTES else small).append((row, data))
+            self._commit(group, version_id, small, segment=segment)
+            entries = whole
+        self._commit(group, version_id, entries)
+
+    @property
+    def _whole(self) -> int:
+        """The rows that make a shard worth keeping as it is."""
+        return min(self.span, BATCH_ROWS)
 
     def _version_folder(self, group: str, version_id: int) -> Path:
         return _root(self.db) / self.folder / group.lstrip("#") / f"v{int(version_id)}"
@@ -421,20 +490,22 @@ class GroupedTable:
         version = self._version(group)
         if version is None:
             return []
-        folder = self._version_folder(group, version)
-        owner = segments.segment_folder(folder, segment) if segment else None
-        spec = replace(catalog.shard_spec(role=self._collection(group), generation_id=version),
-                       fields=(*catalog.FIELDS, "summary_json"))
-        return [row for row in catalog.files(self.db, spec)
-                if not row["location"] and segments.is_segment(folder, Path(row["path"]))
+        owner = segments.segment_folder(self._version_folder(group, version), segment) if segment else None
+        return [row for row in catalog.files(self.db, catalog.shard_spec(role=self._collection(group), generation_id=version))
+                if not row["location"] and segments.is_segment(row["path"])
                 and (owner is None or Path(row["path"]).parent == owner)]
 
+    def _in_segments(self, group: str) -> list[_Entry]:
+        """The live shards that are still in some job's segment, oldest first."""
+        if not any(segments.is_segment(path) for _, path, _ in self._containers(group)[1]):
+            return []
+        return [entry for entry in self._state(group)[1] if segments.is_segment(entry.path)]
+
     def has_segments(self, group: str) -> bool:
-        """Whether a group's active version has sealed isolated files awaiting local maintenance. An
-        open one (its job still running, or abandoned until the project is next opened) does not hold
+        """Whether a group's active version has sealed segments awaiting local maintenance. An open
+        one (its job still running, or abandoned until the project is next opened) does not hold
         back ordinary tidying."""
-        return any(row["status"] == catalog.SEALED and row["summary_json"] != segments.CHECKED
-                   for row in self._segment_files(group))
+        return any(row["status"] == catalog.SEALED for row in self._segment_files(group))
 
     def seal_segment(self, group: str, segment: str) -> None:
         """Freeze the job's published files. A later write to this segment starts a new file."""
@@ -445,20 +516,74 @@ class GroupedTable:
                 if row["status"] == catalog.READY:
                     catalog.seal(self.db, row["id"])
 
-    def fold_segment(self, group: str, segment: str) -> int:
-        """While its job runs: once the job's open file holds `segments.FOLD_SHARDS` shards, seal
-        it and compact it into the last compacted file, so a long job's many small writes become
-        whole shards as it goes. Call it outside a publication, after a write."""
-        if not any(row["status"] == catalog.READY and row["n_rows"] >= segments.FOLD_SHARDS
-                   for row in self._segment_files(group, segment)):
+    def fold_segments(self, group: str) -> int:
+        """While jobs run: move to the group's container the id ranges their segments hold enough
+        of (`segments.ripe`), about JOIN_BYTES at a time. How many ranges. Call it after a write,
+        outside its publication: a failure here loses nothing."""
+        self._check(group)
+        held = self._in_segments(group)
+        if len(held) < segments.FOLD_SHARDS:
             return 0
-        self.seal_segment(group, segment)
-        return self.compact_segments(group)
+        due = self._portion(segments.ripe(held, self._whole), held)
+        if due:
+            with self.db.publish():
+                self._move(group, self._version(group), due, self._in_segments(group))
+        return len(due)
 
     def compact_segments(self, group: str) -> int:
-        """Replace compactable sealed files, retaining the original paths for existing readers."""
+        """Move everything the sealed segments hold to the group's container, full ranges or not.
+        How many files it emptied: they stay on disk for the readers that hold their paths, until
+        `release_retained_segments`."""
         self._check(group)
-        return segments.compact(self, group)
+        emptied = 0
+        while sealed := {row["path"] for row in self._segment_files(group) if row["status"] == catalog.SEALED}:
+            held = self._in_segments(group)
+            due = self._portion(sorted({entry.k for entry in held if str(entry.path) in sealed}), held)
+            with self.db.publish():
+                n = self._move(group, self._version(group), due, self._in_segments(group))
+            emptied += n
+            if not due and not n:
+                break
+        return emptied
+
+    @staticmethod
+    def _portion(ranges: Sequence[int], held: list[_Entry]) -> set[int]:
+        """The first of ``ranges`` that make about JOIN_BYTES of reading."""
+        cost: dict[int, int] = defaultdict(int)
+        for entry in held:
+            cost[entry.k] += entry.row["length"] + _JOIN_SHARD
+        out, spent = set(), 0
+        for k in ranges:
+            if spent >= JOIN_BYTES:
+                break
+            out.add(k)
+            spent += cost[k]
+        return out
+
+    def _move(self, group: str, version_id: int, ranges: set[int], held: list[_Entry]) -> int:
+        """Append to the group's container one shard for each of ``ranges``, with every row the
+        segments hold of it (``held``: their live shards), which it stands for from then on; and
+        retire the sealed segments left with no live shard. How many. Inside a publication."""
+        names = self.groups[group].names
+        written = {os.path.basename(path): n for _, path, n in self._containers(group)[1]}
+        of: dict[int, list[_Entry]] = defaultdict(list)
+        for entry in held:
+            if entry.k in ranges:
+                of[entry.k].append(entry)
+        moved = []
+        for k, live in sorted(of.items()):
+            shard = self._shard({group: live}, k, names)  # a segment holds complete rows: one set of keys
+            table = pa.Table.from_arrays([pa.array(shard[names[0]][0]), *(shard[name][1] for name in names)],
+                                         schema=self._schema(group))
+            moved += encode_ranges(table, self.span, joined={name: written[name] for name in {
+                os.path.basename(entry.path) for entry in live}})
+        self._commit(group, version_id, moved)
+        left = {str(entry.path) for entry in held if entry.k not in ranges}
+        empty = [row for row in self._segment_files(group)
+                 if row["status"] == catalog.SEALED and str(row["path"]) not in left]
+        for row in empty:  # its path stays good for the read plans and row locations that hold it
+            catalog.update_file(self.db, row["id"], status=catalog.RETAINED, generation_id=None)
+        return len(empty)
 
     def _commit(self, group: str, version_id: int, entries: list, *, segment: str = "") -> None:
         if not entries:
@@ -472,37 +597,16 @@ class GroupedTable:
             writer.commit_shards(self._schema(group), entries,
                                  max_bytes=segments.SEGMENT_BYTES if segment else catalog.MAX_BYTES)
 
-    def _encode(self, table: pa.Table, columns: Sequence[str] | None, *, sizes: bool = False) -> list:
-        """``table`` as encoded shards, one per id range, each in batches of about BATCH_BYTES."""
-        keys = table[KEY].to_numpy()
-        shard = keys // self.span
-        starts = np.flatnonzero(np.append(True, shard[1:] != shard[:-1]))
-        bounds = np.append(starts, len(keys))
-        schema = table.schema
-        meta_columns = None if columns is None else sorted(columns)
-        entries = []
-        per_row = max(1, table.nbytes // max(1, table.num_rows))
-        step = int(min(BATCH_ROWS, max(1, BATCH_BYTES // per_row)))
-        for a, b in zip(bounds[:-1], bounds[1:]):
-            chunk = table.slice(int(a), int(b - a)).combine_chunks()
-            meta = {"k": int(shard[a]), "columns": meta_columns}
-            if sizes:
-                meta["raw_bytes"] = chunk.nbytes
-            entries.append(container.encode(schema, chunk.to_batches(max_chunksize=step), dict(
-                base_id=int(keys[a]), slot_count=int(b - a), n_records=int(b - a), meta=json.dumps(meta),
-                stat_min=float(keys[a]), stat_max=float(keys[b - 1])), batch_min=keys[a:b:step]))
-        return entries
-
     def write(self, group: str, table: pa.Table | Mapping[str, Any], *, segment: str = "") -> int:
         """Append ``table`` to ``group``: the key and any of its columns (the others keep their
         values). A key given twice keeps its last row. Returns the rows written.
-        A segment is for full rows with freshly allocated IDs, written without buffering."""
+        ``segment``: the job these small writes belong to (`segments`); complete rows, unbuffered."""
         self._check(group)
         schema = self.groups[group]
         table = table if isinstance(table, pa.Table) else pa.table(dict(table))
         columns = [name for name in table.column_names if name != KEY]
         if segment and (self._pending is not None or set(columns) != set(schema.names)):
-            raise ValueError("a segment requires complete, unbuffered rows with fresh IDs")
+            raise ValueError("a segment requires complete, unbuffered rows")
         if unknown := set(columns) - set(schema.names):
             raise ValueError(f"{sorted(unknown)} are not columns of {self.name}:{group}")
         if not table.num_rows:
@@ -518,13 +622,8 @@ class GroupedTable:
                 array = pa.nulls(n, field.type)
             arrays.append(array)
         table = pa.Table.from_arrays(arrays, schema=self._schema(group))
-        table = table.take(pc.sort_indices(table[KEY]))  # stable: the last of equal keys stays last
+        table = in_order(table)
         keys = table[KEY].to_numpy()
-        if keys[0] < 0:
-            raise ValueError("ids must be non-negative")
-        last = np.append(keys[1:] != keys[:-1], True)
-        if not last.all():
-            table, keys = table.filter(pa.array(last)), keys[last]
         if self._pending is not None:  # held writes: the tombstones read once (a delete refreshes them)
             if self._held_dead is None:
                 self._held_dead = self.deleted()
@@ -543,7 +642,33 @@ class GroupedTable:
         with self.db.publish():
             version_id = self._version(group, create=True)
             self._append(group, version_id, table, named, segment=segment)
+            if not segment:
+                self._join_due(group, table[KEY])
         return table.num_rows
+
+    def write_encoded(self, tables: EncodedTable | Sequence[EncodedTable], *, segment: str = "") -> int:
+        """Append what workers encoded (`encode_table`) as it is, each to the group it names: only
+        its schema, its ranges and its ids are looked at here. Of an id given twice, the later
+        table wins. ``segment``: as in `write`. Returns the rows written."""
+        parts: dict[str, list[EncodedTable]] = defaultdict(list)
+        for table in (tables,) if isinstance(tables, EncodedTable) else tables:
+            self._check(table.group)
+            if table.span != self.span or table.schema != self._schema(table.group).serialize().to_pybytes():
+                raise ValueError(f"not encoded as {self.name}:{table.group} is stored")
+            if table.num_rows:
+                parts[table.group].append(table)
+        self.flush()
+        with self.db.publish():
+            dead = self.deleted()
+            for group, found in parts.items():
+                ids = np.concatenate([table.keys for table in found])
+                if dead and dead.contains(ids).any():
+                    raise ValueError("ids are not reused: some of these were deleted")
+                self._add(group, self._version(group, create=True),
+                          [entry for table in found for entry in table.entries], ids, segment)
+                if not segment:
+                    self._join_due(group, pa.chunked_array([pa.array(ids)]))
+        return sum(table.num_rows for found in parts.values() for table in found)
 
     def buffered(self):
         """A context in which writes are held and committed together (`flush`, every
@@ -582,14 +707,72 @@ class GroupedTable:
                 runs.append((group, named, [table]))
         with self.db.publish():
             for group, named, tables in runs:
-                table = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
-                if len(tables) > 1:
-                    table = table.take(pc.sort_indices(table[KEY]))  # stable: later writes stay later
-                    keys = table[KEY].to_numpy()
-                    keep = np.append(keys[1:] != keys[:-1], True)
-                    if not keep.all():
-                        table = table.filter(pa.array(keep))
+                table = in_order(pa.concat_tables(tables)) if len(tables) > 1 else tables[0]
                 self._append(group, self._version(group, create=True), table, named)
+                self._join_due(group, table[KEY])
+
+    def _join_due(self, group: str, keys: pa.ChunkedArray) -> None:
+        """After a write of ``keys``: join the ranges that got more than ``join_after`` shards
+        since they were last looked at."""
+        if self.join_after is None:
+            return
+        key = (str(_root(self.db)), self._collection(group))
+        ranges = np.unique(keys.to_numpy() // self.span).tolist()
+        with _CACHE_LOCK:
+            counts = _ADDED.setdefault(key, {})
+            for k in ranges:
+                counts[k] = counts.get(k, 0) + 1
+            due = {k for k in ranges if counts[k] > self.join_after}
+        if due:
+            looked, _ = self.join_crowded(group, due)
+            with _CACHE_LOCK:
+                for k in looked:
+                    counts.pop(k, None)
+
+    def join_crowded(self, group: str, ranges: set[int] | None = None) -> tuple[set[int], int]:
+        """Append as one shard each range (of ``ranges``, all by default) spread over more than
+        ``join_after`` shards; it stands for them from then on. One call reads about JOIN_BYTES:
+        ``(the ranges it looked at, how many it joined)``. A range over JOIN_BYTES is left as it is,
+        and one whose small shards add little to a big one waits for more of them, so many tiny
+        updates do not rewrite it each time."""
+        self._check(group)
+        looked: set[int] = set()
+        if self.join_after is None:
+            return looked | (ranges or set()), 0
+        with self.db.publish():
+            joined = []
+            try:
+                sig, entries, _ = self._state(group)
+                rows_of = {os.path.basename(path): n for _, path, n in sig[1]}
+                spread = defaultdict(list)
+                for entry in entries:
+                    if ranges is None or entry.k in ranges:
+                        spread[entry.k].append(entry)
+                reads = None
+                spent = 0
+                for k, live in spread.items():
+                    sizes = [entry.row["length"] for entry in live]
+                    total, n = sum(sizes), len(live)
+                    if (n <= self.join_after or total > JOIN_BYTES
+                            or (n <= 8 * self.join_after and 8 * (total - max(sizes)) < total)):
+                        looked.add(k)
+                        continue
+                    if spent >= JOIN_BYTES:
+                        continue  # the next write goes on
+                    if reads is None:  # deleted rows too: only a repack purges them
+                        reads, _, _ = self.read_plan(self.groups[group].names, deleted=True)
+                    within = IdSet.from_ids(np.arange(k * self.span, (k + 1) * self.span))
+                    names = {os.path.basename(entry.path) for entry in live}
+                    for read in reads(within):
+                        joined += encode_ranges(read(), self.span, joined={name: rows_of[name] for name in names})
+                    spent += total + n * _JOIN_SHARD
+                    looked.add(k)
+            except (OSError, ValueError, pa.ArrowException):  # the rows are safe where they are
+                logger.warning("could not join the small shards of %s:%s", self.name, group, exc_info=True)
+                return looked | (ranges or set()), 0
+            if joined:
+                self._commit(group, sig[0], joined)
+        return looked, len(joined)
 
     def delete(self, ids) -> int:
         """Delete ``ids`` from every group: hidden now, purged by the next `repack`. How many."""
@@ -677,15 +860,11 @@ class GroupedTable:
         if not deleted:
             present = present - dead
         schema = pa.schema([self.schema.field(KEY), *(self.schema.field(name) for name in columns)])
-        by_shard = defaultdict(lambda: defaultdict(list))
-        for group, entries in sources.items():
-            for entry in entries:
-                by_shard[entry.k][group].append(entry)
-        shards = sorted(by_shard)
+        ranges = {group: self._by_range(group, entries) for group, entries in sources.items()}
 
         def read(k: int, rows: np.ndarray, scoped: bool) -> pa.Table:
             arrays = [pa.array(rows, pa.int64())]
-            shard = self._shard(by_shard[k], k, columns, rows[0], rows[-1], rows if scoped else None)
+            shard = self._shard({group: of[k] for group, (of, _) in ranges.items() if k in of}, k, columns, rows[0], rows[-1], rows if scoped else None)
             places: dict[int, pa.Array | None] = {}  # the columns of a write share their keys
             for name in columns:
                 keys, values = shard[name]
@@ -708,9 +887,8 @@ class GroupedTable:
             selected = present if ids is None else present & ids
             if not selected:
                 return
-            first = bisect_left(shards, selected.base // self.span)
-            stop = bisect_left(shards, (selected.end + self.span - 1) // self.span)
-            for k in shards[first:stop]:
+            ends = selected.base // self.span, (selected.end + self.span - 1) // self.span
+            for k in np.unique(np.concatenate([ks[slice(*np.searchsorted(ks, ends))] for _, ks in ranges.values()])).tolist():
                 lo = k * self.span
                 rows = selected.ids(lo, lo + self.span)
                 if len(rows):
@@ -781,7 +959,7 @@ class GroupedTable:
         """Drop the rows no read can see (deleted, or written again later) and keep the write
         structure: each shard stays as it was written, copied as bytes when all its rows live,
         rewritten without the dead ones when some do, gone when none does. Groups with no dead
-        rows are left alone. When every group is repacked the tombstones go too. Returns the
+        rows, nor shards a joined one stands for, are left alone. When every group is repacked the tombstones go too. Returns the
         groups rewritten.
         ``crowded``: a range spread over more shards than this is joined into one (many small
         writes of narrow rows); not for heavy columns, whose bytes it rewrites."""
@@ -791,11 +969,11 @@ class GroupedTable:
         done = []
         with self.db.publish():
             for group in groups:
-                entries = self._state(group)[1]
+                sig, entries, _ = self._state(group)
                 gone = self._dead_rows(group, entries, dead)
                 ranges, spread = np.unique(np.array([e.k for e in entries], dtype=np.int64), return_counts=True)
                 joined = set() if crowded is None else {int(k) for k in ranges[spread > crowded]}
-                if not joined and not any(gone):
+                if not joined and not any(gone) and not self._covered(sig, entries):
                     continue
                 new = catalog.create_version(self.db, collection=self._collection(group), step="repack")
                 held, size = [], 0
@@ -803,7 +981,7 @@ class GroupedTable:
                 for k in sorted(joined):
                     within = IdSet.from_ids(np.arange(k * self.span, (k + 1) * self.span))
                     for table in self.batches(self.groups[group].names, ids=within):
-                        held += self._encode(table, None)
+                        held += encode_ranges(table, self.span)
                         size += table.nbytes
                     if size >= BUFFER_BYTES:
                         self._commit(group, new, held)
@@ -818,7 +996,7 @@ class GroupedTable:
                         table = container.read_table(entry.path, entry.info, [entry.row])
                         table = table.filter(pa.array(~cut.contains(table[KEY].to_numpy())))
                         columns = None if entry.columns is None else sorted(entry.columns)
-                        held += self._encode(table, columns)
+                        held += encode_ranges(table, self.span, columns)
                         size += table.nbytes
                     if size >= BUFFER_BYTES:
                         self._commit(group, new, held)

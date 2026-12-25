@@ -80,6 +80,16 @@ _COMMIT_BYTES = 64 << 20
 _OLD_MAGICS = (b"PAR1", b"MSHARD")
 # A shard's index lists the ids that have a usable record as a bitmap up to this many slots.
 PRESENT_SLOTS = 1 << 16
+ZSTD_ENV = "MSFLOW_ZSTD_LEVEL"
+
+
+def zstd_level() -> int:
+    """How hard zstd works on what this process writes: `general.zstd_level`, which the `Workspace`
+    leaves in the environment for the processes it starts, or 1. Elsewhere (a Ray or queue host)
+    the variable is set there. Files of several levels mix: reading does not depend on it."""
+    return int(os.environ.get(ZSTD_ENV) or 1)
+
+
 
 
 class PayloadKind:

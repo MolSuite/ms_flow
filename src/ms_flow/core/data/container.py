@@ -11,6 +11,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
+from ms_flow.core.data.shard import zstd_level
+
 FORMAT = "ms_flow-container-arrows-v1"
 KEY = b"ms_flow.container"
 SHARD = b"ms_flow.shard"
@@ -43,7 +45,7 @@ def _read_options(fields=None):
 
 
 def _write_options():
-    return ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=3), use_threads=False)
+    return ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=zstd_level()), use_threads=False)
 
 
 def index_path(path) -> Path:

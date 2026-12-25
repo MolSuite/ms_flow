@@ -1,4 +1,5 @@
-"""Dispatch project table reads and share a page index across a single view refresh."""
+"""Dispatch project table reads, share a page index across a single view refresh and hold the
+columns a filter reads again and again (`HeldColumns`)."""
 from __future__ import annotations
 
 import threading
@@ -7,6 +8,9 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from ms_flow.core.data.held import HeldColumns
+
+__all__ = ["HeldColumns", "PageCache", "read", "readers"]
 
 readers: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 

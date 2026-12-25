@@ -136,10 +136,69 @@ from ms_flow.strata import container_usage, tidy_tables
 
 tidy_tables(db, ["people", "notes"])
 files, size = container_usage(db)
-db.disconnect()
 ```
 
 A repack may move rows inside the files, and never changes an `id`.
+
+A job that writes little by little spreads each range of ids over many small shards, and every read
+opens them all. Declare the table with `join_after=32` (`Table`, `Table.declare`, `Table.grouped`) and
+a range spread over more shards than that is joined into one while the job writes. Ranges of more than
+16 MB are left alone, so it is for light columns, not for files or images. The next `tidy` frees the space.
+
+For heavy columns, or a job that writes little by little for hours, keep its writes apart with a
+segment, a name of the job's own:
+
+```python
+from ms_flow.strata import Table
+
+files = Table.grouped(db, "files", {"data": [pa.field("body", pa.binary())]}, span=1024)
+rows, job = {"id": [1, 2], "body": [b"one", b"two"]}, "job-1"
+files.write("data", rows, segment=job)   # small shards go to a file of the job, whole ones do not
+files.fold_segments("data")              # while it runs: the ranges that are whole move to the container
+files.seal_segment("data", job)          # when it ends, however it ends ...
+files.compact_segments("data")           # ... what is left moves too, whole or not
+```
+
+Reads see a write at once, wherever it is, and each row is copied once. The app calls two
+functions of `ms_flow.strata` when it opens a project, before any job: `seal_open_segments(db)`, so that
+the next `tidy` moves what a job left if its process died, and `release_retained_segments(db)`, which
+deletes the files that jobs emptied. The second one may also run a while after the last job ends, once
+no read that started before can still hold their paths.
+
+A worker can also send its rows encoded, so that the process that stores them neither builds nor
+compresses anything: it checks the schema and the ids and appends the bytes.
+
+```python
+from ms_flow.table import encode_table  # loads no SQL: a worker starts fast
+
+made = encode_table(pa.table({"id": [3, 4], "body": pa.array([b"three", b"four"], pa.binary())}),
+                    group="data", span=1024)  # in the worker; it travels as a task's result
+files.write_encoded([made])  # where the results are stored; `segment=` as in `write`
+db.disconnect()
+```
+
+It pays most when a task returns the whole range of `span` ids: that shard is stored as it came.
+
+## Compression
+
+Everything a project writes is compressed with zstd, level 1. `general.zstd_level` in the settings, or
+`MSFLOW_ZSTD_LEVEL`, sets another (1 to 22): more CPU to write, the same to read, and files that may be
+smaller, depending on the data. What is already written stays as it is. A Ray or queue host takes the
+variable from its own environment.
+
+## What is kept in RAM
+
+A process keeps the columns it read, the order indexes of the views and the columns of `HeldColumns`,
+the least recently used dropped first. All of it is under one limit: a tenth of the machine's memory
+where a `Workspace` runs (512 MB at least), 512 MB in a worker. `MSFLOW_CACHE_MB` sets it by hand.
+
+`ms_flow.table_reads.HeldColumns` filters columns of any source with an integer `id`. The app says how
+to read them (`load`) and which ids changed since a version (`changed`); the first filter over a column
+reads it whole, the next ones only what changed.
+
+It pays when reading the columns is dear: many shards, or values merged from several places. Over a
+light table that gets small writes all over its ids, finding and reading what changed costs more than
+reading two plain columns again: use the table's own `read` there.
 
 ## Libraries
 
