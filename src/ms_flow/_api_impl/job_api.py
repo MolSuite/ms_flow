@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 LOGIN_NODE = ("this looks like the login node of a %s cluster: what runs here on this machine shares it with "
@@ -139,10 +140,11 @@ def build_executor(name: str, settings, host_env=None):
                               runner=config.runner,
                               elements_per_job=config.elements_per_job or None, max_jobs=config.max_jobs or None,
                               poll_s=config.poll_seconds, shared=config.shared_disk, env=env,
-                              keep_after=host.keep_after, grow=_grow(config))
+                              keep_after=host.keep_after, grow=_grow(config), bring=config.bring_while_running)
     from ms_flow.engine import ProcessExecutor
 
-    return _batching(ProcessExecutor(_here(hosts[0])[0]), config)
+    cpus, gpus, _ = _here(hosts[0])
+    return _batching(ProcessExecutor(cpus, gpus=gpus), config)
 
 
 def _batching(executor, config):
@@ -165,6 +167,7 @@ def _retake(executor, settings, name: str) -> None:
     executor.script = executor.script_for()
     executor.capacity, executor.batch = config.max_jobs or sys.maxsize, config.elements_per_job or sys.maxsize
     executor.poll_s, executor.keep_after = config.poll_seconds, settings.hosts[config.hosts[0]].keep_after
+    executor.bring = config.bring_while_running
     executor.grow = _grow(config)
 
 
@@ -172,6 +175,13 @@ def _grow(config) -> dict:
     """What a queue's job asks for more of, by how it ended (see `RemoteExecutor`)."""
     rules = {"OUT_OF_MEMORY": ("memory_gb", config.grow_memory), "TIMEOUT": ("time", config.grow_time)}
     return {state: {field: factor} for state, (field, factor) in rules.items() if factor > 1}
+
+
+@functools.cache
+def _requests() -> ThreadPoolExecutor:
+    # ponytail: one pool for every workspace of the process. In process mode its threads only
+    # wait on the pipe; inline they do the reading, at most this many at once.
+    return ThreadPoolExecutor(8, thread_name_prefix="ms_flow-request")
 
 
 def hosted(lazy: bool = False, settings: bool = False):
@@ -204,6 +214,10 @@ class WorkspaceJobApiMixin:
     #: app's sources and writers read of the project and not of their params is said there.
     #: A module-level function: it travels by name.
     jobs_setup = None
+    #: Set by the app: `reads_setup(project_db)` is called in the process of the reads (see
+    #: `Workspace.read`) once it has the project, to say what the app's own reads need said of
+    #: the store. A module-level function: it travels by name.
+    reads_setup = None
 
     @property
     def engine(self):
@@ -251,7 +265,92 @@ class WorkspaceJobApiMixin:
         self.open_project(project_id, touch_master=False)
         self._project_flow()
 
+    @property
+    def engine_host(self) -> str:
+        """Where the engine runs: `process` or `inline` (see `Workspace`)."""
+        return self._host
+
+    def request(self, fn, /, *args, **kwargs) -> Future:
+        """Run `fn(workspace, *args, **kwargs)` where the engine runs, and return its `Future`.
+
+        For what the app reads of the active project: with the engine in a process of its own
+        the reading happens there, off this process's GIL, and only the value comes back. That
+        value should be small (a count, a page). What is big stays there, in what `fn`'s module
+        keeps. `fn` travels by name, as a job does: it has to be importable. Its arguments and
+        value travel by pickle. Inline, `fn` runs on a thread of this process.
+        """
+        return _requests().submit(self._request, fn, args, kwargs)
+
+    @hosted()
+    def _request(self, fn, args, kwargs):
+        return fn(self, *args, **kwargs)
+
+    @property
+    def read_host(self) -> str:
+        """Where `read` runs: `process` or `engine` (see `Workspace`)."""
+        return self._read_host
+
+    def read(self, fn, /, *args, **kwargs) -> Future:
+        """`request` for what only reads the project's store, as a table's pages and counts do.
+
+        With `read_host="process"` it runs in a process that does nothing else, so a job that keeps
+        the engine busy does not slow it down, nor it the job. There `fn` is given a namespace with
+        `project_db` and no more of the workspace. If that process dies the read runs where the
+        engine does, and the next one starts another.
+        """
+        return _requests().submit(self._read, fn, args, kwargs)
+
+    def _read(self, fn, args, kwargs):
+        from ms_flow._api_impl.engine_host import EngineGone
+
+        if (reader := self._start_reader()) is not None:
+            try:
+                return reader._timed(("read", getattr(fn, "__name__", "fn")), (fn, *args), kwargs)
+            except EngineGone:
+                if reader.closed:  # the project closed meanwhile
+                    raise
+        return self._request(fn, args, kwargs)
+
+    def _start_reader(self):
+        """The process of the reads of the active project, started at its first use; None when the
+        reads go with the engine."""
+        if self._read_host != "process":
+            return None
+        with self._reading:
+            context = self.active_context
+            if self._reader is None and context is not None:
+                from ms_flow._api_impl.engine_host import start_reader
+
+                proxy = start_reader({"project": str(context.path), "setup": self.reads_setup},
+                                     lambda: self._reader_gone(proxy))
+                proxy.started, self._reader = time.monotonic(), proxy
+            return self._reader
+
+    def _reader_gone(self, proxy) -> None:
+        if proxy.closed:
+            return
+        proxy.process.join(5)
+        with self._reading:  # the start that made it ends first
+            if self._reader is proxy:
+                self._reader = None
+            if time.monotonic() - proxy.started < self._restart_after:
+                self._read_host = "engine"  # one that dies young would only die again
+        self.app_logger.error("The process of the reads ended: %s.", "another starts at the next one"
+                              if self._read_host == "process" else "they run with the engine from now on")
+
+    def _close_reader(self) -> None:
+        with self._reading:
+            reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.close()
+
     def _engine_gone(self, proxy) -> None:
+        if not proxy.closed:
+            # EOF can arrive before the exiting process releases the engine's file lock.
+            proxy.process.join(5)
+            if proxy.process.is_alive():
+                proxy.process.kill()
+                proxy.process.join()
         if self._engine is proxy:
             self._engine = self._flow = None  # the next use starts another
         if proxy.closed:
@@ -512,6 +611,27 @@ class WorkspaceJobApiMixin:
         slot = None if self._engine is None else self._engine._executors.get(executor)
         nodes = getattr(getattr(slot, "impl", None), "queue_nodes", None)
         return nodes() if nodes is not None else []
+
+    @hosted()
+    def bring_there(self, executor: str, files) -> list[int]:
+        """The containers `files` (catalog ids of the active project) that a campaign left on the
+        queue `executor`, brought here as far as they are made (see `locations.bring`); the ids
+        brought. It asks that machine, so not from a thread that cannot wait."""
+        from ms_flow import locations
+
+        project = self._require_active_project_runtime()
+        return locations.bring(project.project_db, self.engine.executor(executor), list(files), location=executor)
+
+    @hosted()
+    def clean_host(self, executor: str, files=None, confirm: bool = False, dry: bool = False) -> list[dict]:
+        """The copies on the queue `executor` of the active project's containers (or of `files`)
+        removed where a verified copy is here; the others only with `confirm`; with `dry`, only
+        said (see `locations.cleanup`). What each was, `{path, verified, removed}`."""
+        from ms_flow import locations
+
+        project = self._require_active_project_runtime()
+        return locations.cleanup(project.project_db, self.engine.executor(executor), location=executor,
+                                 files=files, confirm=confirm, dry=dry)
 
     @hosted()
     def remove_remote_job(self, executor: str, dir: str) -> None:

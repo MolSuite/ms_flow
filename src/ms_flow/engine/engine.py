@@ -9,13 +9,11 @@ job, the callbacks on the delivery thread, the disk on the writer thread of each
 from __future__ import annotations
 
 import functools
-import hashlib
 import heapq
 import itertools
 import json
 import logging
 import os
-import pickle
 import platform
 import queue
 import reprlib
@@ -30,7 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .executors import DONE, ERROR, LOST
-from .journal import INTERRUPTED, RESUMABLE, Journal, own
+from ms_flow.core.keys import content_key
+from ms_flow.core.oslock import own
+
+from .journal import INTERRUPTED, RESUMABLE, Journal
 from .tokens import Tokens, memory_budget_mb, usable_cpus
 
 log = logging.getLogger(__name__)
@@ -42,8 +43,9 @@ COMPLETED = "completed"
 COMPLETED_WITH_ERRORS = "completed_with_errors"
 FAILED = "failed"
 CANCELED = "canceled"
-# What `Engine.chunk_states` says of each chunk, one byte each.
-PENDING_CHUNK, RUNNING_CHUNK, DONE_CHUNK, FAILED_CHUNK = range(4)
+# What `Engine.chunk_states` says of each chunk, one byte each. DELIVERING_CHUNK: computed, its
+# result on the way to the job's callback (where an app writes it); last, so 0-3 keep their meaning.
+PENDING_CHUNK, RUNNING_CHUNK, DONE_CHUNK, FAILED_CHUNK, DELIVERING_CHUNK = range(5)
 
 _PER_CHUNK = ("_cpu_required", "_gpu_required", "_mem_mb")  # in the order of a cost
 # Chunks shorter than a task should last share one, as many as it takes to fill it and at most
@@ -66,6 +68,22 @@ def default_window(capacity: int, pack: int = 1) -> int:
 _SHARE, _STEPS = 0.95, 3
 _REMEMBERED = 1000  # ended jobs whose last snapshot the engine still answers for
 _DELIVER_MAX = 256  # results of a job that reach its callback in one go
+# A job's results that arrive one by one wait this long for more of their own (a callback with a
+# fixed cost, a commit, then pays it once for several), unless `_held_most` wait or nothing else
+# of the job runs (its last results are not held). Only while more keep coming: a job whose
+# results stop for `_DELIVER_QUIET` gets what came (a few tasks ending together are not kept).
+_DELIVER_WAIT, _DELIVER_QUIET = 1.0, 0.2
+# A job whose callback is slow (a commit that rewrites an index) gets its results in fewer, larger
+# groups: they wait at least its last call / _WRITE_SHARE, so writing takes at most this share of
+# the delivery thread. A cheap callback (most) never waits longer than above.
+_WRITE_SHARE = 0.1
+_NOTHING = object()
+
+
+def _held_most(job) -> int:
+    """Results of a job held at most: half of what its window leaves past the tasks it runs at
+    once, so a group being written plus the one gathering behind it never keep a worker idle."""
+    return max((job.window - job.lanes) // 2, 1)
 _RECOUNT = 30.0  # seconds between two counts of what a source has left
 _GPU_QUERY = ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"]
 _READ_EVERY = 2.0  # seconds between two reads of the machine while jobs hold its CPUs or GPUs
@@ -87,40 +105,6 @@ def _called(job, payload) -> str:
         except Exception:  # a label that does not fit a payload must not hide the chunk, or stop the job
             pass
     return _brief.repr(payload)
-
-
-def content_key(payload) -> bytes:
-    """16 bytes that identify a chunk by what it carries, the same in every run.
-
-    Equal keys mean equal payloads. The reverse is not promised: a payload that is not data
-    (see `_canonical`) is keyed by its pickle, and one built another way (a set) gets another
-    key, so on resume it is repeated, never skipped.
-    """
-    try:
-        data = json.dumps(_canonical(payload), sort_keys=True, separators=(",", ":")).encode()
-    except Exception:  # not data, or a model that does not dump
-        try:
-            data = pickle.dumps(payload, protocol=4)
-        except Exception:
-            return uuid.uuid4().bytes  # nothing to recognise it by in another run
-    return hashlib.blake2b(data, digest_size=16).digest()
-
-
-def _canonical(value):
-    """`value` as JSON with its types told apart, or a `TypeError`: the same text in every
-    process, where a pickle is not (the order of a set of strings changes with each one)."""
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, str):  # File, Dir
-        return {"$" + type(value).__name__: str.__str__(value)}
-    if type(value) in (list, tuple):
-        items = [_canonical(item) for item in value]
-        return items if type(value) is list else {"$tuple": items}
-    if type(value) is dict and all(type(key) is str for key in value):
-        return {key: _canonical(item) for key, item in value.items()}
-    if hasattr(value, "model_dump"):
-        return {"$" + type(value).__qualname__: _canonical(value.model_dump(mode="json"))}
-    raise TypeError(type(value).__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,13 +172,14 @@ class TaskSnapshot:
 
 
 class _Job:
-    __slots__ = ("id", "name", "slot", "fn", "cost", "window", "max_cpu", "priority", "on_finish", "finishing",
+    __slots__ = ("id", "name", "slot", "fn", "cost", "window", "lanes", "narrowed", "max_cpu", "priority", "on_finish", "finishing",
                  "on_result", "on_results", "on_error", "on_terminal", "status", "total", "done", "failed", "open",
-                 "flying", "cpu_used", "seq", "ready", "room", "hungry", "fed_all", "fatal", "error",
+                 "delivering", "flying", "cpu_used", "seq", "ready", "room", "hungry", "fed_all", "fatal", "error",
                  "peak_mem_mb", "started_at", "finished_at", "finished", "journal", "n", "uid", "spec",
                  "skip", "after", "came_after", "chunks", "pace", "pack", "elastic", "retries", "retry_wait", "timeout",
                  "retried", "batch", "batched", "auto", "source", "fine", "needs", "key", "label", "thread",
-                 "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does")
+                 "states", "executor", "usage", "held", "far", "canceling", "node_resources", "mean", "does",
+                 "write_cost", "max_consecutive_failures", "consecutive_failures", "here")
 
     def used(self) -> dict:
         """`usage` up to now, with what it holds at this moment counted until now."""
@@ -213,10 +198,11 @@ class _Job:
     def snapshot(self) -> JobSnapshot:
         total, progress = self.total, None
         if total is not None:
-            # ponytail: a task that ended stops counting here a moment before its chunks count
-            # as done (they do once delivered), so this can step back a little. A state to show.
+            # Chunks computed and on their way to the callback count, so a task that ended does
+            # not step the progress back before its results land.
             running = sum(self.slot.impl.progress(self.id).values()) if self.slot.tells and self.flying else 0
-            progress = min(1.0, (self.done + self.failed + running) / total) if total else 1.0
+            delivering = self.delivering if self.status == RUNNING else 0
+            progress = min(1.0, (self.done + self.failed + delivering + running) / total) if total else 1.0
         return JobSnapshot(self.id, self.name, self.status, total, self.done, self.failed, self.open,
                            self.error, self.peak_mem_mb, self.started_at, self.finished_at, self.uid,
                            self.retried, progress, len(self.flying), self.cpu_used, self.executor, self.used(),
@@ -239,7 +225,7 @@ def ran_on(*modules: str) -> dict:
         except Exception:  # not installed as a distribution (a script, a source tree)
             return ""
 
-    # ponytail: the distribution named as the top module (ms_flow, amdockvs...); one named
+    # ponytail: the distribution named as the top module (ms_flow, an app...); one named
     # otherwise (sklearn of scikit-learn) reads as "". packages_distributions() takes ~1 s.
     packages = {top: of(top) for top in {module.partition(".")[0] for module in modules} if top}
     return {"host": socket.gethostname(), "python": platform.python_version(), "platform": platform.platform(),
@@ -545,8 +531,9 @@ class Engine:
                window: int | None = None, grow_window: bool = True, max_cpu: float | None = None,
                priority: int = 0, total: int | None = None, name: str = "", journal: str | None = None, key: str | None = None,
                after=(), retries: int = 0, retry_wait: float = 1.0, timeout: float | None = None,
+               max_consecutive_failures: int | None = None,
                batch: int | None = None, batched: bool = False, autobatch: bool | int | None = None,
-               progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(),
+               progress: bool | None = None, origin=None, label=None, thread: bool = False, steps=(), here: bool = False,
                on_result=None, on_results=None, on_error=None, on_finish=None, on_terminal=None) -> int:
         """Run `fn(payload)` for every payload in `chunks` on `executor`. Returns the job id.
 
@@ -594,8 +581,11 @@ class Engine:
         `thread` says that `fn` spends its time waiting for a program it starts, not in Python:
         an executor that keeps a worker for each task and can spare it (the process pool) runs it
         on a thread of one process it keeps for all of them, so no worker holds memory for it.
+        `here` says that `fn` reads the disk of this machine as it is: on an executor whose
+        workers do not all see it (a Ray over other machines), its tasks run on this machine;
+        one that cannot keep them here refuses the job.
         `label` is what a chunk goes by in `tasks` and in a failure, in place of a short repr of
-        its payload: a template the payload fills (`"dock-R{receptor}-L{ligand}"`, the keys of a
+        its payload: a template the payload fills (`"eval-T{target}-I{item}"`, the keys of a
         dict payload) or a function `(payload)` that returns the text. It runs here, never in a
         worker, and only for a chunk that is shown.
         `steps` says what `fn` does, in order, a line each, for a monitor (`JobSnapshot.task_steps`).
@@ -611,11 +601,15 @@ class Engine:
         failure and twice as long after each one that follows. Failing is raising, running past
         `timeout` seconds or killing its worker; falling with somebody else's worker is not, and
         costs the chunk nothing. `on_error` hears of a chunk only once it has failed for good.
+        `max_consecutive_failures` stops the job as failed after that many settled failures
+        without a successful chunk in between, after each chunk has used its retries.
         `timeout` needs an executor that can stop a running chunk; the process pool stops all
         of its chunks to stop one, and the others start again.
         """
         if self._closed:
             raise RuntimeError("engine is closed")
+        if max_consecutive_failures is not None and max_consecutive_failures < 1:
+            raise ValueError("max_consecutive_failures must be positive")
         slot = self._executors.get(executor)
         if slot is None:
             raise ValueError(f"unknown executor {executor!r}; registered: {sorted(self._executors)}")
@@ -629,13 +623,20 @@ class Engine:
             raise ValueError(f"executor {executor!r} takes one chunk to a task")
         if timeout is not None and not slot.kills:
             raise ValueError(f"executor {executor!r} cannot stop a running chunk, so its chunks cannot have a timeout")
+        pins = here and getattr(slot.impl, "shared", True) is False
+        if pins and not getattr(slot.impl, "pins_here", False):
+            raise ValueError(f"executor {executor!r} does not see the disk of this machine, which the job reads")
+        if pins and slot.impl.project_node() is None:
+            raise ValueError(f"executor {executor!r} runs no task on this machine, and the job reads its disk")
         job = _Job()
+        job.here = pins
         job.far = chunks if hasattr(type(chunks), "unreachable") else slot.impl  # what tells of another machine
         job.canceling = False
         # A source that follows another machine's work runs on a thread here, and is shown by where that is.
         job.executor = getattr(chunks, "executor", None) or executor if job.far is chunks else executor
         job.journal = job.n = job.uid = job.spec = job.skip = job.source = job.key = None
         job.retries, job.retry_wait, job.timeout, job.retried = retries, retry_wait, timeout, 0
+        job.max_consecutive_failures, job.consecutive_failures = max_consecutive_failures, 0
         job.after = [self._jobs.get(job_id) or self._ended[job_id] for job_id in after]
         job.came_after = tuple(dict.fromkeys(k for dep in job.after if (k := getattr(dep, "uid", dep.key))))  # kept once they ended
         if journal is not None:
@@ -661,19 +662,23 @@ class Engine:
         job.batch, job.batched, job.fine, job.label = batch or 0, batched, progress, label
         job.does = tuple(steps)
         job.thread = thread and slot.threads
-        job.window = max(window or default_window(slot.impl.capacity, batch or 1), batch or 1)
+        # Tasks it runs side by side (one GPU: one), its chunks' own needs narrow it further.
+        job.lanes = _at_once(slot, job.needs, self.tokens.total if slot.impl.uses_tokens else None)
+        job.window = max(window or default_window(job.lanes, batch or 1), batch or 1)
+        job.narrowed = False
         job.pace, job.pack, job.elastic, job.mean = 0.0, batch or 1, window is None and grow_window, None
         job.auto = _Autobatch(batch, getattr(slot.impl, "batch_max", 0), getattr(slot.impl, "task_seconds", 0),
                               start) if autobatch else None
         if job.auto is not None:
             job.pack = job.auto.size
             if job.elastic:
-                job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                job.window = max(job.window, default_window(job.lanes, job.pack))
         job.priority, job.on_result, job.on_error, job.on_terminal = priority, on_result, on_error, on_terminal
         job.on_results, job.on_finish, job.finishing = on_results, on_finish, False
+        job.write_cost = 0.0  # seconds its callback took last time (the delivery thread's alone)
         job.status, job.chunks = WAITING if job.after else RUNNING, chunks
         job.total = len(chunks) if total is None and hasattr(chunks, "__len__") else total
-        job.done = job.failed = job.open = job.seq = job.peak_mem_mb = 0
+        job.done = job.failed = job.open = job.delivering = job.seq = job.peak_mem_mb = 0
         job.states = bytearray()  # a byte per chunk the source gave, in its order; see `chunk_states`
         if key is not None and job.journal is not None:
             resumed = job.journal.claim(key)
@@ -690,6 +695,9 @@ class Engine:
         job.held = [0, 0, time.monotonic(), 0]  # CPUs, GPUs, since when, reads of the cards
         job.ready, job.room, job.hungry, job.fed_all = deque(), threading.Event(), False, False
         job.started_at, job.finished_at, job.finished = time.time(), None, threading.Event()
+        if job.journal is not None:  # on disk before anyone has its id: a crash leaves it interrupted, not unknown
+            job.journal.job_created(job)
+            job.journal.flush()
         self._jobs[job.id] = job
         self._events.put((self._on_submit, job))
         return job.id
@@ -728,8 +736,8 @@ class Engine:
 
     def chunk_states(self, job_id: int) -> bytes | None:
         """A byte per chunk of the job, in the order its source gave them: `PENDING_CHUNK`,
-        `RUNNING_CHUNK` (with its executor, or its result on the way), `DONE_CHUNK` or
-        `FAILED_CHUNK`. Chunks the source has not given yet are not there. None once the job ended."""
+        `RUNNING_CHUNK` (with its executor), `DELIVERING_CHUNK` (computed, its result on the way to
+        the callback), `DONE_CHUNK` or `FAILED_CHUNK`. Chunks the source has not given yet are not there. None once the job ended."""
         job = self._jobs.get(job_id)
         return None if job is None else bytes(job.states)
 
@@ -745,11 +753,15 @@ class Engine:
         job.finished.wait(timeout)
         return job.snapshot()
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: int, *, keep_dependents: bool = False) -> None:
         """Cancel the job. One whose source follows work on another machine (`stop_there`, a
         campaign) runs on, `canceling`, until that work is stopped there; canceled again
-        meanwhile, it is canceled at once and what is there is left as it is."""
+        meanwhile, it is canceled at once and what is there is left as it is.
+        `keep_dependents`: the jobs that wait for it stop waiting for it and go on with what it
+        delivered (they start once the others they wait for end); else they fail with it."""
         job = self._jobs.get(job_id)
+        if keep_dependents and job is not None:
+            self._events.put((self._on_release, job))  # queued first: handled before the stop
         stop = getattr(job.far, "stop_there", None) if job is not None and job.far is not job.slot.impl else None
         if stop is not None and not job.canceling and job.status in (RUNNING, WAITING):
             job.canceling = True
@@ -834,16 +846,20 @@ class Engine:
                 log.exception("engine loop: dispatch failed")
 
     def _on_submit(self, job: _Job) -> None:
-        if job.journal is not None:
-            job.journal.job_created(job)
-            if job.journal not in self._journals.values():  # detached between submit() and here
-                job.fatal = "the journal of this job was detached"
-                return self._finish(job, FAILED)
+        if job.journal is not None and job.journal not in self._journals.values():  # detached since submit()
+            job.fatal = "the journal of this job was detached"
+            return self._finish(job, FAILED)
         if job.after:
             self._waiting.append(job)
             self._on_dependency_end(job)
         else:
             self._start(job)
+
+    def _on_release(self, job: _Job) -> None:
+        """The jobs waiting for `job` no longer wait for it."""
+        for other in [j for j in self._waiting if job in j.after]:
+            other.after = [dep for dep in other.after if dep is not job]
+            self._on_dependency_end(other)
 
     def _on_dependency_end(self, job: _Job) -> None:
         """Start a waiting job once every job before it ended well; fail it if one did not."""
@@ -859,6 +875,8 @@ class Engine:
         job.status, job.after, chunks, job.chunks = RUNNING, (), job.chunks, None
         self._active.append(job)
         self._active.sort(key=lambda j: (-j.priority, j.id))
+        log.info("job %s: started on %s, %s chunks", f"{job.id} {job.name}".rstrip(), job.executor,
+                 "?" if job.total is None else job.total)
         threading.Thread(target=self._feed, args=(job, chunks), name=f"msflow-feed-{job.id}", daemon=True).start()
         if job.timeout is not None:
             self._watch(job)
@@ -887,11 +905,12 @@ class Engine:
         slot.killing = True  # nothing new starts there until all of it has come back
         slot.impl.kill()
 
-    def _on_stop_job(self, job: _Job, status: str) -> None:
+    def _on_stop_job(self, job: _Job, status: str, fatal: str | None = None) -> None:
         # An executor that cannot kill lets its running chunks end: their tokens come back
         # then and the result is dropped.
         if job.status not in (RUNNING, WAITING):
             return
+        job.fatal = fatal or job.fatal
         running = bool(job.flying)
         for chunk in tuple(job.flying):
             job.slot.impl.cancel(chunk.handle)
@@ -902,8 +921,7 @@ class Engine:
     def _on_stop_jobs_of(self, journal: Journal, status: str, fatal: str | None = None) -> None:
         for job in (*self._waiting, *self._active):  # waiting ones first: they are stopped, not failed
             if job.journal is journal:
-                job.fatal = fatal or job.fatal
-                self._on_stop_job(job, status)
+                self._on_stop_job(job, status, fatal)
 
     def _on_detach(self, journal: Journal, told: threading.Event) -> None:
         self._on_stop_jobs_of(journal, INTERRUPTED)
@@ -972,9 +990,9 @@ class Engine:
                 task = max(_TASK_SECONDS, _TRIPS * slot.trip)
                 job.pack = max(1, min(int(task / job.pace), _PACK_MAX))
                 if job.elastic:  # never smaller: a window under what is in flight sends nothing
-                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                    job.window = max(job.window, default_window(job.lanes, job.pack))
                 else:  # a window the caller set: packs never so big that it holds under a task per worker
-                    job.pack = max(1, min(job.pack, job.window // slot.impl.capacity))
+                    job.pack = max(1, min(job.pack, job.window // job.lanes))
             elif job.auto is not None:
                 settled, was, n = job.auto.settled, job.auto.size, len(pack) if pack else 1
                 job.auto.seen(n, took * n, used.get("where", ""))
@@ -982,7 +1000,7 @@ class Engine:
                 log.info("job %s: task of %d on %s, %.1f s: %s", job.id, n, used.get("where") or "?", took * n,
                          _told(used))
                 if job.elastic:  # never smaller: what is already read ahead stays readable
-                    job.window = max(job.window, default_window(slot.impl.capacity, job.pack))
+                    job.window = max(job.window, default_window(job.lanes, job.pack))
                 if job.auto.settled and not settled:
                     log.info("job %s: %d chunks to a task (autobatch, from %d)", job.id, job.pack, job.batch)
                 elif job.pack != was and not job.auto.settled:
@@ -1012,13 +1030,15 @@ class Engine:
             if job.on_result is None and job.on_results is None:
                 self._settle(job, chunk.key, chunk.attempt, None, n=chunk.n)
             else:
+                job.states[chunk.n] = DELIVERING_CHUNK
+                job.delivering += 1
                 self._deliveries.put((job, chunk.key, chunk.attempt, result, chunk.n))
         elif chunk.doomed:  # the engine stopped it: why, whatever the task raised as it went down
             self._attempt_failed(chunk, chunk.doomed)
         elif status == LOST and not chunk.alone:
             job.slot.suspects.append(chunk)  # collateral or culprit: running it alone will tell
         elif status == LOST:
-            self._attempt_failed(chunk, "the worker process died while running this chunk\n" + error)
+            self._attempt_failed(chunk, "the worker process died while running this chunk\n" + (error or ""))
         else:
             self._attempt_failed(chunk, error or status)
 
@@ -1047,6 +1067,8 @@ class Engine:
     def _settle(self, job: _Job, key, attempt: int, error: str | None, label: str | None = None, n: int = 0) -> None:
         """A chunk reached its end: count it and forget it. `label` tells a failed one apart in
         the journal; there is none when its result is what could not be delivered."""
+        if job.states[n] == DELIVERING_CHUNK:
+            job.delivering -= 1
         if job.status != RUNNING:
             # Stopped with this result on its way to the callback. It got there: the job that
             # continues this one must not run it again.
@@ -1054,6 +1076,8 @@ class Engine:
                 job.done += 1
                 job.states[n] = DONE_CHUNK
                 job.journal.chunk_finished(job, key, attempt, None)
+                if job.id in self._ended:  # announced already: what `status` says counts it too
+                    self._ended[job.id] = job.snapshot()
             return
         job.open -= 1
         job.states[n] = DONE_CHUNK if error is None else FAILED_CHUNK
@@ -1061,11 +1085,16 @@ class Engine:
             job.journal.chunk_finished(job, key, attempt, error, label)
         if error is None:
             job.done += 1
+            job.consecutive_failures = 0
         else:
             job.failed += 1
             job.error = job.error or error
             if job.on_error is not None:
                 self._deliveries.put((job.on_error, (key, error)))
+            job.consecutive_failures += 1
+            if job.consecutive_failures == job.max_consecutive_failures:
+                reason = f"Stopped after {job.consecutive_failures} consecutive chunk failures.\n{error}"
+                return self._on_stop_job(job, FAILED, reason)
         self._finish_if_over(job)
 
     def _finish_if_over(self, job: _Job) -> None:
@@ -1097,6 +1126,10 @@ class Engine:
     def _finish(self, job: _Job, status: str) -> None:
         job.status, job.finished_at, job.chunks, job.skip = status, time.time(), None, None
         job.error = job.fatal or job.error
+        (log.warning if status == FAILED else log.info)(
+            "job %s: %s in %.1f s, %d done, %d failed%s", f"{job.id} {job.name}".rstrip(), status,
+            job.finished_at - job.started_at, job.done, job.failed,
+            f": {job.error.strip().rpartition(chr(10))[2]}" if job.error else "")
         job.ready.clear()
         job.room.set()  # a feeder waiting for room wakes up, sees the status and leaves
         for jobs in (self._active, self._waiting):
@@ -1286,6 +1319,8 @@ class Engine:
             watch["key"], watch["keys"] = job.key, [member.key for member in chunk.pack or (chunk,)]
         if job.thread:
             watch["thread"] = True
+        if job.here:
+            watch["here"] = True
         try:
             if chunk.pack is None:
                 chunk.handle = slot.impl.submit(job.fn, chunk.payload, chunk, **watch)
@@ -1298,8 +1333,13 @@ class Engine:
     # --- Feeder threads, one per job --------------------------------------------------
 
     def _feed(self, job: _Job, chunks) -> None:
+        try:
+            seen, close = job.journal.done_before(job.n) if job.skip else (None, None)
+        except Exception:
+            error = "could not open the completed chunks for resume\n" + traceback.format_exc()
+            self._events.put((self._on_stop_job, job, INTERRUPTED, error))
+            return
         fatal = None
-        seen, close = job.journal.done_before(job.n) if job.skip else (None, None)
         try:
             ready, room = job.ready, job.room
             remaining, fresh, recount = getattr(chunks, "remaining", None), 0, 0.0
@@ -1319,6 +1359,15 @@ class Engine:
                     key = payload.pop("_key", None)
                     own = [payload.pop(name, None) for name in _PER_CHUNK]
                     needs = tuple(n if o is None else o for n, o in zip(needs, own))
+                    if needs != job.needs and not job.narrowed:
+                        # A window read ahead for every worker when one GPU runs the tasks holds tens
+                        # of times what they need, results included: sized from what runs side by side.
+                        # ponytail: the first chunk's needs stand for all; mixed-needs jobs keep them.
+                        job.narrowed = True
+                        job.lanes = min(job.lanes, _at_once(job.slot, needs, self.tokens.total
+                                                            if job.slot.impl.uses_tokens else None))
+                        if job.elastic:
+                            job.window = min(job.window, default_window(job.lanes, job.pack))
                 cost = needs if job.cost is not None else None
                 if key is None:
                     key = content_key(payload)
@@ -1333,46 +1382,81 @@ class Engine:
                     fresh += 1
                     if (now := time.monotonic()) >= recount:
                         job.total, recount = (job.skip or 0) + fresh + remaining(), now + _RECOUNT
+                # A live map needs a cell for every chunk, even when a previous estimate was low.
+                if job.total is not None and len(job.states) > job.total:
+                    job.total = len(job.states)
                 if job.hungry and len(ready) >= job.batch:
                     job.hungry = False
                     self._events.put((self._on_fed,))
         except Exception:
             fatal = "the source of chunks failed\n" + traceback.format_exc()
         finally:
-            if close is not None:
-                close()
-        self._events.put((self._on_source_end, job, fatal))
+            try:
+                if close is not None:
+                    close()
+            except Exception:
+                error = "could not close the completed chunks for resume\n" + traceback.format_exc()
+                self._events.put((self._on_stop_job, job, INTERRUPTED, fatal or error))
+            else:
+                self._events.put((self._on_source_end, job, fatal))
 
     # --- Delivery thread --------------------------------------------------------------
 
     def _deliver(self) -> None:
-        get, get_nowait, held = self._deliveries.get, self._deliveries.get_nowait, []
+        get, get_nowait, monotonic = self._deliveries.get, self._deliveries.get_nowait, time.monotonic
+        held: dict[_Job, list] = {}  # results, as (job, key, attempt, result, n), waiting for more
+        since: dict[_Job, float] = {}
+        last: dict[_Job, float] = {}  # when the newest of them came
+
+        def hand(job: _Job) -> None:  # one call for the callback, one event for the loop
+            batch = held.pop(job)
+            del since[job], last[job]
+            started = monotonic()
+            outcomes = self._hand_over(job, batch)
+            job.write_cost = monotonic() - started
+            self._events.put((self._on_delivered, job, outcomes))
+
+        def due(job: _Job) -> float:
+            at = since[job]
+            return max(at + job.write_cost / _WRITE_SHARE, min(at + _DELIVER_WAIT, last[job] + _DELIVER_QUIET))
+
         while True:
-            item = held.pop() if held else get()
-            if item is None:
-                return
-            if type(item[0]) is not _Job:
-                fn, args = item
+            if held:
                 try:
-                    fn(*args)
-                except Exception:
-                    log.exception("job callback %r failed", fn)
-                continue
-            # A result, as (job, key, attempt, result), and the ones of its job waiting right behind
-            # it: one call for the callback, one event for the loop.
-            # ponytail: results of two jobs that arrive interleaved go one at a time; a buffer per
-            # job if two jobs of short chunks writing at once turns out to be a common case.
-            job, batch = item[0], [item]
-            while len(batch) < _DELIVER_MAX:
+                    item = get(timeout=max(min(map(due, since)) - monotonic(), 0.0))
+                except queue.Empty:
+                    item = _NOTHING
+            else:
+                item = get()
+            while item is not _NOTHING:  # all that is there now
+                if item is None:
+                    for job in tuple(held):
+                        hand(job)
+                    return
+                if type(item[0]) is not _Job:
+                    for job in tuple(held):  # a callback comes after the results ahead of it
+                        hand(job)
+                    fn, args = item
+                    try:
+                        fn(*args)
+                    except Exception:
+                        log.exception("job callback %r failed", fn)
+                else:
+                    job = item[0]
+                    if job not in held:
+                        held[job], since[job] = [], monotonic()
+                    held[job].append(item)
+                    last[job] = monotonic()
+                    if len(held[job]) >= _DELIVER_MAX:
+                        hand(job)
                 try:
                     item = get_nowait()
                 except queue.Empty:
-                    break
-                if item is None or item[0] is not job:
-                    held.append(item)
-                    break
-                batch.append(item)
-            self._events.put((self._on_delivered, job, self._hand_over(job, batch)))
+                    item = _NOTHING
+            now = monotonic()
+            for job in tuple(held):
+                if len(held[job]) >= _held_most(job) or now >= due(job) or not job.flying:
+                    hand(job)
 
     @staticmethod
     def _hand_over(job: _Job, batch: list) -> list:

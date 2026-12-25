@@ -1,20 +1,20 @@
 """Tasks and jobs as their author writes them, run on the engine.
 
     @task(cpu=1, retries=1)
-    def dock(pair, params):                 # one element; `params` only if it names it
+    def evaluate(pair, params):             # one element; `params` only if it names it
         return rows
 
-    @job(task=dock, output=table_sink("docking_results"), reads=("ligands",))
-    def docking(params, project):           # the source: gives the elements one by one
+    @job(task=evaluate, output=table_sink("results"), reads=("items",))
+    def evaluation(params, project):        # the source: gives the elements one by one
         yield from pending_pairs(project, params)
 
-    Flow(engine, project).submit(docking, {"exhaustiveness": 8})
+    Flow(engine, project).submit(evaluation, {"effort": 8})
 
 A job may write its results itself: `output` is then a function `(params, project)` that
 returns its writer.
 
     class Shards:
-        tables = ("screening_shards",)      # optional: the jobs reading them wait for this one
+        tables = ("item_shards",)         # optional: the jobs reading them wait for this one
 
         def write(self, results): ...       # what a group of elements returned; nothing left behind if it raises
         def finish(self): ...               # optional: once every element has ended; if it raises, the job fails
@@ -50,8 +50,8 @@ def task(*, cpu: float = 1, gpu: float = 0, mem_mb: float = 0, retries: int = 0,
     executor sizes the tasks in whole multiples of it, from `autobatch` if that is a number,
     unless `autobatch=False` (see `Engine.submit`).
     `label` is what an element goes by in the monitor and in a failure: a template its keys
-    fill (`"dock-R{receptor}-L{ligand}"`) or a function `(element)` that returns the text.
-    `thread` is for a function that only waits for a program it starts (a docking binary): on
+    fill (`"eval-T{target}-I{item}"`) or a function `(element)` that returns the text.
+    `thread` is for a function that only waits for a program it starts (an external binary): on
     this machine it runs on a thread of one process kept for all of them, and no worker is kept
     for it.
     `steps` says what it does, in order, a line each, or is a function `(params)` of the job that
@@ -116,7 +116,8 @@ class _Chain:
                         log.warning("chain %s: step %s failed", self.__name__, name, exc_info=True)
                         result = self.on_error(name, element, error) if self.on_error is not None else None
                     for node, rows in (result if isinstance(result, dict) else {name: result or ()}).items():
-                        merged.setdefault(node, []).extend([rows] if isinstance(rows, dict) else rows or ())
+                        merged.setdefault(node, []).extend(
+                            [rows] if isinstance(rows, (dict, bytes)) or not hasattr(rows or (), "__iter__") else rows or ())
             finally:
                 _scope.stack = outer
         if len(failed) == len(self.steps):
@@ -139,6 +140,7 @@ def chain(*steps, needs=None, on_error=None, thread=None):
     before it: a step whose needs failed is skipped, the others still run and what they returned
     is written. The element fails only when every step did. `on_error(step, element, error)` may
     return `{node: rows}` for the step that failed (a failures table); otherwise it is only logged.
+    Bytes (a packed table) and an `EncodedTable` are one item of their node's list, for a writer that knows them.
 
     The chain needs what its hungriest step needs and keeps the first step's retries, batch and
     label. It runs on a thread only if every step does (`thread` overrides that).
@@ -285,12 +287,14 @@ def _origin(job, params, options: dict):
     where = f"{job.__module__}:{job.__qualname__}"
     try:
         if named(where) is not job:
+            log.info("%s names another object: a job of it cannot be submitted again from its record", where)
             return None
         params = params.model_dump(mode="json") if hasattr(params, "model_dump") else params
         kept = {name: value for name, value in options.items()
                 if isinstance(value, (bool, int, float, str)) or (name == "resources" and value)}
         return json.loads(json.dumps({"job": where, "params": params, "options": kept}))
-    except Exception:
+    except Exception as error:  # noqa: BLE001 - it runs all the same, only `resume` cannot take it
+        log.info("%s cannot be submitted again from its record: %r", where, error)
         return None
 
 
@@ -319,7 +323,9 @@ class Flow:
         followed from here on a thread, under its identity as its key: when a job of this engine
         follows it already, that job's id is returned.
         """
-        spec = job.__job__
+        spec = getattr(job, "__job__", None)
+        if spec is None:
+            raise TypeError(f"{job!r} is not a job: decorate its source with @job(...)")
         fn, output = spec["task"], spec["output"]
         if spec["params_model"] is not None:
             params = spec["params_model"].model_validate(params or {})
@@ -335,7 +341,10 @@ class Flow:
                 engine["total"] = far.total
         # How many elements to a task: whoever submits, then the executor (a job in a queue takes
         # what its settings say), then the author of the task.
-        own = getattr(self.engine.executor(executor), "batch", None)
+        there = self.engine.executor(executor)
+        if hasattr(there, "project"):  # a queue's jobs place this project's files in its folder there
+            there.project = self.project
+        own = getattr(there, "batch", None)
         needs = {**fn.__task__, "batch": batch or own or fn.__task__["batch"], "cpu": cpu or fn.__task__["cpu"],
                  "thread": fn.__task__.get("thread", False) if thread is None else thread}
         if callable(needs.get("steps")):  # what it does depends on what the job was asked
@@ -356,15 +365,20 @@ class Flow:
             fn = functools.partial(fn, params=params)  # pickled with the function: once for each batch
 
         writer = None if output is None else _writer(output, params, self.project)
+        write_batch = getattr(writer, "write_batch", None)
+        delivery_key = str(engine.get("key") or uuid.uuid4().hex) if write_batch is not None else ""
         if engine.get("on_error") is None:  # a writer with `on_error` hears of what failed for good
             engine["on_error"] = getattr(writer, "on_error", None)
 
         def write(pairs):
-            results = [result for _, result in pairs if result]
-            if results:
+            ready = [(key, result) for key, result in pairs if result]
+            if ready:
                 started = time.perf_counter()
-                writer.write(results)
-                slow(f"writer {type(writer).__name__} of {spec['name']}: {len(results)} results", started)
+                if write_batch is not None:
+                    write_batch(delivery_key, ready)
+                else:
+                    writer.write([result for _, result in ready])
+                slow(f"writer {type(writer).__name__} of {spec['name']}: {len(ready)} results", started)
 
         def ended(snapshot):
             with self._lock:
@@ -380,7 +394,8 @@ class Flow:
                 if on_terminal is not None:
                     on_terminal(snapshot)
 
-        source = far if far is not None else job(params, self.project)
+        source_options = {"executor": asked} if "executor" in inspect.signature(job).parameters else {}
+        source = far if far is not None else job(params, self.project, **source_options)
         reads = spec["reads"] | frozenset(getattr(source, "reads", ()))
         with self._lock:  # so `ended` cannot run before the job is in `_writing`
             after = [*after, *(job_id for job_id, tables in self._writing.items() if tables & reads)]
@@ -395,9 +410,11 @@ class Flow:
         """What the job recorded as `key` in `journal` was submitted with: `job` (as `named` reads
         it), `params` and `options`."""
         spec = next((row["spec"] for row in self.engine.recorded(journal) if row["job_id"] == key), None)
-        origin = json.loads(spec or "{}").get("origin")
+        if spec is None:
+            raise ValueError(f"no job {key!r} on record in {journal!r}")
+        origin = json.loads(spec).get("origin")
         if origin is None:
-            raise ValueError(f"job {key!r} is not on record with what it takes to submit it again: "
+            raise ValueError(f"job {key!r} is on record without what it takes to submit it again: "
                              "its function has to be importable and its params JSON")
         return origin
 

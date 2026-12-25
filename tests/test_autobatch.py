@@ -1,6 +1,9 @@
 """Autobatch: task sizes timed give the fixed and per-chunk cost; the size kept follows."""
 import heapq
+import sys
 import time
+
+import pytest
 
 from ms_flow.engine import Engine, ProcessExecutor
 from ms_flow.engine.engine import _Autobatch
@@ -42,7 +45,7 @@ def test_a_slow_task_of_one_grows_only_as_far_as_the_limit_allows():
 
 def test_two_cards_of_different_speed_settle_where_both_get_through_near_the_most():
     """One size for both (as on a Ray cluster), not the slow card's. The cards are the GTX 1660
-    SUPER and 1050 Ti of the M0 runs (Uni-Dock): t(n) = a + b·n each."""
+    SUPER and 1050 Ti of the M0 runs (GPU solver): t(n) = a + b·n each."""
     cards = [lambda n: (n + 31) / 11.4, lambda n: (n + 19) / 4.8]  # seconds for a task of n
 
     def together(size):
@@ -131,3 +134,30 @@ def test_the_tail_is_shared_by_the_tasks_that_run_at_once():
     assert _at_once(ray, (1, 0, 0)) == 16
     assert _at_once(SimpleNamespace(impl=SimpleNamespace(capacity=4)), (1, 1, 0)) == 4
     assert _at_once(SimpleNamespace(impl=SimpleNamespace(capacity=14)), (1, 1, 0), (14, 1, 0)) == 1  # one card here
+
+
+def _hold(mb):
+    block = bytearray(mb << 20)
+    block[::4096] = b"\1" * len(block[::4096])  # touched, so resident
+    return mb
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="VmHWM and clear_refs are Linux's")
+def test_a_task_peak_is_its_own_not_the_app_that_started_its_worker():
+    # A worker keeps `ru_maxrss` from the app that started it: 1 GB here said 1 GB for a no-op.
+    import threading
+
+    held = bytearray(1 << 30)
+    held[::4096] = b"\1" * len(held[::4096])
+    executor, said = ProcessExecutor(1, idle=None), []
+    landed = threading.Semaphore(0)
+    executor.bind(lambda tag, status, result, error, used: (said.append((tag, used["mb"])), landed.release()))
+    try:
+        for tag, mb in (("first", 0), ("big", 300), ("after", 0)):  # one worker, in turn
+            executor.submit(_hold, mb, tag)
+            assert landed.acquire(timeout=60)
+    finally:
+        executor.shutdown()
+    del held
+    peaks = dict(said)
+    assert peaks["first"] < 300 and peaks["after"] < 300 <= peaks["big"] < 600

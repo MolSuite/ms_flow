@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
-from ms_flow.core.data import DbInputSpec
 from ms_flow.core.database import ProjectReadQuery, resolve_project_store
 from ms_flow.core.database.sqlite_utils import (
     compile_select,
@@ -15,7 +14,7 @@ from ms_flow.core.database.sqlite_utils import (
 
 @dataclass(frozen=True)
 class QuerySpec:
-    """Declarative query specification for project paths and DB transport."""
+    """A query of the project's tables: said where it is made, run where it is read."""
 
     table: str = ""
     fields: tuple[str, ...] = ()
@@ -25,10 +24,7 @@ class QuerySpec:
     offset: int = 0
     query: str = ""
     params: tuple[Any, ...] = ()
-    db_role: str = "project"
-    db_path: str = ""
-    schema: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)  # the application's own: nothing here reads it
 
     def __post_init__(self):
         raw_query = str(self.query or "").strip()
@@ -46,9 +42,6 @@ class QuerySpec:
         object.__setattr__(self, "order", normalize_order(self.order))
         object.__setattr__(self, "filters", dict(self.filters or {}))
         object.__setattr__(self, "params", tuple(self.params or ()))
-        object.__setattr__(self, "db_role", str(self.db_role or "project").strip().lower() or "project")
-        object.__setattr__(self, "db_path", str(self.db_path or ""))
-        object.__setattr__(self, "schema", str(self.schema or ""))
         object.__setattr__(self, "meta", dict(self.meta or {}))
         object.__setattr__(self, "limit", None if self.limit is None else max(0, int(self.limit)))
         object.__setattr__(self, "offset", max(0, int(self.offset or 0)))
@@ -64,51 +57,6 @@ class QuerySpec:
             query=self.query,
             params=self.params,
         )
-
-    def to_input_spec(self) -> DbInputSpec:
-        sql, params = self.compile()
-        return DbInputSpec(
-            query=sql,
-            params=params,
-            db_role=self.db_role,
-            db_path=self.db_path,
-            schema=self.schema,
-            meta=self.meta,
-        )
-
-
-def db_input_for(
-    table: str | QuerySpec = "",
-    *,
-    fields: Sequence[str] | None = None,
-    filters: Mapping[str, Any] | None = None,
-    order: Sequence[str] | None = None,
-    limit: int | None = None,
-    offset: int = 0,
-    query: str = "",
-    params: Iterable[Any] = (),
-    db_role: str = "project",
-    db_path: str | Path = "",
-    schema: str = "",
-    meta: Optional[dict[str, Any]] = None,
-) -> DbInputSpec:
-    if isinstance(table, QuerySpec):
-        return table.to_input_spec()
-    spec = QuerySpec(
-        table=str(table or ""),
-        fields=tuple(fields or ()),
-        filters=dict(filters or {}),
-        order=tuple(order or ()),
-        limit=limit,
-        offset=offset,
-        query=query,
-        params=tuple(params or ()),
-        db_role=db_role,
-        db_path=str(db_path or ""),
-        schema=schema,
-        meta=dict(meta or {}),
-    )
-    return spec.to_input_spec()
 
 
 def _as_project_read_query(spec: QuerySpec, *, batch_size: int | None = None) -> ProjectReadQuery:
@@ -149,6 +97,11 @@ def db_rows(
     )
     backend = resolve_project_store(source)
     return backend.read_rows(_as_project_read_query(spec))
+
+
+def db_arrow(source: Any, spec: QuerySpec, *, decode: bool = False):
+    """Read a catalog query as Arrow, optionally decoding declared column converters."""
+    return resolve_project_store(source).read_arrow(_as_project_read_query(spec), decode=decode)
 
 
 def db_count(
@@ -210,7 +163,7 @@ def db_pages(
     """The same rows as `db_stream`, but in keyset pages.
 
     Each page is its own short read (`WHERE key > last ORDER BY key LIMIT n`) instead of a single
-    cursor held open for the whole feed. Feeding a million-ligand screen takes hours, and a read
+    cursor held open for the whole feed. Feeding a million-item job takes hours, and a read
     snapshot held open that long prevents SQLite from checkpointing the WAL: `project.db-wal`
     grows without bound while the job itself writes its results.
 
@@ -297,4 +250,69 @@ class Rows:
             yield row
 
 
-__all__ = ["QuerySpec", "Rows", "db_input_for", "db_count", "db_pages", "db_rows", "db_stream"]
+def filters_expr(filters: Mapping[str, Any] | None, *, types: Mapping[str, Any] | None = None,
+                 subquery=None, table: str | None = None):
+    """A ``QuerySpec``'s ``filters`` as a :class:`ms_flow.table.Expr` (None: no filter), with the
+    meaning ``compile_filters`` gives them in SQL. ``types`` defaults to the converters registered
+    for ``table``. ``subquery(spec)`` returns an ``IdSet`` or the values selected by a one-field
+    ``__in_subquery`` / ``__not_in_subquery`` spec;
+    without it those filters raise. JSON paths (``a->b``) raise."""
+    from ms_flow.core.database.sqlite_utils import _bind, converting_types
+    from ms_flow.core.data.idset import IdSet
+    from ms_flow.table import all_of, col, lit
+
+    if types is None and table is not None:
+        types = converting_types(table)
+
+    def member(field_expr, values):
+        if isinstance(values, IdSet):
+            return field_expr.in_ids(values)
+        values = [v for v in values if v is not None]
+        return field_expr.isin(values) if values else lit(False)
+
+    parts = []
+    for raw_key, raw_value in (filters or {}).items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        name, op = key.split("__", 1) if "__" in key else (key, "eq")
+        op = op.strip().lower()
+        if "->" in name:
+            raise ValueError(f"JSON path filters are SQL-only: '{key}'.")
+        field_expr = col(normalize_identifier(name, label="filter field"))
+        value = raw_value
+        if op in ("eq", "ne", "in", "not_in") and value is not None:
+            value = _bind((types or {}).get(name), value)
+        many = (lambda v: [] if v is None else list(v) if isinstance(v, (list, tuple, set, frozenset)) else [v])
+        if op == "eq":
+            parts.append(field_expr.is_null() if value is None else field_expr == value)
+        elif op == "ne":
+            parts.append(field_expr.is_valid() if value is None else field_expr != value)
+        elif op in ("gt", "gte", "lt", "lte"):
+            parts.append({"gt": field_expr > value, "gte": field_expr >= value,
+                          "lt": field_expr < value, "lte": field_expr <= value}[op])
+        elif op in ("contains", "startswith", "endswith"):  # unescaped LIKE, as compile_filters
+            pattern = {"contains": "%{}%", "startswith": "{}%", "endswith": "%{}"}[op].format(value)
+            parts.append(field_expr.like(pattern))
+        elif op == "in":
+            parts.append(member(field_expr, many(value)))
+        elif op == "not_in":
+            values = many(value)
+            if values:
+                parts.append(~field_expr.isin(values))
+        elif op in ("in_subquery", "not_in_subquery"):
+            if subquery is None:
+                raise ValueError(f"'{key}' needs a subquery resolver.")
+            for spec in value if isinstance(value, (list, tuple)) else [value]:
+                found = member(field_expr, subquery(spec))
+                # NOT IN over the non-null values, as the null-safe SQL subquery
+                parts.append(found if op == "in_subquery" else ~found)
+        elif op in ("is_null", "is_not_null"):
+            flag = True if value is None else bool(value)
+            parts.append(field_expr.is_null() if flag == (op == "is_null") else field_expr.is_valid())
+        else:
+            raise ValueError(f"Unsupported filter operator '{op}' in '{key}'.")
+    return all_of(parts) if parts else None
+
+
+__all__ = ["QuerySpec", "Rows", "filters_expr", "db_arrow", "db_count", "db_pages", "db_rows", "db_stream"]

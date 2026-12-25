@@ -1,0 +1,18 @@
+{"rep": 0, "case": "existing_index", "bits": 64, "rows": 15146, "index_bytes": 226360, "open_ms": 2.459, "write_ms": 7.646}
+{"rep": 0, "case": "scope_per_row_clustered", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 18643384, "index_bytes": 156876, "write_ms": 866.837, "read_scope_ms": 119.173}
+{"rep": 0, "case": "scope_per_row_mixed", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 29733712, "index_bytes": 164444, "write_ms": 1033.85, "read_scope_ms": 155.191}
+{"rep": 0, "case": "existing_index", "bits": 32, "rows": 15146, "index_bytes": 226448, "open_ms": 2.196, "write_ms": 27.982}
+{"rep": 0, "case": "scope_per_row_clustered", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 18524992, "index_bytes": 157260, "write_ms": 785.589, "read_scope_ms": 104.41}
+{"rep": 0, "case": "scope_per_row_mixed", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 29518272, "index_bytes": 161684, "write_ms": 880.832, "read_scope_ms": 146.109}
+{"rep": 1, "case": "existing_index", "bits": 32, "rows": 15146, "index_bytes": 226448, "open_ms": 3.103, "write_ms": 5.985}
+{"rep": 1, "case": "scope_per_row_clustered", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 18524992, "index_bytes": 157260, "write_ms": 785.815, "read_scope_ms": 124.393}
+{"rep": 1, "case": "scope_per_row_mixed", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 29518272, "index_bytes": 161684, "write_ms": 958.701, "read_scope_ms": 142.337}
+{"rep": 1, "case": "existing_index", "bits": 64, "rows": 15146, "index_bytes": 226360, "open_ms": 2.271, "write_ms": 32.735}
+{"rep": 1, "case": "scope_per_row_clustered", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 18643384, "index_bytes": 156876, "write_ms": 819.154, "read_scope_ms": 113.615}
+{"rep": 1, "case": "scope_per_row_mixed", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 29733712, "index_bytes": 164444, "write_ms": 1106.68, "read_scope_ms": 174.184}
+{"rep": 2, "case": "existing_index", "bits": 64, "rows": 15146, "index_bytes": 226360, "open_ms": 2.406, "write_ms": 7.7}
+{"rep": 2, "case": "scope_per_row_clustered", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 18643384, "index_bytes": 156876, "write_ms": 849.123, "read_scope_ms": 112.258}
+{"rep": 2, "case": "scope_per_row_mixed", "bits": 64, "rows": 3854412, "decoded_scope_bytes": 30835296, "data_bytes": 29733712, "index_bytes": 164444, "write_ms": 1022.197, "read_scope_ms": 146.34}
+{"rep": 2, "case": "existing_index", "bits": 32, "rows": 15146, "index_bytes": 226448, "open_ms": 2.167, "write_ms": 5.992}
+{"rep": 2, "case": "scope_per_row_clustered", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 18524992, "index_bytes": 157260, "write_ms": 776.28, "read_scope_ms": 104.402}
+{"rep": 2, "case": "scope_per_row_mixed", "bits": 32, "rows": 3854412, "decoded_scope_bytes": 15417648, "data_bytes": 29518272, "index_bytes": 161684, "write_ms": 952.164, "read_scope_ms": 142.521}

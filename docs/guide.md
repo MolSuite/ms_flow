@@ -9,9 +9,9 @@ result; it takes `params` too when it names it.
 from ms_flow import task
 
 
-@task(cpu=1, retries=1, label="mol-{id}")
-def weigh(molecule: dict, params) -> dict:
-    return {"molecule_id": molecule["id"], "atoms": len(molecule["smiles"]) * params["scale"]}
+@task(cpu=1, retries=1, label="spc-{id}")
+def weigh(specimen: dict, params) -> dict:
+    return {"specimen_id": specimen["id"], "mass": len(specimen["slug"]) * params["scale"]}
 ```
 
 | Argument | What it is |
@@ -31,9 +31,9 @@ from ms_flow import job, table_sink
 from ms_flow.query import QuerySpec, Rows
 
 
-@job(task=weigh, output=table_sink("weights", columns=("molecule_id", "atoms")))
+@job(task=weigh, output=table_sink("weights", columns=("specimen_id", "mass")))
 def weigh_all(params, project):
-    return Rows(project, QuerySpec(table="molecules", fields=("id", "smiles")))
+    return Rows(project, QuerySpec(table="specimens", fields=("id", "slug")))
 ```
 
 The source is a generator, or anything read one element at a time. `Rows`
@@ -94,6 +94,32 @@ Each group of results is written in one transaction, on the engine's
 delivery thread, and an element counts as done once its results are in. The
 tables must exist: the app creates them.
 
+### Several tasks on each element
+
+`chain` makes one task of several that run one after the other on each element. Each gets the
+element, and `previous` (what the steps before it returned) if it names it:
+
+```python
+from ms_flow import chain, graph_sink, task
+
+
+@task()
+def measure(specimen: dict) -> dict:
+    return {"measures": [{"specimen_id": specimen["id"], "size": 3}]}
+
+
+@task()
+def grade(specimen: dict, previous: dict) -> dict:
+    return {"grades": [{"specimen_id": specimen["id"], "grade": previous["measures"][0]["size"] * 2}]}
+
+
+measure_and_grade = chain(measure, grade)   # for a graph_sink with the nodes `measures` and `grades`
+```
+
+When a step fails, those that need it (`needs=`, by default every later one) are skipped, and what
+the others returned is written. What a task leaves on disk for the next step is deleted with `with cleanup() as later:
+later.callback(os.unlink, path)`, once the last step ends.
+
 A job may write its results itself: `output` is then a function
 `(params, project)` that returns an object with `write(results)` and,
 optionally, `finish()` and `tables`. `writer(sink, project)` gives the writer
@@ -107,6 +133,7 @@ of a sink, for one that changes the results before a sink writes them.
 | `ms.jobs()` | Every job of the active project, earlier sessions too, read from its journal; safe to poll |
 | `ms.job_tasks(job_id)` | The tasks in flight of a job of this session |
 | `ms.job_failures(key)` | The elements that failed: `attempt`, `error` (the traceback) and `input` |
+| `ms.provenance(key)` | What the job ran with and made: `params`, `options`, `executor`, times, counts, and the machine and versions it ran on |
 
 A job ends `completed`, `completed_with_errors` (some elements failed),
 `failed`, `canceled` or `interrupted`. A task tells how far it is on its
@@ -191,7 +218,7 @@ only; a campaign is still the same campaign (its identity does not change). A
 job that is not a campaign has to go to a journal (`ms.submit` always does):
 
 ```python
-ms.submit(screen, params, executor="hpc", resources={"cpus": 32, "time": "12:00:00"})
+ms.submit(sweep, params, executor="hpc", resources={"cpus": 32, "time": "12:00:00"})
 ```
 
 ## The engine without a project

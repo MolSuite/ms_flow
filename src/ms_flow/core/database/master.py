@@ -13,7 +13,7 @@ class MasterDB(BaseSQLiteDB):
         return "master"
 
     def _schema_version(self) -> int:
-        return 6
+        return 7
 
     def __init__(self, db_path: Path):
         super().__init__(db_path=db_path, auto_setup=True)
@@ -159,6 +159,11 @@ class MasterDB(BaseSQLiteDB):
                         },
                     )
                 current_version = 6
+            # ponytail: ensured on every open, not behind "< 7": another branch
+            # once claimed master v7 for its own column and skipped these.
+            self._ensure_columns(conn, "projects", {"kind": "VARCHAR DEFAULT 'project'",
+                                                    "type_id": "VARCHAR DEFAULT ''"})
+            current_version = max(current_version, 7)
         return current_version
 
     def _setup_path_error_message(self) -> str:

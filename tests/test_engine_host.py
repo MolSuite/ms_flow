@@ -3,6 +3,7 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -19,6 +20,17 @@ def where(element, params):
 @job(task=where, output=file_sink("out/where.txt", fmt="text", append=True))
 def numbers(params, project):
     yield from range(params.get("n", 3))
+
+
+class TwoArguments(Exception):
+    """Pickles, and does not unpickle."""
+
+    def __init__(self, what, where):
+        super().__init__(f"{what} at {where}")
+
+
+def _raises(_workspace):
+    raise TwoArguments("broken", "home")
 
 
 def _workspace(tmp_path, monkeypatch):
@@ -85,13 +97,11 @@ def test_a_child_that_dies_is_replaced_and_its_jobs_read_interrupted(tmp_path, m
         job_id = ms.submit(numbers, {"n": 400, "nap": 0.2}, executor="thread")
         key = ms.engine.status(job_id).key
         first = ms.engine.process.pid
-        from ms_flow.engine.journal import recorded
-
-        assert _until(lambda: list(recorded(tmp_path / "one" / "executor.db", None)))  # on record
-        os.kill(first, signal.SIGKILL)
+        os.kill(first, signal.SIGKILL)  # the job is on record since `submit` returned
         # with no use of the engine, another starts and the app reads the job as interrupted
         assert _until(lambda: [job.status for job in ms.jobs()] == ["interrupted"], 30)
-        assert ms._engine is not None and ms._engine.process.pid != first
+        # The child can commit the interruption before its open reply publishes the proxy.
+        assert _until(lambda: ms._engine is not None and ms._engine.process.pid != first)
         assert ms.engine.wait(ms.resume(key), 60).status == "completed"
         assert sorted({int(n) for n, _ in _rows(tmp_path)}) == list(range(400))
     finally:
@@ -117,6 +127,16 @@ def test_a_shutdown_while_the_engines_process_starts_leaves_none_behind(tmp_path
     ms = _workspace(tmp_path, monkeypatch)
     ms.shutdown()  # right after the project opened: its process may still be starting
     assert ms._engine is None
+
+
+def test_an_error_that_does_not_unpickle_reaches_the_app(tmp_path, monkeypatch):
+    ms = _workspace(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="TwoArguments: broken at home"):
+            ms.request(_raises).result(60)
+        assert ms.engine.wait(ms.submit(numbers, {}, executor="thread"), 60).status == "completed"  # still answers
+    finally:
+        ms.shutdown()
 
 
 def _alive(pid: int) -> bool:
@@ -221,3 +241,71 @@ def test_provenance_and_after_cross_to_the_app(tmp_path, monkeypatch):
         assert getattr(live, "after", None) == (ms.engine.status(first).key,), (live, snaps)
     finally:
         ms.shutdown()
+
+
+def _whose(workspace, add=0):
+    """A request: where it ran and which project it saw."""
+    if add < 0:
+        raise ValueError("negative")
+    return os.getpid(), Path(workspace.project_db.db_path).parent.name, add + 1
+
+
+def test_a_request_reads_in_the_engine_process_and_returns_its_value(tmp_path, monkeypatch):
+    ms = _workspace(tmp_path, monkeypatch)
+    try:
+        pid, project, value = ms.request(_whose, add=41).result(60)
+        assert (project, value) == ("one", 42)
+        assert pid == ms.engine.process.pid != os.getpid()
+        with pytest.raises(ValueError, match="negative"):
+            ms.request(_whose, add=-1).result(60)
+    finally:
+        ms.shutdown()
+
+
+def test_an_inline_request_runs_on_a_thread_of_this_process(tmp_path, monkeypatch):
+    from ms_flow.main import Workspace
+
+    monkeypatch.setenv("MOLSUITE_HOME", str(tmp_path / "home"))
+    ms = Workspace(app_id="hosted", engine_host="inline")
+    ms.create_or_open_project(name="one", folder=tmp_path / "one", description="", activate=True)
+    try:
+        assert ms.request(_whose).result(60) == (os.getpid(), "one", 1)
+    finally:
+        ms.shutdown()
+
+
+def test_closing_in_the_middle_of_a_message_ends_the_calls_that_wait():
+    """The connection has no handle then, and reading it is a TypeError, not an OSError."""
+    import multiprocessing
+    import struct
+
+    from ms_flow._api_impl.engine_host import EngineGone, _Peer
+
+    mine, theirs = multiprocessing.Pipe()
+    header_read, whole = threading.Event(), mine._recv
+
+    def recv(size):
+        read = whole(size)
+        if size == 4:  # the length of a message: its body is read next
+            header_read.set()
+            while not mine.closed:
+                time.sleep(0.01)
+        return read
+
+    mine._recv = recv
+    peer, ended = _Peer(mine, None, lambda: None), []
+
+    def ask():
+        try:
+            peer.call(("workspace", "anything"))
+        except EngineGone:
+            ended.append(True)
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    theirs.recv_bytes()  # the call went out
+    os.write(theirs.fileno(), struct.pack("!i", 100))
+    assert header_read.wait(10)
+    peer.close()
+    asking.join(10)
+    assert ended == [True]

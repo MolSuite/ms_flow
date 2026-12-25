@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ms_flow.core.project import ProjectDataContext
 
 if TYPE_CHECKING:
     from ms_flow.core.database import ProjectStore
@@ -34,15 +33,5 @@ class WorkspaceAdvancedAccess:
             raise RuntimeError("ProjectStore is not initialised. Activate a project first.")
         return store
 
-    def project_data_context(self) -> ProjectDataContext:
-        return ProjectDataContext(
-            workspace=self._workspace,
-            active_context=self._workspace.active_context,
-            project_store_handle=self.project_store,
-            project_resources=self._workspace.get_project_resource_map(),
-        )
-
-    def entity_loader_context(self) -> ProjectDataContext:
-        return self.project_data_context()
 
 __all__ = ["WorkspaceAdvancedAccess"]

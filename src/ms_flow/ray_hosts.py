@@ -99,7 +99,9 @@ class RayOverHosts(RayExecutor):
             for (host, ray_there), given in zip(self._hosts, gives, strict=True):
                 # ponytail: `ray stop` ends every Ray of the account on that machine, one left by a
                 # session that died included. A host that runs a Ray of its own is not one to list here.
-                host.run(f"{ray_there} stop >/dev/null 2>&1; {auth}{ray_there} start --address={address}{given}",
+                # `ray start` keeps the limit of open files of the ssh session, often 1024.
+                host.run(f"{ray_there} stop >/dev/null 2>&1; ulimit -Sn $(ulimit -Hn); "
+                         f"{auth}{ray_there} start --address={address}{given}",
                          data=token, timeout=join_seconds)
             limit = time.monotonic() + join_seconds
             while sum(node["Alive"] for node in self._ray.nodes()) <= len(self._hosts):

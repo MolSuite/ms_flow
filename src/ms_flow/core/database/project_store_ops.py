@@ -11,12 +11,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session
 
 from ms_flow.core.data.contracts import DataContractError, DbOutputSpec
-from ms_flow.core.database.base import BaseSQLiteDB, create_project_tables
+from ms_flow.core.database.base import ProjectTablesDB
 from ms_flow.core.database.project_records import (
     ProjectBulkInsertRequest,
     ProjectBulkInsertResult,
-    ProjectCommitKey,
-    ProjectCommitReceipt,
     ProjectGraphInsertRequest,
     ProjectGraphInsertResult,
     ProjectReadQuery,
@@ -42,44 +40,7 @@ def _normalize_identifier(value: str, *, label: str) -> str:
     return normalize_identifier(value, label=label)
 
 
-def resolve_project_store_ops(source: Any) -> "_ProjectStoreSqliteOps":
-    def _ops_from_candidate(candidate: Any) -> "_ProjectStoreSqliteOps | None":
-        if candidate is None:
-            return None
-        if isinstance(candidate, _ProjectStoreSqliteOps):
-            return candidate
-        ops = getattr(candidate, "_ops", None)
-        if isinstance(ops, _ProjectStoreSqliteOps):
-            return ops
-        project_store = getattr(candidate, "project_store", None)
-        if project_store is not None and project_store is not candidate:
-            ops = _ops_from_candidate(project_store)
-            if ops is not None:
-                return ops
-        project_db = getattr(candidate, "project_db", None)
-        if project_db is not None and project_db is not candidate:
-            ops = _ops_from_candidate(project_db)
-            if ops is not None:
-                return ops
-        workspace = getattr(candidate, "workspace", None)
-        if workspace is not None and workspace is not candidate:
-            ops = _ops_from_candidate(workspace)
-            if ops is not None:
-                return ops
-        return None
-
-    ops = _ops_from_candidate(source)
-    if ops is None:
-        raise ValueError(
-            "Could not resolve project store SQLite operations from source. Use Workspace, ProjectDataContext or ProjectStore."
-        )
-    return ops
-
-
-class _StandaloneProjectSQLiteDB(BaseSQLiteDB):
-    def _create_tables(self):
-        create_project_tables(self.engine)
-
+class _StandaloneProjectSQLiteDB(ProjectTablesDB):
     def _setup_path_error_message(self) -> str:
         return "project.db no configurada."
 
@@ -123,7 +84,7 @@ def _fill_column_defaults(rows: list[dict[str, Any]], defaults: dict[str, Any]) 
 
 
 class _ProjectStoreSqliteOps:
-    _OUTPUT_COMMIT_TABLE = "molsuite_output_commits"
+    _OUTPUT_COMMIT_TABLE = "ms_commits"
 
     def __init__(self, db: SessionProvider):
         self._db = db
@@ -157,9 +118,6 @@ class _ProjectStoreSqliteOps:
         if raw_path is None:
             return None
         return Path(raw_path).expanduser().resolve()
-
-    def is_connected(self) -> bool:
-        return getattr(self._db, "engine", None) is not None and self.db_path is not None
 
     def get_session(self) -> Session:
         return self._db.get_session()
@@ -334,7 +292,7 @@ class _ProjectStoreSqliteOps:
     ) -> None:
         """Close the "backwards" FKs with one UPDATE per relation, once both sides have ids.
 
-        A parent pointing at a child (molecules.active_binding_site_id -> binding_sites.id) does not
+        A parent pointing at a child (items.active_variant_id -> variants.id) does not
         fit the topological order: the child needs the parent's id for its own FK. Rather than asking
         the caller to invent a stable index to point at the row, everything is inserted and then
         fixed up, inside the same transaction.
@@ -564,6 +522,45 @@ class _ProjectStoreSqliteOps:
             result = session.connection().exec_driver_sql(sql, params)
             return list(self._decoded(query, self._rows_from_result(result, batch_size=None)))
 
+    def read_arrow(self, query: ProjectReadQuery, *, decode: bool = False):
+        import pyarrow as pa
+
+        sql, params = self._compile_query(query)
+        with self.get_session() as session:
+            conn = session.connection()
+            info = conn.exec_driver_sql("SELECT name, type FROM pragma_table_info(?)", (query.table,)).all()
+            if query.table and not info:
+                return pa.table({})
+            result = conn.exec_driver_sql(sql, params)
+            names = list(result.keys())
+            rows = result.fetchall()
+        types = {name: kind.upper() for name, kind in info}
+        converters = converting_types(query.table) if decode else {}
+        arrays = []
+        for index, name in enumerate(names):
+            values = [row[index] for row in rows]
+            declared = types.get(name)
+            arrow_type = None
+            if name in converters:
+                values = [converters[name].process_result_value(value, None) for value in values]
+            elif declared is not None:
+                arrow_type = pa.string()
+                if "INT" in declared:
+                    arrow_type = pa.int64()
+                elif any(kind in declared for kind in ("REAL", "FLOA", "DOUB")):
+                    arrow_type = pa.float64()
+                elif "BOOL" in declared:
+                    arrow_type = pa.bool_()
+                elif "BLOB" in declared:
+                    arrow_type = pa.binary()
+                else:
+                    values = [None if value is None else str(value) for value in values]
+            try:
+                arrays.append(pa.array(values, type=arrow_type))
+            except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
+                arrays.append(pa.array([None if value is None else str(value) for value in values]))
+        return pa.Table.from_arrays(arrays, names=names)
+
     def stream_rows(self, query: ProjectReadQuery) -> Iterator[dict[str, Any]]:
         sql, params = self._compile_query(query)
         with self.get_session() as session:
@@ -716,7 +713,6 @@ class _ProjectStoreSqliteOps:
         # flat table writes should use bulk_insert_rows for maximum throughput.
         spec = DbOutputSpec(
             table="",
-            db_role="project",
             mode="graph",
             meta=dict(request.graph_meta),
         )
@@ -938,61 +934,3 @@ class _ProjectStoreSqliteOps:
             deduplicated=bool(result.get("deduplicated", False)),
             metadata=dict(result),
         )
-
-    def has_commit_receipt(self, commit_key: ProjectCommitKey) -> bool:
-        with self.get_session() as session:
-            conn = session.connection()
-            conn.exec_driver_sql(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key TEXT NOT NULL,
-                    commit_key TEXT NOT NULL,
-                    table_name TEXT NOT NULL,
-                    row_count INTEGER NOT NULL DEFAULT 0,
-                    committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (sink_key, commit_key)
-                )
-                """
-            )
-            row = conn.exec_driver_sql(
-                f"""
-                SELECT 1
-                FROM {self._OUTPUT_COMMIT_TABLE}
-                WHERE sink_key = ? AND commit_key = ?
-                """,
-                (commit_key.sink_key, commit_key.commit_key),
-            ).first()
-            return row is not None
-
-    def record_commit_receipt(self, receipt: ProjectCommitReceipt) -> None:
-        with self.get_session() as session:
-            conn = session.connection()
-            conn.exec_driver_sql(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key TEXT NOT NULL,
-                    commit_key TEXT NOT NULL,
-                    table_name TEXT NOT NULL,
-                    row_count INTEGER NOT NULL DEFAULT 0,
-                    committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (sink_key, commit_key)
-                )
-                """
-            )
-            conn.exec_driver_sql(
-                f"""
-                INSERT OR IGNORE INTO {self._OUTPUT_COMMIT_TABLE} (
-                    sink_key,
-                    commit_key,
-                    table_name,
-                    row_count
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (
-                    receipt.sink_key,
-                    receipt.commit_key,
-                    receipt.target_name,
-                    int(receipt.row_count),
-                ),
-            )
-            session.commit()

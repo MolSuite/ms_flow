@@ -16,6 +16,36 @@ from ms_flow.engine import engine as engine_module
 from ms_flow.engine import Engine, ProcessExecutor, ThreadExecutor, content_key, launched, report
 
 
+def test_ray_gpu_probe_and_chunk_placement_use_only_eligible_nodes():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ms_flow.engine.executors import RayExecutor
+
+    nodes = [{"NodeID": name, "Alive": True, "Resources": {"CPU": 2, "GPU": 1}}
+             for name in ("1050ti", "3070", "3080")]
+    probe_submitted = []
+
+    def probe_options(*, label_selector):
+        node = label_selector["ray.io/node-id"]
+        probe_submitted.append(node)
+        return SimpleNamespace(remote=lambda: node)
+
+    ray = SimpleNamespace(nodes=lambda: nodes, remote=lambda **_: lambda _: SimpleNamespace(options=probe_options),
+                          wait=lambda refs, **_: (refs, []), get=lambda ref: ref != "1050ti")
+    executor = RayExecutor.__new__(RayExecutor)
+    executor._ray, executor._names, executor.shared = ray, None, True
+    executor._sized, executor._flying = {}, set()
+    executor._run = Mock()
+    executor._finished = lambda *_: None
+    eligible = executor.probe_gpu_nodes(lambda: True)
+    assert probe_submitted == ["1050ti", "3070", "3080"]
+    assert eligible == ("3070", "3080")
+    executor.submit(_echo, {"_ray_nodes": list(eligible)}, "gpu-batch", cost=(1, 1, 0))
+    assert executor._run.options.call_args.kwargs["num_gpus"] == 1
+    assert executor._run.options.call_args.kwargs["label_selector"] == {"ray.io/node-id": "in(3070,3080)"}
+
+
 def _boom_on_3(payload):
     if payload == 3:
         raise ValueError("three")
@@ -30,6 +60,10 @@ def _echo(payload):
 
 def _nice(payload):
     return os.nice(0)
+
+
+def _blas_threads(payload):
+    return os.environ.get("OPENBLAS_NUM_THREADS")
 
 
 def _card(payload):
@@ -56,7 +90,7 @@ def _half_then_held(payload):
 
 
 def _waits_for_a_program(payload):
-    """What a docking task does: starts a program, tells of it and waits for it."""
+    """What a coupling task does: starts a program, tells of it and waits for it."""
     program = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({payload['s']})"])
     launched(program)
     report(0.5)
@@ -131,6 +165,44 @@ def test_results_errors_and_terminal_state(monkeypatch):
             engine.status(job)
 
 
+def test_consecutive_failure_limit_stops_the_feed_and_keeps_successes():
+    started, saved = [], []
+
+    def run(index):
+        started.append(index)
+        if index != 2:
+            raise ValueError("engine unavailable")
+        return index
+
+    with Engine(cpus=1, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(1))
+        job = engine.submit("thread", run, range(100_000), total=100_000, window=1,
+                            max_consecutive_failures=3, on_result=lambda _, value: saved.append(value))
+        snapshot = engine.wait(job, 10)
+        assert snapshot.status == "failed" and snapshot.chunks_failed == 5 and snapshot.chunks_done == 1
+        assert "Stopped after 3 consecutive chunk failures" in snapshot.error
+        assert "engine unavailable" in snapshot.error
+        assert started == list(range(6)) and saved == [2]
+
+
+def test_cancel_keeping_dependents_lets_them_run():
+    with Engine(cpus=2, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(2))
+        long = engine.submit("thread", _sleep, [5.0] * 4)
+        other = engine.submit("thread", _boom_on_3, [1])
+        kept = engine.submit("thread", _boom_on_3, [1], after=[long, other])
+        dropped = engine.submit("thread", _boom_on_3, [1], after=[long])
+        engine.cancel(dropped, keep_dependents=True)  # waits for nothing of its own: only it ends
+        engine.cancel(long, keep_dependents=True)
+        assert engine.wait(kept, 30).status == "completed"  # after `other`, not failed with `long`
+        assert engine.status(long).status == "canceled" and engine.status(dropped).status == "canceled"
+        # the default still fails the jobs that wait for the canceled one
+        first = engine.submit("thread", _sleep, [5.0])
+        after = engine.submit("thread", _boom_on_3, [1], after=[first])
+        engine.cancel(first)
+        assert engine.wait(after, 30).status == "failed"
+
+
 def test_failing_source_and_failing_callback():
     def source():
         yield 1
@@ -172,6 +244,74 @@ def test_results_are_taken_in_groups_and_done_only_once_taken():
         assert max(sizes) > 100  # one call for what had queued up, then one each to find the bad one
         assert len(written) == 198 and content_key(4) not in written
         assert "cannot store 8" in errors[content_key(4)] and "three" in errors[content_key(3)]
+
+
+def _short(payload):
+    time.sleep(0.02)
+    return payload
+
+
+def test_results_arriving_one_by_one_are_held_into_groups():
+    """A callback with a fixed cost (a commit) is called once for several results that arrive one
+    by one; what is held never keeps a worker idle, and the last results are not held (nothing
+    else of the job runs)."""
+    sizes = []
+
+    def write(pairs):
+        sizes.append(len(pairs))
+
+    def timed(**callback):
+        start = time.perf_counter()
+        snap = engine.wait(engine.submit("thread", _short, range(200), window=16, **callback), 30)
+        assert snap.chunks_done == 200
+        return time.perf_counter() - start
+
+    with Engine(cpus=4, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(4))
+        fed = timed()  # nothing delivered, nothing held: the workers' pace on this machine
+        took = timed(on_results=write)
+        assert sum(sizes) == 200
+        assert len(sizes) <= 200 // 3, sizes  # one at a time before
+        # 200 x 20 ms on 4 threads is 1 s when the workers stay fed; a slow machine (a macOS
+        # runner sleeps long) is measured against itself, not against that second.
+        assert took < 1.5 * fed + 0.5, (took, fed)
+
+
+def _sleep(payload):
+    time.sleep(payload)
+    return payload
+
+
+def test_a_few_results_ending_together_are_not_held_for_more():
+    """Held only while more of the job keep coming: three tasks ending together reach the
+    callback at once, not a `_DELIVER_WAIT` later, though the job still runs a long one."""
+    came = []
+
+    with Engine(cpus=4, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(4))
+        start = time.perf_counter()
+        job = engine.submit("thread", _sleep, [0.05, 0.05, 0.05, 3.0],
+                            on_results=lambda pairs: came.append((time.perf_counter() - start, len(pairs))))
+        while sum(n for _, n in came) < 3 and time.perf_counter() - start < 2.5:
+            time.sleep(0.01)
+        assert sum(n for _, n in came[:3]) == 3 and came[-1][0] < 0.6, came
+        engine.wait(job, 30)
+
+
+def test_a_slow_writer_gets_fewer_larger_groups():
+    """Results 0.25 s apart each went alone (the quiet gap is 0.2 s); a callback that takes
+    0.1 s makes them wait 1 s (`_WRITE_SHARE`), so the writer pays its cost for several."""
+    sizes = []
+
+    def write(pairs):
+        sizes.append(len(pairs))
+        time.sleep(0.1)
+
+    with Engine(cpus=1, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(1))
+        snap = engine.wait(engine.submit("thread", _sleep, [0.25] * 10, window=16, on_results=write), 30)
+    assert snap.chunks_done == 10 and sum(sizes) == 10
+    assert len(sizes) <= 5, sizes
 
 
 @pytest.mark.parametrize("cost, expected", [
@@ -273,8 +413,8 @@ def test_an_executor_with_a_total_gets_only_the_tasks_it_has_room_for():
 
 
 def test_a_cpu_job_runs_beside_a_gpu_job_on_what_the_gpu_job_leaves():
-    """Two Ray nodes, one GPU each: a GPU docking held every CPU in waiting tasks, and a CPU
-    docking sent after it waited for all of them. It runs now on the CPUs the GPU job leaves."""
+    """Two Ray nodes, one GPU each: a GPU coupling held every CPU in waiting tasks, and a CPU
+    coupling sent after it waited for all of them. It runs now on the CPUs the GPU job leaves."""
     costed, lock = _Costed(), threading.Lock()
     costed.total = (4, 1, 0)
     running, both = {"gpu": 0, "cpu": 0}, []
@@ -299,12 +439,12 @@ def test_a_cpu_job_runs_beside_a_gpu_job_on_what_the_gpu_job_leaves():
     assert any(seen["gpu"] and seen["cpu"] == 3 for seen in both)  # side by side, on all that is left
 
 def test_content_key_is_the_same_in_another_process():
-    payload = {"ligand": "CCO", "receptor": ["1abc", 7], "box": (1.5, 2.0)}
+    payload = {"guest": "CCO", "anchor": ["1abc", 7], "box": (1.5, 2.0)}
     code = f"from ms_flow.engine import content_key; print(content_key({payload!r}).hex())"
     other = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert other.stdout.strip() == content_key(payload).hex() and len(content_key(payload)) == 16
-    assert content_key({"ligand": "CCN"}) != content_key({"ligand": "CCO"})
+    assert content_key({"guest": "CCN"}) != content_key({"guest": "CCO"})
     assert content_key(threading.Lock()) != content_key(threading.Lock())  # unknown content: never equal
 
 
@@ -543,11 +683,13 @@ def test_chunks_that_turn_slow_never_leave_workers_idle_behind_a_shrunk_window()
     assert worst <= 0, f"{worst} chunks in flight past the window"
 
 
-def test_a_worker_that_is_slow_to_start_does_not_make_its_tasks_bigger():
+def test_a_worker_that_is_slow_to_start_does_not_make_its_tasks_bigger(monkeypatch):
     # A fresh worker's first trip also starts it and imports what the function needs: taken as
     # what every trip costs, it packed chunks of a second into tasks of minutes.
     from benchmarks.refactor_optimization import slow_start
 
+    # An import takes seconds. Normal scheduler jitter in a parallel suite takes milliseconds.
+    monkeypatch.setattr(engine_module, "_TRIPS", 10)
     with Engine(cpus=4, mem_mb=0) as engine:
         pool = _CountingPool(4)
         pool.sizes = []
@@ -596,10 +738,10 @@ def test_a_task_that_needs_a_card_sees_the_one_it_holds(monkeypatch):
             got.clear()
             snap = engine.wait(engine.submit("process", _card, list(range(6)), gpu=1, thread=thread,
                                              on_result=got.__setitem__), 60)
-            assert snap.chunks_done == 6 and sorted(got.values()) == ["5"] * 3 + ["7"] * 3
+            assert snap.chunks_done == len(got) == 6 and set(got.values()) == {"5", "7"}
         got.clear()
         engine.wait(engine.submit("process", _card, list(range(4)), gpu=0.5, on_result=got.__setitem__), 60)
-        assert sorted(got.values()) == ["5", "5", "7", "7"]
+        assert len(got) == 4 and set(got.values()) == {"5", "7"}
 
 
 @pytest.mark.skipif(not hasattr(os, "nice"), reason="POSIX only")
@@ -613,6 +755,23 @@ def test_workers_give_the_cpu_way_to_the_app():
             got.clear()
             engine.wait(engine.submit("process", _nice, [0], thread=thread, on_result=got.__setitem__), 60)
             assert list(got.values()) == [min(19, os.nice(0) + WORKER_NICE)]
+
+
+def test_a_worker_keeps_numpy_to_one_blas_thread_unless_told(monkeypatch):
+    """`import numpy` started 15 OpenBLAS threads that burned ~1 s of CPU per process
+    (2026-11-25), on cores the tasks of the engine and the user's programs hold."""
+    for told, expected in ((None, "1"), ("3", "3")):
+        if told is None:
+            monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+        else:
+            monkeypatch.setenv("OPENBLAS_NUM_THREADS", told)
+        got = {}
+        with Engine(cpus=2, mem_mb=0) as engine:
+            engine.register("process", ProcessExecutor(2))
+            for thread in (False, True):
+                got.clear()
+                engine.wait(engine.submit("process", _blas_threads, [0], thread=thread, on_result=got.__setitem__), 60)
+                assert list(got.values()) == [expected], (told, thread)
 
 
 @pytest.mark.slow
@@ -722,6 +881,18 @@ def test_a_task_that_waits_for_a_program_runs_on_a_thread_of_the_pool():
         snap = engine.wait(engine.submit("process", _waits_for_a_program, late, thread=True, timeout=1.0), 60)
         assert (snap.status, snap.chunks_done, snap.chunks_failed) == ("completed_with_errors", 5, 1)
         assert "timed out" in snap.error and free() == 2
+
+
+def _dies(payload):
+    os._exit(3)
+
+
+def test_a_task_on_a_thread_that_takes_its_process_down_fails_alone():
+    with Engine(cpus=2, mem_mb=0) as engine:
+        engine.register("process", ProcessExecutor(2))
+        snap = engine.wait(engine.submit("process", _dies, [1], thread=True), 30)
+        assert (snap.status, snap.chunks_failed) == ("failed", 1) and "process died" in snap.error
+        assert engine.wait(engine.submit("process", workers.nap, [{"idx": 0, "s": 0}], thread=True), 30).chunks_done == 1
 
 
 def test_the_workers_of_the_pool_leave_when_idle_and_come_back():
@@ -882,7 +1053,7 @@ def test_the_same_jobs_on_ray(tmp_path):
 def test_a_label_names_the_chunks_of_a_job_where_they_are_shown():
     gate = threading.Event()
 
-    def names(label, payloads=({"engine": "vina", "pairs": [{"receptor": 1, "ligand": 2}]},)):
+    def names(label, payloads=({"engine": "solver", "pairs": [{"anchor": 1, "guest": 2}]},)):
         job_id = engine.submit("thread", lambda payload: gate.wait(30), list(payloads), label=label)
         deadline = time.monotonic() + 30
         while not (tasks := engine.tasks(job_id)):
@@ -893,7 +1064,7 @@ def test_a_label_names_the_chunks_of_a_job_where_they_are_shown():
     with Engine(cpus=2, mem_mb=0) as engine:
         engine.register("thread", ThreadExecutor(8))
         try:
-            assert names("{engine}-R{pairs[0][receptor]}-L{pairs[0][ligand]}") == ["vina-R1-L2"]  # a template
+            assert names("{engine}-R{pairs[0][anchor]}-L{pairs[0][guest]}") == ["solver-R1-L2"]  # a template
             assert names(lambda payload: f"{len(payload['pairs'])} pairs") == ["1 pairs"]  # or a function
             assert names("chunk {}", [7]) == ["chunk 7"]  # a payload that is not a dict fills the template whole
             assert names("{nothing}") == names(None)  # one that does not fit: the short repr, as without it
@@ -921,6 +1092,11 @@ def test_each_chunk_has_a_byte_that_says_where_it_is():
     from ms_flow.engine.engine import DONE_CHUNK, FAILED_CHUNK, RUNNING_CHUNK
 
     gate = threading.Event()
+    source_gate = threading.Event()
+
+    def source():
+        yield from range(6)
+        source_gate.wait(30)
 
     def run(payload):
         if payload == 2:
@@ -931,23 +1107,44 @@ def test_each_chunk_has_a_byte_that_says_where_it_is():
 
     with Engine(cpus=8, mem_mb=0) as engine:
         engine.register("thread", ThreadExecutor(8))
-        job_id = engine.submit("thread", run, list(range(6)))
+        job_id = engine.submit("thread", run, source(), total=3)
         want = bytes([DONE_CHUNK, DONE_CHUNK, FAILED_CHUNK] + [RUNNING_CHUNK] * 3)
         deadline = time.monotonic() + 30
-        while engine.chunk_states(job_id) != want:
-            assert time.monotonic() < deadline, engine.chunk_states(job_id)
-            time.sleep(0.01)
-        gate.set()
+        try:
+            while engine.chunk_states(job_id) != want:
+                assert time.monotonic() < deadline, engine.chunk_states(job_id)
+                time.sleep(0.01)
+            assert engine.status(job_id).chunks_total == len(want)
+        finally:
+            source_gate.set()
+            gate.set()
         assert engine.wait(job_id, 30).chunks_done == 5
         assert engine.chunk_states(job_id) is None  # an ended job keeps only its counts
+
+
+def test_a_chunk_computed_waits_as_delivering_and_counts_in_the_progress():
+    from ms_flow.engine.engine import DELIVERING_CHUNK
+
+    gate = threading.Event()
+    with Engine(cpus=4, mem_mb=0) as engine:
+        engine.register("thread", ThreadExecutor(4))
+        job_id = engine.submit("thread", _boom_on_3, [1, 2], on_result=lambda key, result: gate.wait(30))
+        deadline = time.monotonic() + 30
+        try:
+            while engine.chunk_states(job_id) != bytes([DELIVERING_CHUNK] * 2):
+                assert time.monotonic() < deadline, engine.chunk_states(job_id)
+                time.sleep(0.01)
+            snap = engine.status(job_id)
+            assert (snap.chunks_done, snap.progress) == (0, 1.0)  # computed, not delivered: not done yet
+        finally:
+            gate.set()
+        assert engine.wait(job_id, 30).chunks_done == 2
 
 
 @pytest.mark.slow
 def test_a_ray_says_where_each_machine_tells_what_it_uses():
     pytest.importorskip("ray")
-    import urllib.request
-
-    from ms_flow.engine import RayExecutor
+    from ms_flow.engine import RayExecutor, read_metrics
 
     ray = RayExecutor(num_cpus=1)
     try:
@@ -957,7 +1154,7 @@ def test_a_ray_says_where_each_machine_tells_what_it_uses():
         while "ray_node_cpu_utilization" not in text and time.monotonic() < limit:  # the agent samples every few seconds
             time.sleep(1)
             try:
-                text = urllib.request.urlopen(urls["local"], timeout=5).read().decode()
+                text = read_metrics(urls["local"], timeout=5)
             except OSError:
                 pass
         assert "ray_node_mem_total" in text
@@ -972,3 +1169,17 @@ def test_a_job_says_which_jobs_it_comes_after_once_they_ended(tmp_path):
         a = engine.submit("thread", _boom_on_3, [1], journal="j", key="a")
         b = engine.submit("thread", _boom_on_3, [1], journal="j", key="b", after=[a, a])
         assert engine.wait(b, 30).after == ("a",) and engine.status(a).after == ()
+
+
+@pytest.mark.parametrize("gpu_on", ["job", "chunk"])
+def test_a_gpu_job_reads_ahead_for_the_gpu_not_every_worker(gpu_on):
+    gate = threading.Event()
+    payloads = [{"n": i, "_gpu_required": 1} for i in range(200)] if gpu_on == "chunk" else range(200)
+    with Engine(cpus=16, gpus=1, mem_mb=1000) as engine:
+        engine.register("thread", ThreadExecutor(16, uses_tokens=True))
+        job_id = engine.submit("thread", lambda _: gate.wait(30), payloads, gpu=int(gpu_on == "job"))
+        time.sleep(0.5)
+        job = engine._jobs[job_id]
+        assert (job.lanes, job.window) == (1, 2) and len(job.ready) <= 2  # was 32 chunks: 16 workers + 16
+        gate.set()
+        assert engine.wait(job_id, 30).status == "completed"

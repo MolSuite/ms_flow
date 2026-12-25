@@ -1,24 +1,23 @@
 """Per-entity payloads in append-only volumes.
 
-The bytes of each entity (an SDF, a PDBQT, a pose) live in `volumes/<id:09d>.vol`
+The bytes of each entity (a document, an image, a result) live in `volumes/<id:09d>.vol`
 next to `project.db`; a row of `ms_payloads` says where. Apps keep only
 `<role>_payload_id INTEGER REFERENCES ms_payloads(id)`: moving bytes rewrites
 `ms_payloads` and never an app table, and ms_flow never needs the app schema.
 
 Volume: a 32-byte header (`MSVOL`, version, volume id, series), then needles.
 Needle: a 16-byte header (crc32, stored length, raw length, codec, flags), then
-the bytes. A volume has one writer and only grows; a sealed volume never changes.
+the bytes. The header keeps the low 32 bits of each length: the row has the whole one. A volume has one writer and only grows; a sealed volume never changes.
 
 Each payload says its codec (`none`, `zlib`, `zstd`), so volumes mix them. A
 `Payload` compresses itself when it is pickled, i.e. in the worker that made it:
 the writer only appends bytes. A `PayloadGroup` stores several payloads as one needle, which
-compresses them better (the poses of one docking, about half); each part keeps its own row and
-id, with its place in the needle's raw bytes (`part_offset`, `part_length`). A zstd frame names its dictionary (`dicts/<id>.zdict`,
-trained per series with `PayloadStore.train_dictionary`), so reading needs no table.
+compresses them better (the outputs of one task, about half); each part keeps its own row and
+id, with its place in the needle's raw bytes (`part_offset`, `part_length`).
 
 Maintenance: `check` reports, `release` drops payloads nobody references, `compact`
-copies the live needles of mostly dead volumes to new ones (recompressing them with
-the series' current dictionary) and `repair` clears what crashes leave. Ids never
+copies the live needles of mostly dead volumes to new ones (zlib ones recompressed
+as zstd) and `repair` clears what crashes leave. Ids never
 change: compacting rewrites the location of a row, with compare-and-set (I6).
 
 POSIX only (pread/pwritev). Nothing here imports SQL at module level: tasks
@@ -41,7 +40,7 @@ from itertools import accumulate, islice
 from pathlib import Path
 from typing import Any, Iterable
 
-from ms_flow.core.data.shard import _fsync_dir
+from ms_flow.core.data.shard import _fsync_dir, zstd_level
 
 try:
     import fcntl
@@ -53,18 +52,18 @@ MAX_OPEN_FDS = 256  # volumes a reader keeps open
 LOCATE_CHUNK = 900  # ids per location query, under SQLite's variable limit
 ORPHAN_GRACE = 60  # seconds before a volume file without a row or a writer counts as an orphan
 READ_WINDOW = 500  # ids read at once by `with_payloads` and `iter_bytes`
+READ_RUN = 4 << 20  # bytes of back-to-back needles read with one pread
 
 MAGIC = b"MSVOL"
 VERSION = 1
 CODEC_NONE, CODEC_ZLIB, CODEC_ZSTD = 0, 1, 2
+_STRATA_KEY = "strata_payload_storage"
 CODECS = {"none": CODEC_NONE, "zlib": CODEC_ZLIB, "zstd": CODEC_ZSTD}
 DEFAULT_CODEC = "zstd"
 ZLIB_LEVEL = 6
-ZSTD_LEVEL = 3
-DICT_SIZE = 112_640  # zstd's default dictionary size
-DICT_SAMPLES = 10_000
 _VOLUME_HEADER = struct.Struct("<5sBHQ16s")  # magic, version, reserved, volume id, series
 _NEEDLE = struct.Struct("<IIIHH")  # crc32, stored length, raw length, codec, flags
+_LOW32 = 0xFFFF_FFFF  # the needle's lengths are uint32; a longer payload keeps the low bits there
 HEADER = _VOLUME_HEADER.size
 NEEDLE = _NEEDLE.size
 _IOV_MAX = 1024
@@ -97,16 +96,13 @@ class PayloadCorrupt(Exception):
 class Payload:
     """Bytes to store. `series` groups payloads with the same lifetime in the same volumes.
 
-    `codec` is `none`, `zlib` or `zstd`; `dictionary` is the path of a zstd dictionary
-    (`PayloadStore.dictionary(series)`, a `File` a job hands its tasks). `raw_length` is set
-    once `data` holds the compressed bytes: pickling compresses, so it happens in the worker.
+    `codec` is `none`, `zlib` or `zstd`. `raw_length` is set once `data` holds the compressed bytes: pickling compresses, so it happens in the worker.
     """
 
     data: bytes
     kind: str = ""
     series: str = "default"
     codec: str = DEFAULT_CODEC
-    dictionary: str | None = None
     raw_length: int | None = None
 
     def packed(self) -> Payload:
@@ -115,29 +111,33 @@ class Payload:
             return self
         if self.codec not in CODECS:
             raise ValueError(f"unknown codec {self.codec!r}; one of {sorted(CODECS)}")
-        return Payload(_compress(self.codec, self.data, self.dictionary), self.kind, self.series, self.codec,
-                       None, len(self.data))
+        return Payload(_compress(self.codec, self.data), self.kind, self.series, self.codec, len(self.data))
+
+    def raw(self) -> bytes:
+        """`data` uncompressed, on either side of a pickle (a sink that keeps the bytes elsewhere
+        than in the payload store)."""
+        return self.data if self.raw_length is None else _decompress(self.codec, self.data, self.raw_length)
 
     def __reduce__(self):
         packed = self.packed()
-        return Payload, (packed.data, packed.kind, packed.series, packed.codec, None, packed.raw_length)
+        return Payload, (packed.data, packed.kind, packed.series, packed.codec, packed.raw_length)
 
 
 class PayloadGroup:
     """Payloads stored together as one compressed needle; each part keeps its own id.
 
     Reading a part decompresses the whole needle, so a group holds what is read together (the
-    poses of one docking). `add` returns the `PayloadPart` a row carries; the sink stores the
+    outputs of one task). `add` returns the `PayloadPart` a row carries; the sink stores the
     group once. Pickling compresses the parts as one, in the worker, like a `Payload`.
     """
 
-    __slots__ = ("kind", "series", "codec", "dictionary", "parts", "_packed")
+    __slots__ = ("kind", "series", "codec", "parts", "_packed", "_raw")
 
-    def __init__(self, kind: str = "", series: str = "default", codec: str = DEFAULT_CODEC,
-                 dictionary: str | None = None):
-        self.kind, self.series, self.codec, self.dictionary = kind, series, codec, dictionary
+    def __init__(self, kind: str = "", series: str = "default", codec: str = DEFAULT_CODEC):
+        self.kind, self.series, self.codec = kind, series, codec
         self.parts: list[bytes] = []  # raw bytes, until packed
         self._packed: tuple[Payload, list[int]] | None = None
+        self._raw: bytes | None = None  # a received group's parts, uncompressed once
 
     def add(self, data: bytes) -> PayloadPart:
         if self._packed is not None:
@@ -151,7 +151,7 @@ class PayloadGroup:
     def packed(self) -> tuple[Payload, list[int]]:
         """The parts as one compressed `Payload`, and the raw length of each part."""
         if self._packed is None:
-            whole = Payload(b"".join(self.parts), self.kind, self.series, self.codec, self.dictionary)
+            whole = Payload(b"".join(self.parts), self.kind, self.series, self.codec)
             return whole.packed(), [len(part) for part in self.parts]
         return self._packed
 
@@ -174,8 +174,16 @@ class PayloadPart:
 
     @property
     def data(self) -> bytes:
-        """The raw bytes, in the process that made the group (before it is pickled)."""
-        return self.group.parts[self.index]
+        """The raw bytes: the part as added, or, in a process that received the group, its slice of
+        the group's bytes (uncompressed once per group)."""
+        group = self.group
+        if group._packed is None:
+            return group.parts[self.index]
+        whole, sizes = group._packed
+        if group._raw is None:
+            group._raw = whole.raw()
+        start = sum(sizes[:self.index])
+        return group._raw[start:start + sizes[self.index]]
 
 
 _codecs = threading.local()  # zstd (de)compressors are not thread-safe: one set per thread
@@ -194,24 +202,37 @@ def _zstd():
         # system one); the PyPI wheel carries its own zstd and does not care.
         hint = ""
         if "versions mismatch" in str(exc):
-            hint = (" (another library loaded a different libzstd first; the PyPI wheel carries its"
+            hint = (" (another package loaded a different libzstd first; the PyPI wheel carries its"
                     " own: pip install --force-reinstall --no-deps zstandard)")
         raise RuntimeError(f"zstd payloads need the zstandard package, which cannot load: {exc}{hint}") from exc
     return zstandard
 
 
-def _compress(codec: str, data: bytes, dictionary: str | None) -> bytes:
+def _decompress(codec: str, data: bytes, raw_length: int) -> bytes:
+    """What `_compress` made, back."""
+    if codec == "none":
+        return bytes(data)
+    if codec == "zlib":
+        return zlib.decompress(data)
+    if _zstd().get_frame_parameters(data).dict_id:  # zstd dictionaries were dropped 2026-12
+        raise ValueError("a payload compressed with a zstd dictionary is no longer supported")
+    return _zstd_decompressor().decompress(data, max_output_size=raw_length)
+
+
+def _zstd_decompressor():
+    if (decompressor := getattr(_codecs, "decompressor", None)) is None:
+        decompressor = _codecs.decompressor = _zstd().ZstdDecompressor()
+    return decompressor
+
+
+def _compress(codec: str, data: bytes) -> bytes:
     if codec == "none":
         return bytes(data)
     if codec == "zlib":
         return zlib.compress(data, ZLIB_LEVEL)
-    cache = _codecs.__dict__.setdefault("compressors", {})
-    key = os.fspath(dictionary) if dictionary else None
-    if key not in cache:
-        zstandard = _zstd()
-        dict_data = zstandard.ZstdCompressionDict(Path(key).read_bytes()) if key else None
-        cache[key] = zstandard.ZstdCompressor(level=ZSTD_LEVEL, dict_data=dict_data)
-    return cache[key].compress(data)
+    if (compressor := getattr(_codecs, "compressor", None)) is None:
+        compressor = _codecs.compressor = _zstd().ZstdCompressor(level=zstd_level())
+    return compressor.compress(data)
 
 
 class _Volume:
@@ -243,31 +264,31 @@ class _Transaction:
 
 @dataclass
 class Report:
-    """What `PayloadStore.check` found. Only `broken` and `missing_dicts` are errors (I5):
+    """What `PayloadStore.check` found. Only `broken` is an error (I5):
     the rest is garbage that `repair` clears."""
 
     broken: dict[int, str] = field(default_factory=dict)  # payload id -> why its bytes cannot be read
     missing_volumes: list[int] = field(default_factory=list)  # with rows; their ids are in `broken`
-    missing_dicts: list[int] = field(default_factory=list)  # zstd dictionaries listed without a file
     unreferenced: list[int] = field(default_factory=list)  # payload rows no app row points to
     empty: list[int] = field(default_factory=list)  # sealed or trash volumes without rows
     orphans: list[int] = field(default_factory=list)  # volume files without a row and without a writer
+    strata_orphans: list[str] = field(default_factory=list)  # orphan Strata .arrows files without a catalog row
     dead: dict[int, float] = field(default_factory=dict)  # sealed volume -> share of its bytes no row covers
 
     @property
     def ok(self) -> bool:
-        return not (self.broken or self.missing_dicts)
+        return not self.broken
 
     @property
     def clean(self) -> bool:
         """Nothing to repair either."""
-        return self.ok and not (self.unreferenced or self.empty or self.orphans)
+        return self.ok and not (self.unreferenced or self.empty or self.orphans or self.strata_orphans)
 
 
 class PayloadStore:
     """Writes and reads the payloads of one project."""
 
-    def __init__(self, project: Any):
+    def __init__(self, project: Any, *, engine=None):
         import weakref
 
         from ms_flow.core.database import ProjectStore, resolve_project_store
@@ -276,7 +297,8 @@ class PayloadStore:
             store = ProjectStore.open_cached(ProjectStore.resolve_db_path(project))
         else:
             store = resolve_project_store(project)
-        self.engine = store.engine
+        self._project = weakref.ref(store)
+        self.engine = store.engine if engine is None else engine
         self.directory = Path(store.db_path).parent / "volumes"
         self._lock = threading.Lock()  # guards _free and _transactions; never held during I/O
         self._free: dict[str, list[_Volume]] = {}  # active volumes no open transaction is appending to
@@ -287,13 +309,27 @@ class PayloadStore:
         self._add_part_columns()
         self._recover()
 
+    @property
+    def project(self):
+        from ms_flow.core.database import ProjectStore
+
+        return self._project() or ProjectStore.open_cached(self.directory.parent / "project.db")
+
     def path(self, volume_id: int) -> Path:
         return self.directory / f"{volume_id:09d}.vol"
+
+    @staticmethod
+    def _has_volumes_table(conn) -> bool:
+        return bool(conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ms_volumes'").first())
 
     def _add_part_columns(self) -> None:
         """A project made before groups existed has no `part_*` columns: NULL there is what its rows mean."""
         from sqlalchemy.exc import OperationalError
 
+        from ms_flow.core.database.base import ensure_project_tables
+        from ms_flow.core.database.project_models import STRATA_PAYLOAD_TABLES
+
+        ensure_project_tables(self.engine, *STRATA_PAYLOAD_TABLES)
         with self.engine.connect() as conn:
             have = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ms_payloads)")}
         for column in ("part_offset", "part_length"):
@@ -311,6 +347,8 @@ class PayloadStore:
         if fcntl is None or not self.directory.is_dir():
             return
         with self.engine.begin() as conn:
+            if not self._has_volumes_table(conn):
+                return
             active = conn.exec_driver_sql("SELECT id FROM ms_volumes WHERE state = 'active'").fetchall()
             for (volume_id,) in active:
                 try:
@@ -343,13 +381,23 @@ class PayloadStore:
         `Payload`, one per part of a `PayloadGroup` (an empty group stores nothing).
 
         The bytes are on disk (fdatasync) when this returns, so the caller's commit never
-        points to lost bytes. If that transaction does not commit, the volumes go back to
-        the size they had before it.
+        points to lost bytes. A rollback removes the uncommitted references. Strata
+        discards the unpublished file tail on the next write or repair.
         """
         payloads = list(payloads)
         if not payloads:
             return []
         connection = session.connection()  # begins the caller's transaction
+        settings = connection.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).scalar()
+        if settings is not None:
+            import json
+            from ms_flow import strata_payloads
+
+            return strata_payloads.put(self, session, json.loads(settings), payloads)
+        if not self._has_volumes_table(connection):
+            from ms_flow.core.database.project_models import PayloadVolume
+
+            PayloadVolume.__table__.create(connection, checkfirst=True)
         tx = self._transaction(session)
         cursor = connection.connection.dbapi_connection.cursor()
         try:
@@ -367,7 +415,7 @@ class PayloadStore:
                 volume = self._volume_for(tx, cursor, payload.series, NEEDLE + size)
                 crc = zlib.crc32(data)
                 pending.setdefault(volume, [volume.end, []])[1] += (
-                    _NEEDLE.pack(crc, size, payload.raw_length, codec, 0),
+                    _NEEDLE.pack(crc, size & _LOW32, payload.raw_length & _LOW32, codec, 0),
                     data,
                 )
                 row = (volume.id, volume.end, size, payload.raw_length, codec, crc, payload.kind)
@@ -510,7 +558,7 @@ class PayloadStore:
     def get(self, payload_id: int) -> bytes:
         return self.get_many([payload_id])[int(payload_id)]
 
-    def get_many(self, ids: Iterable[int]) -> dict[int, bytes]:
+    def get_many(self, ids: Iterable[int], *, _retry: int = 3) -> dict[int, bytes]:
         """Bytes by id. Read in (volume, offset) order; unknown ids raise KeyError."""
         wanted = list(dict.fromkeys(int(i) for i in ids))
         located = self._locate(wanted)
@@ -518,15 +566,68 @@ class PayloadStore:
         if missing:
             raise KeyError(f"unknown payload ids: {missing[:10]}")
         found, needle, raw = {}, None, b""
-        for i in sorted(located, key=lambda i: located[i][:2]):
-            location = located[i]
-            if location[:2] != needle:  # the parts of a group: one read, one decompression
-                needle, raw = location[:2], self._read(i, location)
-            found[i] = _part(raw, location)
+        strata, in_volumes = {}, []  # strata: container id -> [(id, (shard, row, part_offset, part_length))]
+        for i, location in located.items():
+            if location[8] is None:
+                in_volumes.append(i)
+            else:
+                strata.setdefault(location[8], []).append((i, (*location[9:11], *location[6:8])))
+        for run in _runs(sorted(in_volumes, key=lambda i: located[i][:2]), located):
+            stored = self._stored_run(run, located)
+            for i in run:
+                location = located[i]
+                if location[:2] != needle:  # the parts of a group: one read, one decompression
+                    needle, data = location[:2], stored.get(location[:2])
+                    raw = self._read(i, location) if data is None else self._decode(i, data, location[4], location[3])
+                found[i] = _part(raw, location)
+        if strata:
+            from ms_flow import strata_payloads
+
+            try:
+                found.update(strata_payloads.read(self, strata))
+            except (FileNotFoundError, PayloadCorrupt):
+                if _retry and self._locate(wanted) != located:
+                    return self.get_many(wanted, _retry=_retry - 1)
+                raise
         return found
 
+    def locations(self, ids: Iterable[int]) -> dict[int, tuple[int, int]]:
+        """Map Strata payload IDs to ``(container_id, shard_index)`` (O(1) SQLite for v2)."""
+        from ms_flow import strata_payloads
+
+        return strata_payloads.locations(self, ids)
+
+    def references(self, ids: Iterable[int]) -> dict[int, tuple]:
+        """Where each Strata payload is, to read it with no project (`strata_payloads.read_references`)."""
+        from ms_flow import strata_payloads
+
+        return strata_payloads.references(self, ids)
+
+    def _stored_run(self, run: list[int], located: dict) -> dict:
+        """The checked stored bytes of a run of back-to-back needles, read with one pread, by
+        (volume, offset). A needle that does not check out is left out: `_read` takes it alone
+        (it follows a compaction, or names the damage)."""
+        first, last = located[run[0]], located[run[-1]]
+        try:
+            entry = self._open(first[0])
+        except FileNotFoundError:
+            return {}
+        try:
+            buffer = memoryview(_pread_all(entry[0], last[1] + NEEDLE + last[2] - first[1], first[1]))
+        finally:
+            self._release(entry)
+        stored = {}
+        for i in run:
+            volume_id, offset, length, raw_length, codec, crc = located[i][:6]
+            start = offset - first[1]
+            data = buffer[start + NEEDLE : start + NEEDLE + length]
+            if (len(data) == length and _NEEDLE.unpack_from(buffer, start)[:4] == (crc, length & _LOW32, raw_length & _LOW32, codec)
+                    and zlib.crc32(data) == crc):
+                stored[(volume_id, offset)] = data
+        return stored
+
     def kinds(self, ids: Iterable[int]) -> dict[int, str]:
-        """The `kind` each payload was stored with (a format: `sdf`, `pdbqt`...), by id; unknown ids are left out."""
+        """The `kind` each payload was stored with (a format: `csv`, `json`...), by id; unknown ids are left out."""
         ids = list(dict.fromkeys(int(i) for i in ids))
         found = {}
         with self.engine.connect() as conn:
@@ -544,20 +645,12 @@ class PayloadStore:
 
     def materialize(self, payload_id: int, directory: str | os.PathLike, suffix: str | None = None):
         """The payload as the file `<directory>/<id><suffix>`, written once: what a job hands its
-        tasks as a `File` (a receptor), which executors without the disk carry once per job.
-        Without `suffix`, the payload's kind is the extension (`.pdbqt`)."""
-        from ms_flow.engine.files import File
-
+        tasks as a `File` (a shared input), which executors without the disk carry once per job.
+        Without `suffix`, the payload's kind is the extension (`.json`)."""
         if suffix is None:
             kind = self.kinds([payload_id]).get(int(payload_id))
             suffix = f".{kind}" if kind else ""
-        path = Path(directory) / f"{int(payload_id)}{suffix}"
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
-            part.write_bytes(self.get(payload_id))
-            os.replace(part, path)
-        return File(path)
+        return materialize_file(Path(directory) / f"{int(payload_id)}{suffix}", lambda: self.get(payload_id))
 
     def _locate(self, ids: list[int]) -> dict[int, tuple]:
         found = {}
@@ -565,7 +658,8 @@ class PayloadStore:
             for start in range(0, len(ids), LOCATE_CHUNK):
                 chunk = ids[start : start + LOCATE_CHUNK]
                 rows = conn.exec_driver_sql(
-                    'SELECT id, volume_id, "offset", length, raw_length, codec, crc32, part_offset, part_length'
+                    'SELECT id, volume_id, "offset", length, raw_length, codec, crc32, part_offset, part_length,'
+                    ' container_id, shard, row'
                     f" FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))})",
                     tuple(chunk),
                 )
@@ -590,13 +684,13 @@ class PayloadStore:
                 return self._stored(payload_id, moved, retry - 1)
             raise PayloadCorrupt(payload_id, f"volume {volume_id} is missing") from None
         try:
-            buffer = os.pread(entry[0], NEEDLE + length, offset)
+            buffer = _pread_all(entry[0], NEEDLE + length, offset)
         finally:
             self._release(entry)
         if len(buffer) != NEEDLE + length:
             raise PayloadCorrupt(payload_id, f"truncated in volume {volume_id}")
         data = memoryview(buffer)[NEEDLE:]
-        if _NEEDLE.unpack_from(buffer)[:4] != (crc, length, raw_length, codec) or zlib.crc32(data) != crc:
+        if _NEEDLE.unpack_from(buffer)[:4] != (crc, length & _LOW32, raw_length & _LOW32, codec) or zlib.crc32(data) != crc:
             raise PayloadCorrupt(payload_id, f"checksum mismatch in volume {volume_id}")
         return data, location
 
@@ -611,75 +705,29 @@ class PayloadStore:
 
     def _decompressor(self, payload_id: int, data) -> Any:
         zstandard = _zstd()
-        dict_id = zstandard.get_frame_parameters(data).dict_id
-        cache = _codecs.__dict__.setdefault("decompressors", {})
-        key = (self.directory, dict_id)
-        if key not in cache:
-            dict_data = None
-            if dict_id:
-                path = self.directory / "dicts" / f"{dict_id}.zdict"
-                try:
-                    dict_data = zstandard.ZstdCompressionDict(path.read_bytes())
-                except FileNotFoundError:
-                    raise PayloadCorrupt(payload_id, f"its zstd dictionary {path} is missing") from None
-            cache[key] = zstandard.ZstdDecompressor(dict_data=dict_data)
-        return cache[key]
-
-    # -- dictionaries ----------------------------------------------------
-
-    def train_dictionary(self, series: str, samples: int = DICT_SAMPLES, size: int = DICT_SIZE):
-        """Train a zstd dictionary on `samples` payloads spread over `series` (the head of a
-        library is not like the rest of it) and make it the series' current one: a `File`."""
-        import random
-
-        from ms_flow.engine.files import File
-
-        with self.engine.connect() as conn:
-            ids = [r[0] for r in conn.exec_driver_sql(
-                "SELECT p.id FROM ms_payloads p JOIN ms_volumes v ON v.id = p.volume_id WHERE v.series = ?",
-                (series,))]
-        if len(ids) < 100:
-            raise ValueError(f"series {series!r} has {len(ids)} payloads; a dictionary needs a few thousand")
-        picked = sorted(random.Random(0).sample(ids, min(samples, len(ids))))
-        data = [b for _, b in self.iter_bytes(picked)]
-        with self.engine.begin() as conn:
-            dict_id = conn.exec_driver_sql(
-                "INSERT INTO ms_payload_dicts (series, samples) VALUES (?, ?)",
-                (series, len(data))).lastrowid
-            trained = _zstd().train_dictionary(size, data, dict_id=dict_id)
-            path = self.directory / "dicts" / f"{dict_id}.zdict"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_name(path.name + ".part")
-            with open(part, "wb") as file:
-                file.write(trained.as_bytes())
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(part, path)
-            _fsync_dir(path.parent)
-        return File(path)
-
-    def dictionary(self, series: str):
-        """The current zstd dictionary of `series` as a `File`, or None if it has none yet."""
-        from ms_flow.engine.files import File
-
-        with self.engine.connect() as conn:
-            row = conn.exec_driver_sql(
-                "SELECT max(id) FROM ms_payload_dicts WHERE series = ?", (series,)).scalar()
-        return None if row is None else File(self.directory / "dicts" / f"{row}.zdict")
+        if zstandard.get_frame_parameters(data).dict_id:  # zstd dictionaries were dropped 2026-12
+            raise PayloadCorrupt(payload_id, "it was compressed with a zstd dictionary, no longer supported")
+        return _zstd_decompressor()
 
     # -- maintenance -----------------------------------------------------
 
     def check(self, full: bool = False) -> Report:
-        """What is wrong or left over; `full` also reads every needle (crc32, codec, dictionary)."""
+        """What is wrong or left over; `full` also reads every needle (crc32, codec)."""
         report = Report()
         with self.engine.connect() as conn:
-            volumes = {r[0]: r[1:] for r in conn.exec_driver_sql("SELECT id, state, size FROM ms_volumes")}
+            volumes = (
+                {r[0]: r[1:] for r in conn.exec_driver_sql(
+                    "SELECT id, state, size FROM ms_volumes WHERE state IN ('active','sealed','trash')")}
+                if self._has_volumes_table(conn)
+                else {}
+            )
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
             stats = {r[0]: r[1:] for r in conn.exec_driver_sql(
                 f'SELECT volume_id, sum({NEEDLE} + length), max("offset" + {NEEDLE} + length)'
                 f" FROM {_NEEDLES} GROUP BY volume_id")}
+            ext_refs = self._external_referenced_ids()
             report.unreferenced = [r[0] for r in conn.exec_driver_sql(
-                f"SELECT id FROM ms_payloads WHERE {self._unreferenced()}")]
-            dicts = [r[0] for r in conn.exec_driver_sql("SELECT id FROM ms_payload_dicts")]
+                f"SELECT id FROM ms_payloads WHERE {self._unreferenced(scan=True)}") if int(r[0]) not in ext_refs]
         short = {}  # volume id -> its size on disk, when rows point past it
         for volume_id, (state, size) in volumes.items():
             live, end = stats.get(volume_id, (0, HEADER))
@@ -706,7 +754,7 @@ class PayloadStore:
                     report.broken[pid] = f"past the end of volume {volume_id}"
             if full:
                 rows = conn.exec_driver_sql('SELECT id, volume_id, "offset", length, raw_length, codec, crc32'
-                                            ' FROM ms_payloads ORDER BY volume_id, "offset"')
+                                            ' FROM ms_payloads WHERE volume_id IS NOT NULL ORDER BY volume_id, "offset"')
                 needle, error = None, None
                 for pid, *location in rows:
                     if tuple(location[:2]) != needle:  # the parts of a group: read once
@@ -717,43 +765,63 @@ class PayloadStore:
                             error = str(failure)
                     if error is not None and pid not in report.broken:
                         report.broken[pid] = error
-        report.missing_dicts = [d for d in dicts if not (self.directory / "dicts" / f"{d}.zdict").exists()]
         known = set(volumes)
         report.orphans = sorted(volume_id for volume_id in self._volume_files()
                                 if volume_id not in known and self._unowned(volume_id))
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.check(self, report, full=full)
         return report
 
     def release(self, ids: Iterable[int]) -> int:
         """Delete the payload rows of `ids` that no app row references (after the app deleted its
         rows); a sealed volume left without rows goes, unread. Returns how many rows went."""
         ids = list(dict.fromkeys(int(i) for i in ids))
+        if not ids:
+            return 0
         guard = self._unreferenced()
         released = 0
-        with self.engine.begin() as conn:
-            for start in range(0, len(ids), LOCATE_CHUNK):
-                chunk = ids[start : start + LOCATE_CHUNK]
-                released += conn.exec_driver_sql(
-                    f"DELETE FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))}) AND {guard}",
-                    tuple(chunk)).rowcount
-            self._trash_empty(conn)
+        project = self.project
+        if project.publication is not None:
+            raise RuntimeError("Release payloads after committing the catalog changes.")
+        with project.publish():
+            ext_refs = self._external_referenced_ids()
+            ids = [pid for pid in ids if pid not in ext_refs]
+            with project.engine.begin() as conn:
+                for start in range(0, len(ids), LOCATE_CHUNK):
+                    chunk = ids[start : start + LOCATE_CHUNK]
+                    released += conn.exec_driver_sql(
+                        f"DELETE FROM ms_payloads WHERE id IN ({','.join('?' * len(chunk))}) AND {guard}",
+                        tuple(chunk)).rowcount
+                self._trash_empty(conn)
+                has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
         self._empty_trash()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.purge(self)
         return released
 
     def compact(self, min_dead: float = 0.5, small: int | None = None, order_by: str | None = None) -> dict:
         """Copy the live needles of sealed volumes with at least `min_dead` dead bytes (or of two or
         more volumes of a series under `small` bytes, a quarter of VOLUME_SIZE by default) to new volumes, move their rows there and
-        delete the old ones. Needles are recompressed with the series' current dictionary.
+        delete the old ones. zlib needles are recompressed as zstd.
 
         `order_by` is SQL that gives payload ids in the order wanted next to each other on disk
-        (`SELECT current_payload_id FROM molecules ORDER BY score`); the rest keep theirs.
+        (`SELECT current_payload_id FROM items ORDER BY score`); the rest keep theirs.
         Never touches an active volume, so it can run next to writers and readers (I6, I7).
         """
         small = VOLUME_SIZE // 4 if small is None else small
         self._empty_trash()
         with self.engine.connect() as conn:
-            rows = conn.exec_driver_sql(
-                f"SELECT v.id, v.series, v.size, coalesce(sum({NEEDLE} + p.length), 0) FROM ms_volumes v"
-                f" LEFT JOIN {_NEEDLES} p ON p.volume_id = v.id WHERE v.state = 'sealed' GROUP BY v.id").fetchall()
+            rows = (
+                conn.exec_driver_sql(
+                    f"SELECT v.id, v.series, v.size, coalesce(sum({NEEDLE} + p.length), 0) FROM ms_volumes v"
+                    f" LEFT JOIN {_NEEDLES} p ON p.volume_id = v.id WHERE v.state = 'sealed' GROUP BY v.id").fetchall()
+                if self._has_volumes_table(conn)
+                else []
+            )
         picked: dict[str, list[int]] = {}
         for series in {r[1] for r in rows}:
             mine = [(vid, 1 - live / max(size - HEADER, 1), size) for vid, s, size, live in rows if s == series]
@@ -766,6 +834,12 @@ class PayloadStore:
         for series, volume_ids in picked.items():
             self._compact_series(series, volume_ids, order_by, stats)
         self._empty_trash()
+        with self.engine.connect() as conn:
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.compact(self, min_dead, stats)
         return stats
 
     def _compact_series(self, series: str, volume_ids: list[int], order_by: str | None, stats: dict) -> None:
@@ -777,8 +851,6 @@ class PayloadStore:
             if order_by and rows:
                 rank = {r[0]: i for i, r in enumerate(conn.exec_driver_sql(order_by)) if r[0] is not None}
                 rows.sort(key=lambda r: rank.get(r[0], len(rank)))  # stable: the rest stay in location order
-        dictionary = self.dictionary(series)
-        dict_id = int(Path(dictionary).stem) if dictionary else 0
         targets, moved, buffers, volume, offset = [], [], [], None, 0
         copied: dict[tuple, tuple] = {}  # (old volume, old offset) -> its new location: a group moves once
         try:
@@ -792,8 +864,8 @@ class PayloadStore:
                     continue
                 old_volume, old_offset, length, raw_length, codec, crc = location
                 stats["read_mb"] += (NEEDLE + length) / 1e6
-                if codec != CODEC_NONE and (codec != CODEC_ZSTD or _zstd().get_frame_parameters(data).dict_id != dict_id):
-                    data = _compress("zstd", self._decode(pid, data, codec, raw_length), dictionary)  # V5-7
+                if codec == CODEC_ZLIB:
+                    data = _compress("zstd", self._decode(pid, data, codec, raw_length))  # V5-7
                     codec, crc = CODEC_ZSTD, zlib.crc32(data)
                 if volume is None or (volume.end > HEADER and volume.end + NEEDLE + len(data) > VOLUME_SIZE):
                     if buffers:
@@ -803,7 +875,7 @@ class PayloadStore:
                     targets.append(volume)
                 if not buffers:
                     offset = volume.end
-                buffers += (_NEEDLE.pack(crc, len(data), raw_length, codec, 0), data)
+                buffers += (_NEEDLE.pack(crc, len(data) & _LOW32, raw_length & _LOW32, codec, 0), data)
                 copied[(old_volume, old_offset)] = new = (volume.id, volume.end, len(data), raw_length, codec, crc)
                 moved.append((*new, pid, old_volume, old_offset))
                 volume.end += NEEDLE + len(data)
@@ -843,7 +915,12 @@ class PayloadStore:
                 self.path(volume_id).unlink(missing_ok=True)
         with self.engine.begin() as conn:
             self._trash_empty(conn)
+            has_strata = conn.exec_driver_sql("SELECT 1 FROM ms_project_meta WHERE key=?", (_STRATA_KEY,)).first()
         self._empty_trash()
+        if has_strata:
+            from ms_flow import strata_payloads
+
+            strata_payloads.repair(self, report)
         return self.check()
 
     def _new_volume(self, series: str) -> _Volume:
@@ -858,12 +935,47 @@ class PayloadStore:
         _fsync_dir(self.directory)
         return volume
 
-    def _unreferenced(self) -> str:
-        refs = self.referencing_columns()
-        return " AND ".join(f'NOT EXISTS (SELECT 1 FROM "{t}" WHERE "{c}" = ms_payloads.id)' for t, c in refs) or "1"
+    _external_reference_providers: dict = {}
+
+    @classmethod
+    def register_reference_provider(cls, provider, *, name: str | None = None) -> None:
+        cls._external_reference_providers[name or provider] = provider
 
     @staticmethod
-    def _trash_empty(conn, volume_ids: Iterable[int] | None = None) -> None:
+    def require_reference_provider(project, name: str) -> None:
+        """Prevent maintenance when this project's external references cannot be scanned."""
+        with project.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR IGNORE INTO ms_project_meta (key, value) VALUES (?, ?)",
+                (f"payload_reference_provider:{name}", name),
+            )
+
+    def _external_referenced_ids(self) -> set[int]:
+        with self.project.engine.connect() as conn:
+            required = {row[0] for row in conn.exec_driver_sql(
+                "SELECT value FROM ms_project_meta WHERE key GLOB 'payload_reference_provider:*'"
+            )}
+        providers = dict(self._external_reference_providers)
+        if missing := required - providers.keys():
+            raise RuntimeError(f"Payload reference providers unavailable: {', '.join(sorted(missing))}")
+        out: set[int] = set()
+        for provider in providers.values():
+            out.update(int(pid) for pid in provider(self) if pid is not None)
+        return out
+
+    def _unreferenced(self, *, scan: bool = False) -> str:
+        refs = self.referencing_columns()
+        if scan:
+            # For a full check, materialize each reference column once, even without an index.
+            return " AND ".join(
+                f'ms_payloads.id NOT IN (SELECT "{c}" FROM "{t}" WHERE "{c}" IS NOT NULL)' for t, c in refs
+            ) or "1"
+        return " AND ".join(f'NOT EXISTS (SELECT 1 FROM "{t}" WHERE "{c}" = ms_payloads.id)' for t, c in refs) or "1"
+
+    @classmethod
+    def _trash_empty(cls, conn, volume_ids: Iterable[int] | None = None) -> None:
+        if not cls._has_volumes_table(conn):
+            return
         only = "" if volume_ids is None else f" AND id IN ({','.join(str(int(v)) for v in volume_ids) or 'NULL'})"
         conn.exec_driver_sql("UPDATE ms_volumes SET state = 'trash' WHERE state = 'sealed'"
                              f" AND NOT EXISTS (SELECT 1 FROM ms_payloads WHERE volume_id = ms_volumes.id){only}")
@@ -871,6 +983,8 @@ class PayloadStore:
     def _empty_trash(self) -> None:
         """Delete trash volumes: the file, then the row (a crash between leaves a row to retry)."""
         with self.engine.connect() as conn:
+            if not self._has_volumes_table(conn):
+                return
             trash = [r[0] for r in conn.exec_driver_sql("SELECT id FROM ms_volumes WHERE state = 'trash'")]
         if not trash:
             return
@@ -942,6 +1056,9 @@ class PayloadStore:
                 if entry[1] == 0:
                     os.close(entry[0])
             self._fds.clear()
+        from ms_flow import strata_payloads
+
+        strata_payloads.close(self)
 
 
 class _WithPayloads:
@@ -970,7 +1087,7 @@ def with_payloads(project: Any, rows: Iterable[dict], fields: dict[str, str], wi
                   kinds: bool = False):
     """A job's source whose rows carry the bytes of their payloads, so a task gets bytes and never a path.
 
-    `fields` maps an id column to the key that gets its bytes (`{"current_payload_id": "ligand"}`;
+    `fields` maps an id column to the key that gets its bytes (`{"current_payload_id": "item"}`;
     a NULL id gives `None`). Rows are read `window` at a time in (volume, offset) order, so at most
     that many hold bytes here, and the engine reads only its window ahead (I8). What `rows` knows
     (`open`, `remaining`, `reads` of `ms_flow.query.Rows`) passes through. With `kinds`, each key
@@ -1009,6 +1126,38 @@ def compaction(min_dead: float = 0.5, order_by: str | None = None):
         lambda params, project: [None])
 
 
+def materialize_file(path, read):
+    """Publish a reusable native file whose path identifies its immutable contents."""
+    from ms_flow.engine.files import File
+
+    path = Path(path)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as part:
+                part.write(read())
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+    return File(path)
+
+
+def prune_materialized(directory, candidates, live) -> None:
+    """Remove cached files named by a resource ID that no longer exists."""
+    cached = {}
+    with suppress(OSError):
+        for path in Path(directory).iterdir():
+            identifier = path.name.partition(".")[0]
+            if identifier.isdigit() and int(identifier) in candidates and path.is_file():
+                cached.setdefault(int(identifier), []).append(path)
+    if cached:
+        for identifier in cached.keys() - set(live(cached)):
+            for path in cached[identifier]:
+                with suppress(OSError):
+                    path.unlink()
+
+
 @contextmanager
 def scratch_file(data: bytes, suffix: str = ""):
     """`data` as a temporary file, for a program that only reads paths: in /dev/shm when it is
@@ -1028,12 +1177,39 @@ def scratch_file(data: bytes, suffix: str = ""):
 
 
 # One row per needle: the parts of a group share theirs, and count once.
-_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads)'
+_NEEDLES = '(SELECT DISTINCT volume_id, "offset", length FROM ms_payloads WHERE volume_id IS NOT NULL)'
 
 
 def _part(raw: bytes, location: tuple) -> bytes:
     start, length = location[6:8]
     return raw if start is None else raw[start : start + length]
+
+
+def _runs(order: list[int], located: dict):
+    """`order` cut into runs of back-to-back needles in one volume, up to READ_RUN bytes each:
+    what one pread brings in."""
+    run, end = [], None
+    for i in order:
+        volume_id, offset, length = located[i][:3]
+        start = (volume_id, offset)
+        if run and not (start[0] == end[0] and (offset == located[run[-1]][1] or offset == end[1])
+                        and offset + NEEDLE + length - located[run[0]][1] <= READ_RUN):
+            yield run
+            run = []
+        run.append(i)
+        end = (volume_id, offset + NEEDLE + length)
+    if run:
+        yield run
+
+
+def _pread_all(fd: int, length: int, offset: int) -> bytes:
+    """`length` bytes at `offset`, fewer only at the end of the file: one pread returns at most
+    about 2 GiB on Linux."""
+    parts, done = [], 0
+    while done < length and (part := os.pread(fd, length - done, offset + done)):
+        parts.append(part)
+        done += len(part)
+    return parts[0] if len(parts) == 1 else b"".join(parts)
 
 
 def _write_all(fd: int, buffers: list, offset: int) -> None:

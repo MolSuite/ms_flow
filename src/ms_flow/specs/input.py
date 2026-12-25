@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from ms_flow.core.data import FileInputSpec
 from ms_flow.query import QuerySpec, db_pages
 
 
@@ -50,40 +48,6 @@ class InputSource:
         batch: list[dict[str, Any]] = []
         for item in self._iter_kept(params_map, config_map):
             batch.append(_coerce_payload_map(item))
-            if len(batch) >= effective_batch_size:
-                yield {self.item_key: list(batch), **extra_payload}
-                batch.clear()
-        if batch:
-            yield {self.item_key: list(batch), **extra_payload}
-
-
-@dataclass(frozen=True)
-class SimpleInputSource(InputSource):
-    items: Iterable[Mapping[str, Any]] = field(default_factory=tuple)
-
-    def iter_items(self, params: dict[str, Any], config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        del params, config
-        for item in self.items:
-            yield _coerce_payload_map(item)
-
-    def iter_chunks(
-        self,
-        params: Mapping[str, Any] | None = None,
-        config: Mapping[str, Any] | None = None,
-    ) -> Iterator[dict[str, Any]]:
-        params_map = dict(params or {})
-        config_map = dict(config or {})
-        effective_batch_size = _normalize_batch_size(params_map.get("batch_size"), default=self.batch_size)
-        extra_payload = {k: v for k, v in params_map.items() if str(k) != "batch_size"}
-
-        if effective_batch_size <= 1:
-            for item in self._iter_kept(params_map, config_map):
-                yield {**item, **extra_payload}
-            return
-
-        batch: list[dict[str, Any]] = []
-        for item in self._iter_kept(params_map, config_map):
-            batch.append(item)
             if len(batch) >= effective_batch_size:
                 yield {self.item_key: list(batch), **extra_payload}
                 batch.clear()
@@ -140,30 +104,6 @@ class ProjectQueryInput(InputSource):
         )
 
 
-@dataclass(frozen=True)
-class ProjectFileInput(InputSource):
-    path: str = ""
-    field_name: str = "file"
-    root: str = "project"
-    fmt: str = "binary"
-    encoding: str = "utf-8"
-    delivery: str = "content"
-    cache: bool = False
-
-    def iter_items(self, params: dict[str, Any], config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        del params, config
-        yield {
-            self.field_name: FileInputSpec(
-                path=str(self.path),
-                root=str(self.root),
-                fmt=str(self.fmt),
-                encoding=str(self.encoding),
-                delivery=str(self.delivery),
-                cache=bool(self.cache),
-            )
-        }
-
-
 def inline_items(
     items: Iterable[Mapping[str, Any]],
     *,
@@ -171,15 +111,6 @@ def inline_items(
     item_key: str = "items",
 ) -> InlineItemsInput:
     return InlineItemsInput(items=items, batch_size=batch_size, item_key=item_key)
-
-
-def simple_items(
-    items: Iterable[Mapping[str, Any]],
-    *,
-    batch_size: int = 1,
-    item_key: str = "items",
-) -> SimpleInputSource:
-    return SimpleInputSource(items=items, batch_size=batch_size, item_key=item_key)
 
 
 def project_table(
@@ -222,39 +153,12 @@ def project_query(
     )
 
 
-def project_file(
-    path: str | Path,
-    *,
-    field_name: str = "file",
-    root: str = "project",
-    fmt: str = "binary",
-    encoding: str = "utf-8",
-    delivery: str = "content",
-    cache: bool = False,
-) -> ProjectFileInput:
-    return ProjectFileInput(
-        path=str(path),
-        field_name=str(field_name),
-        root=str(root),
-        fmt=str(fmt),
-        encoding=str(encoding),
-        delivery=str(delivery),
-        cache=bool(cache),
-        batch_size=1,
-        item_key="items",
-    )
-
-
 __all__ = [
     "InlineItemsInput",
     "InputSource",
-    "ProjectFileInput",
     "ProjectQueryInput",
     "ProjectTableInput",
     "inline_items",
-    "project_file",
     "project_query",
     "project_table",
-    "SimpleInputSource",
-    "simple_items",
 ]

@@ -7,7 +7,7 @@ from uuid import UUID
 
 from ms_flow.core.database import ProjectStore
 from ms_flow.core.database.master_models import Project
-from ms_flow.core.project import ActiveProjectRuntime, ProjectDataContext, ProjectRuntimeState
+from ms_flow.core.project import ActiveProjectRuntime, ProjectRuntimeState
 from ms_flow.core.project.context import ProjectContext
 from ms_flow.core.project.resources import ProjectResource
 from ms_flow.core.project.manager import SettingsProfile
@@ -67,9 +67,6 @@ class WorkspaceProjectRuntimeMixin:
                 names.append(normalized)
         return names
 
-    def _resolve_project_db_path(self, project_path: Path) -> Path:
-        return Path(project_path).expanduser().resolve() / "project.db"
-
     def _shutdown_runtime_stack(self):
         if self._warming is not None:  # a process started ahead is closed below, not left behind
             self._warming.join()
@@ -80,6 +77,7 @@ class WorkspaceProjectRuntimeMixin:
 
     def _close_project_runtime(self):
         active_project = self._runtime_state.active_project
+        self._close_reader()
         with self._hosting:  # a start of the engine's process opens the project first: see `_warm`
             flow, self._flow = self._flow, None
         if flow is not None:  # before the project goes: what its jobs delivered is written first
@@ -96,7 +94,7 @@ class WorkspaceProjectRuntimeMixin:
             if active_project is not None and active_project.project_db is not None:
                 active_project.project_db.disconnect()
         except Exception:
-            pass
+            self.app_logger.warning("The project's database did not close cleanly", exc_info=True)
         self.logging_manager.clear_project_logging()
         self.project_logger = None
         self._runtime_state = ProjectRuntimeState()
@@ -121,6 +119,7 @@ class WorkspaceProjectRuntimeMixin:
         cancel_running_tasks_on_switch: bool = True,
         touch_master: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         normalized_id = self._normalize_id(project_id)
         self._validate_project_access(normalized_id)
@@ -135,7 +134,7 @@ class WorkspaceProjectRuntimeMixin:
             sm=self.settings_manager,
             extra_dirs=self._merge_project_dirs(extra_dirs),
         )
-        self._activate_context(context, touch_master=touch_master)
+        self._activate_context(context, touch_master=touch_master, storage_mode=storage_mode)
         self.app_logger.info(
             "Project activated: id=%s name=%s",
             context.id,
@@ -154,6 +153,7 @@ class WorkspaceProjectRuntimeMixin:
         scope: str = "full",
         activate: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         folder = Path(folder).expanduser().resolve()
         normalized_scope = str(scope).strip()
@@ -176,7 +176,7 @@ class WorkspaceProjectRuntimeMixin:
 
         if self.active_context and self.active_context.id != context.id:
             self.close_project(cancel_running_tasks=True)
-        self._activate_context(context, touch_master=True)
+        self._activate_context(context, touch_master=True, storage_mode=storage_mode)
         self.app_logger.info(
             "Project created and activated: id=%s name=%s",
             context.id,
@@ -205,6 +205,7 @@ class WorkspaceProjectRuntimeMixin:
         cancel_running_tasks_on_switch: bool = True,
         activate: bool = True,
         extra_dirs: list[str] | None = None,
+        storage_mode: str | None = None,
     ) -> ProjectContext:
         folder_path = Path(folder).expanduser().resolve()
         existing_at_path = self.project_manager.find_project_global(folder=folder_path)
@@ -218,6 +219,7 @@ class WorkspaceProjectRuntimeMixin:
             if activate:
                 return self.open_project(
                     existing_at_path.id,
+                    storage_mode=storage_mode,
                     cancel_running_tasks_on_switch=cancel_running_tasks_on_switch,
                     touch_master=True,
                     extra_dirs=self._merge_project_dirs(extra_dirs),
@@ -267,16 +269,6 @@ class WorkspaceProjectRuntimeMixin:
 
     def get_project_logger(self, name: str = "core"):
         return self.logging_manager.get_project_logger(name)
-
-    def get_entity_loader_context(self) -> ProjectDataContext:
-        return self.advanced.entity_loader_context()
-
-    def get_project_data_context(self) -> ProjectDataContext:
-        return self.advanced.project_data_context()
-
-    def refresh_master_db(self):
-        self.master_db.reconnect()
-        self.app_logger.debug("Master DB reconnected")
 
     def close_project(self, cancel_running_tasks: bool = True):
         """Close the active project. Its jobs that have not ended are interrupted, not lost:
@@ -362,8 +354,8 @@ class WorkspaceProjectRuntimeMixin:
         self.project_manager.delete_projects(normalized_ids, delete_files=delete_files)
         self.app_logger.info("Projects deleted: count=%s delete_files=%s", len(normalized_ids), delete_files)
 
-    def _activate_context(self, context: ProjectContext, touch_master: bool):
-        project_db = ProjectStore()
+    def _activate_context(self, context: ProjectContext, touch_master: bool, storage_mode: str | None = None):
+        project_db = ProjectStore(storage_mode=storage_mode)
         project_db.connect(context.path)
         active_project = ActiveProjectRuntime(context=context, project_db=project_db, project_store=project_db)
         self._runtime_state = ProjectRuntimeState(active_project=active_project)
@@ -382,6 +374,7 @@ class WorkspaceProjectRuntimeMixin:
         )
         if touch_master:
             self.project_manager.touch_project(context.id)
+        self._start_reader()  # ahead of the first table
         if self._host != "process":
             return
         with self._hosting:  # one at a time with a start of the engine's process
@@ -403,7 +396,7 @@ class WorkspaceProjectRuntimeMixin:
         try:
             self.close_project(cancel_running_tasks=True)
         except Exception:
-            pass
+            self.app_logger.warning("The project did not close cleanly", exc_info=True)
         self._shutdown_runtime_stack()
         try:
             self.logging_manager.stop()

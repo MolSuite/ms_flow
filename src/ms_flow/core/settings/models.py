@@ -125,6 +125,9 @@ class ExecutorConfig(BaseModel):
     elements_per_job: int = _asked(0, "how many elements go in each job of the queue. 0 is all of them.", ge=0)
     max_jobs: int = _asked(0, "how many jobs it has in the queue at once. 0 is any number.", ge=0)
     poll_seconds: float = _asked(30, "how often the queue is asked.", gt=0)
+    bring_while_running: bool = _asked(True, "what a campaign's steps keep there is brought here every time the "
+                                             "queue is asked, as far as it is made. Off: it stays there until "
+                                             "brought by hand.", title="Bring results while it runs")
     shared_disk: Optional[bool] = _of(
         "queue", None, "whether the other side sees the disk of this machine. Unset: only on `local`.")
     # How the tasks of a job that names a `batch` grow (`loky`, `ray`); see `Engine.submit(autobatch=)`.
@@ -152,6 +155,14 @@ class GeneralConfig(BaseModel):
     prune_missing_projects: bool = Field(
         default=True,
         description="On startup, drop registry entries whose project folder no longer exists (e.g. tmp test projects).",
+    )
+
+    zstd_level: int = Field(
+        default=1, ge=1, le=22,
+        description="How hard zstd looks for repetitions when a project's data is written: a higher level "
+                    "spends more CPU for files that may be smaller. Reading costs the same, and one project "
+                    "can hold several levels. Read at the start, from the global settings: "
+                    "a value saved in a project is not used.",
     )
 
     # Chosen where the executors are started and stopped, not typed into a grid.
@@ -269,10 +280,6 @@ class Settings(BaseModel):
                 return path
 
         return molsuite_home() / "config.toml"
-
-    def ensure_dirs(self) -> None:
-        if self._config_path:
-            self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
     def save(self, path: Optional[Path] = None, local: bool = False) -> None:
         if path is None:

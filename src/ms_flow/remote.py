@@ -30,7 +30,9 @@ from pathlib import Path
 
 from ms_env import Host, HostError
 
+from ms_flow import locations
 from ms_flow.engine.executors import CANCELED, DONE, ERROR
+from ms_flow.core.data.companions import companions, whole
 from ms_flow.engine.files import Dir, File, swap
 from ms_flow.runner import part_number, read_part, stage
 
@@ -207,6 +209,9 @@ JOB_SH = "#!/bin/sh\n@setup@\nexec @python@ -m ms_flow.runner . @runner@\n"
 # The site's `#SBATCH` (`#$`) lines go first in `@setup@`. The Ray of each job takes a free port
 # (`MS_FLOW_RAY_PORT` to choose one), and `MS_FLOW_RAY_IP` is the address its nodes reach the first
 # one at (by default its first one). What the job ends stops its own Ray, never another job's.
+# Its nodes and the runner show it the job's own token, which Ray asks for since 2.61: in the
+# environment, so no `ps` lists it.
+# `ray start` keeps the limit of open files it is given, often 1024: too few for its sockets.
 TEMPLATES = {
     "none": JOB_SH,
     "slurm": "#!/bin/bash\n@setup@\nset -e\njob=$SLURM_JOB_ID cpus=${SLURM_CPUS_ON_NODE:-1} n=${SLURM_JOB_NUM_NODES:-1}\n"
@@ -218,10 +223,12 @@ TEMPLATES = {
              # First: a Ray that started halfway is stopped too. `ray stop` would stop every Ray of the node.
              "trap 'p=$(pgrep -d, -f \"/tmp/ray_$job/\"); [ -z \"$p\" ] || "
              "{ pkill -KILL -P \"$p\"; pkill -KILL -f \"/tmp/ray_$job/\"; }' EXIT\n"
+             'ulimit -Sn "$(ulimit -Hn)" || :\n'
+             'export RAY_AUTH_MODE=token RAY_AUTH_TOKEN="${RAY_AUTH_TOKEN:-$(od -An -tx1 -N32 /dev/urandom | tr -d " \\n")}"\n'
              'ray start --head --node-ip-address="$ip" --port="$port" --num-cpus="$cpus" --temp-dir="/tmp/ray_$job" \\\n'
              "    --include-dashboard=false >/dev/null\n"
              'srun --nodes=$((n - 1)) --ntasks=$((n - 1)) --exclude="$SLURMD_NODENAME" sh -c \\\n'
-             '    "ray start --address=$ip:$port --num-cpus=\\${SLURM_CPUS_ON_NODE:-1} --block" >/dev/null 2>&1 &\n'
+             '    "ulimit -Sn \\$(ulimit -Hn); ray start --address=$ip:$port --num-cpus=\\${SLURM_CPUS_ON_NODE:-1} --block" >/dev/null 2>&1 &\n'
              '@python@ -m ms_flow.runner . --ray "$ip:$port" --nodes "$n" @runner@\n',
     # ponytail: one node; a parallel environment over several is the site's own template.
     # A qdel sends SIGUSR2 to the whole job first (`-notify`): the runner ends on it, then the mark.
@@ -322,7 +329,7 @@ class RemoteExecutor:
                  elements_per_job: int | None = None, max_jobs: int | None = None, poll_s: float = 30,
                  part_seconds: float = 30, shared: bool | None = None, env: str = "", keep_after: float = 7,
                  poll_timeout: float = 120, asks: dict | None = None, grow: dict | None = None,
-                 grow_times: int = 2):
+                 grow_times: int = 2, bring: bool = True):
         self.remote, self.workdir, self.queue = Host(host), shlex.quote(workdir), SCHEDULERS[scheduler]
         if env:
             python = shlex.quote(f"{env}/bin/python")
@@ -334,7 +341,9 @@ class RemoteExecutor:
         self.script = self.script_for()
         self.capacity, self.batch = max_jobs or sys.maxsize, elements_per_job or sys.maxsize
         self.poll_s, self.part_seconds, self.shared = poll_s, part_seconds, host is None if shared is None else shared
+        self.project = None  # set by `Flow.submit`: its files go to its folder there (`locations.place`)
         self.keep_after, self.poll_timeout = keep_after, poll_timeout
+        self.bring = bring  # what a campaign keeps there comes here every round (`Campaign._keep_up`)
         self.grow, self.grow_times = dict(grow or {}), grow_times
         # While the other machine does not answer: since when and what was said, for whoever shows
         # the jobs; `retries` grows with each `reconnect`.
@@ -573,19 +582,28 @@ class RemoteExecutor:
         queued = _Queued(group, f"{group.stem}-{group.n}", [task.keys[index] for index in indexes])
         with tempfile.TemporaryDirectory() as tmp:
             cpu, gpu, mem_mb = task.cost
-            payloads, carried = [task.payloads[index] for index in indexes], {}
+            payloads, carried, placed = [task.payloads[index] for index in indexes], {}, set()
+            uid = locations.uid(self.project) if self.project is not None else None
 
             def carry(mark):
                 if isinstance(mark, Dir):
                     there = next((there for there, here in queued.dirs.items() if here == mark), f"out/{len(queued.dirs)}")
                     queued.dirs[there] = str(mark)
                     return Dir(there)
+                path = uid and locations.inside(self.project, mark)
+                if path:  # the project's files go to its folder there once, for every job (`locations.place`)
+                    placed.add(str(mark))
+                    return File(f"../projects/{uid}/{path}")
                 if mark not in carried:
                     carried[mark] = f"files/{len(carried)}/{os.path.basename(mark)}"
+                    for companion in companions(mark):  # beside it there (I14)
+                        carried[companion] = f"{carried[mark]}{companion[len(mark):]}"
                 return File(carried[mark])
 
             if not self.shared:
                 payloads = [swap(payload, carry) for payload in payloads]
+                if placed:
+                    locations.place(self.project, self, sorted(placed))
             stage(tmp, task.fn, payloads, batched=task.whole, part_seconds=self.part_seconds,
                   cpu=cpu, gpu=gpu, mem_mb=mem_mb)
             Path(tmp, "job.sh").write_text(self.script_for(self._asked.get(task.key)))
@@ -687,7 +705,7 @@ class RemoteExecutor:
             "ls $d/results 2>/dev/null | awk -v d=$d -v n=$n -F'[-.]' "
             "'/^part-/ && $2 + 0 > n {print d \"/results/\" $0}'; "
             "for f in $d/progress.json $d/errors.jsonl; do [ -f $f ] && echo $f; done; done >> $t; "
-            "tar cf - -T $t 2>/dev/null; rm -f $t $t.alive", timeout=self.poll_timeout))
+            "tar czf - -T $t 2>/dev/null; rm -f $t $t.alive", timeout=self.poll_timeout))
         in_queue = set(next(data for name, data in files.items() if name.endswith(".alive")).decode().split())
         for queued in jobs:
             self._read(queued, files, queued.id in in_queue)
@@ -738,7 +756,7 @@ class RemoteExecutor:
             if not text.startswith(root):
                 return text
             n, _, rest = text[len(root):].partition("/")
-            wanted.add(f"{queued.dir}/out/{n}/{rest}")
+            wanted.update(whole(f"{queued.dir}/out/{n}/{rest}"))  # a container comes with its index
             return os.path.join(queued.dirs[f"out/{n}"], rest)
 
         pairs = [(index, swap(result, here, str)) for index, result in pairs]
@@ -746,13 +764,18 @@ class RemoteExecutor:
             # What a result names and is not there is the task's to explain, not a reason to stop.
             packed = self.remote.run(f"cd {self.workdir} && tar cf - --ignore-failed-read -T - 2>/dev/null || :",
                                      "\n".join(sorted(wanted)).encode())
-            for name, data in _untar(packed).items():
+            files = _untar(packed)
+            # The data first, its index last, each whole or not there: an index never names bytes
+            # that have not arrived.
+            for name in sorted(files, key=lambda name: whole(name)[0] != name):
                 n, _, rest = name[len(queued.dir) + 5:].partition("/")
                 if ".." in rest.split("/"):
                     raise HostError(f"a file that would land outside its directory: {name}")
                 target = Path(queued.dirs[f"out/{n}"], rest)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
+                coming = target.with_name(target.name + ".tmp")
+                coming.write_bytes(files[name])
+                os.replace(coming, target)
         return pairs
 
     def _answer(self, queued: _Queued, index: int, status: str, result, error) -> None:

@@ -34,6 +34,13 @@ _LAZY = {
     "file_sink": "ms_flow.sinks",
     "graph_sink": "ms_flow.sinks",
     "table_sink": "ms_flow.sinks",
+    "RecordRange": "ms_flow.strata",
+    "RecordRanges": "ms_flow.strata",
+    "Table": "ms_flow.strata",
+    "configure_strata": "ms_flow.api",
+    "pack_entity_id": "ms_flow.strata",
+    "unpack_entity_id": "ms_flow.strata",
+    "is_entity_id": "ms_flow.strata",
 }
 
 
@@ -60,5 +67,12 @@ __all__ = [
     "job",
     "report",
     "table_sink",
+    "RecordRange",
+    "RecordRanges",
+    "Table",
+    "configure_strata",
+    "is_entity_id",
+    "pack_entity_id",
     "task",
+    "unpack_entity_id",
 ]

@@ -1,4 +1,4 @@
-from ms_flow.core.project.context import ProjectContext, ProjectDataContext
+from ms_flow.core.project.context import ProjectContext
 from ms_flow.core.project.manager import ProjectManager
 from ms_flow.core.project.resources import (
     ProjectResource,
@@ -10,7 +10,6 @@ from ms_flow.core.project.state import ActiveProjectRuntime, ProjectRuntimeState
 
 __all__ = [
     "ProjectContext",
-    "ProjectDataContext",
     "ProjectManager",
     "ProjectResource",
     "ProjectResourceContract",

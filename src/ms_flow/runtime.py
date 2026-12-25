@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 from uuid import UUID
 
 from ms_flow.core.project.catalog import AppProjectCatalog
@@ -23,8 +23,9 @@ class BaseRuntime:
         project_resources: Iterable[ProjectResourceSpec | dict | object] | None = None,
         app_settings=None,
         engine_host: str | None = None,
+        read_host: str | None = None,
     ):
-        """`engine_host`: see `Workspace`."""
+        """`engine_host`, `read_host`: see `Workspace`."""
         self.app_id = app_id
         self.workspace = Workspace(
             app_id=app_id,
@@ -32,6 +33,7 @@ class BaseRuntime:
             project_resources=project_resources,
             app_settings=app_settings,
             engine_host=engine_host,
+            read_host=read_host,
         )
         self.logger = self.workspace.get_app_logger(logger_name or app_id)
 
@@ -184,6 +186,7 @@ class AppRuntime(BaseRuntime):
         project_resources: Iterable[ProjectResourceSpec | dict | object] | None = None,
         app_settings=None,
         engine_host: str | None = None,
+        read_host: str | None = None,
     ):
         super().__init__(
             app_id=app_id,
@@ -191,6 +194,7 @@ class AppRuntime(BaseRuntime):
             project_resources=project_resources,
             app_settings=app_settings,
             engine_host=engine_host,
+            read_host=read_host,
         )
         self._project_catalog: AppProjectCatalog | None = None
 

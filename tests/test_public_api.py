@@ -22,16 +22,15 @@ def test_public_api_module_exports_recommended_runtime_surface():
         "ProjectResource",
         "ProjectResourceContract",
         "ProjectResourceSpec",
+        "Table",
         "Workspace",
+        "configure_strata",
         "file_sink",
         "graph_sink",
         "inline_items",
         "job",
-        "project_file",
-        "project_file_out",
         "project_query",
         "project_table",
-        "project_table_out",
         "report",
         "table_sink",
         "task",
@@ -53,7 +52,8 @@ def test_query_module_exports_query_surface():
     assert public_query.__all__ == [
         "QuerySpec",
         "Rows",
-        "db_input_for",
+        "filters_expr",
+        "db_arrow",
         "db_count",
         "db_pages",
         "db_rows",
@@ -62,10 +62,12 @@ def test_query_module_exports_query_surface():
 
 
 def test_top_level_package_is_a_minimal_entrypoint():
-    assert ms_flow.__all__ == [
+    assert set(ms_flow.__all__) == {
         "AppRuntime", "BaseRuntime", "MultipleResultsFound", "NoResultFound", "Selection", "Workspace",
         "chain", "cleanup", "file_sink", "graph_sink", "job", "report", "table_sink", "task",
-    ]
+        "RecordRange", "RecordRanges", "Table",
+        "configure_strata", "is_entity_id", "pack_entity_id", "unpack_entity_id",
+    }
     assert all(getattr(ms_flow, name) is not None for name in ms_flow.__all__)
     assert ms_flow.job is public_engine.job and ms_flow.report is public_engine.report
     for name in ("ProjectCatalogBackend", "QuerySpec", "db_rows", "inline_items", "project_table", "Engine"):

@@ -15,11 +15,15 @@ to be importable, as `resume` needs it anyway) and its params as they are; what 
 project, the engine's process reads there. A callable the other side calls back goes as a
 reference to it: `CALLBACKS` names those of the calls to the engine, and the arguments of a call
 back are all of that kind.
+
+`start_reader` is the same kind of child for `Workspace(read_host="process")`: it has the project's
+store and no engine, and only answers `Workspace.read`.
 """
 from __future__ import annotations
 
 import atexit
 import itertools
+import logging
 import multiprocessing
 import multiprocessing.util  # its exit hook first: `_close_live`, registered after it, runs before it
 import os
@@ -31,6 +35,8 @@ import time
 import traceback
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+
+log = logging.getLogger(__name__)
 
 #: Arguments of a call to the engine that stay in the application: the engine calls them back.
 CALLBACKS = frozenset({"on_terminal", "on_line"})
@@ -81,6 +87,18 @@ def callback(fn):
     token = next(_tokens)
     _kept[token] = fn
     return _Stub(_side, token)
+
+
+def _portable(error: BaseException) -> BaseException:
+    """`error` as the other side can read it: some pickle and do not unpickle (an `__init__` with
+    arguments of its own), and the reading thread there would find out."""
+    try:
+        pickle.loads(pickle.dumps(error))
+        return error
+    except Exception:  # noqa: BLE001 - whatever its own `__reduce__` or `__init__` raises
+        plain = RuntimeError(f"{type(error).__name__}: {error}")
+        plain.__notes__ = [str(note) for note in getattr(error, "__notes__", ())]
+        return plain
 
 
 class _Peer:
@@ -148,6 +166,9 @@ class _Peer:
                     slot[0].set()
         except (EOFError, OSError):
             pass
+        except Exception:  # noqa: BLE001 - whoever waits has to hear of it, whatever it was
+            if not self.closed:  # closed while it read: the connection has no handle any more
+                log.exception("the pipe with the engine's process cannot be read")
         self.gone = True
         for slot in list(self._waiting.values()):
             slot[1], slot[2] = False, EngineGone("the engine's process has ended")
@@ -161,7 +182,7 @@ class _Peer:
             reply = ("got", rid, True, value)
         except BaseException as error:  # noqa: BLE001 - it is raised on the other side
             error.add_note(f"in the {_side}'s process:\n{traceback.format_exc()}")
-            reply = ("got", rid, False, error)
+            reply = ("got", rid, False, _portable(error))
         try:
             self._send(reply)
         except (OSError, EOFError, ValueError):
@@ -217,7 +238,7 @@ class EngineProxy:
             return self.peer.call(target, args, kwargs)
         finally:
             if target[1] != "wait":  # it waits by design
-                slow(f"engine call {target[1]}", started)
+                slow(f"{'read' if target[0] == 'read' else 'engine'} call {target[1]}", started)
 
     def close(self, timeout: float = 60) -> None:
         self.peer.close()  # the child sees the pipe close, closes its project and engine, and exits
@@ -247,9 +268,20 @@ def _close_live() -> None:
 def start(init: dict, on_gone) -> EngineProxy:
     """Start the child process with the `Workspace` that `init` describes."""
     global _peer
+    proxy = _spawn(_child, init, "engine", on_gone)
+    _peer = proxy.peer
+    return proxy
+
+
+def start_reader(init: dict, on_gone) -> EngineProxy:
+    """Start the process of the reads: `init` has the `project` folder and the app's `setup`."""
+    return _spawn(_reader_child, init, "reader", on_gone)
+
+
+def _spawn(target, init: dict, name: str, on_gone) -> EngineProxy:
     context = multiprocessing.get_context("spawn")
     mine, theirs = context.Pipe()
-    process = context.Process(target=_child, args=(theirs, pickle.dumps(init)), name="msflow-engine-host")
+    process = context.Process(target=target, args=(theirs, pickle.dumps(init)), name=f"msflow-{name}-host")
     # not a daemon: its executors start processes of their own. Started from a thread that lasts
     # as long as the application: `PR_SET_PDEATHSIG` kills the child when the thread that started
     # it ends, not only its process.
@@ -257,11 +289,11 @@ def start(init: dict, on_gone) -> EngineProxy:
 
     started = time.perf_counter()
     _STARTER.submit(process.start).result()
-    slow("engine process start", started)
+    slow(f"{name} process start", started)
     theirs.close()
-    _peer = _Peer(mine, None, on_gone)
-    _peer.on_hang = process.kill
-    proxy = EngineProxy(process, _peer)
+    peer = _Peer(mine, None, on_gone)
+    peer.on_hang = process.kill
+    proxy = EngineProxy(process, peer)
     _live.add(proxy)
     return proxy
 
@@ -280,8 +312,10 @@ def _child(conn, init: bytes) -> None:
     _side = "engine"
     sys.setswitchinterval(0.001)  # what asks the engine is answered while the delivery writes
     init = pickle.loads(init)
+    from ms_flow import logger
     from ms_flow.main import Workspace
 
+    logger.PROCESS_TAG = "engine"  # its lines say so; the console stays the application's
     workspace = Workspace(**init["workspace"], engine_host="inline")
     workspace.host_env, workspace.jobs_setup = init["host_env"], init["jobs_setup"]
     ended = threading.Event()
@@ -300,3 +334,31 @@ def _child(conn, init: bytes) -> None:
         workspace.shutdown()
     finally:
         os._exit(0)  # threads of executors may still wait: nothing is left for them
+
+
+def _reader_child(conn, init: bytes) -> None:
+    global _side
+    _die_with_parent()
+    _side = "reader"
+    sys.setswitchinterval(0.001)  # a page is answered while a filter scans
+    init = pickle.loads(init)
+    from types import SimpleNamespace
+
+    from ms_flow.core.data.held import ram
+    from ms_flow.core.database import ProjectStore
+    from ms_flow.engine.tokens import physical_memory_mb
+
+    ram.share_of_machine(physical_memory_mb())
+    project_db = ProjectStore()
+    project_db.connect(init["project"])
+    if init["setup"] is not None:
+        init["setup"](project_db)
+    workspace, ended = SimpleNamespace(project_db=project_db), threading.Event()
+
+    def serve(_target, args, kwargs):
+        fn, *args = args
+        return fn(workspace, *args, **kwargs)
+
+    _Peer(conn, serve, ended.set)
+    ended.wait()
+    os._exit(0)  # it only reads: nothing to finish

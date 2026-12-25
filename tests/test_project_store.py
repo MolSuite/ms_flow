@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import JSON
@@ -8,24 +7,15 @@ from sqlmodel import Field, SQLModel
 
 from ms_flow.core.database import ProjectStore
 from ms_flow.core.database.project_records import ProjectCommitKey, ProjectGraphInsertRequest
-
-
-def test_database_layer_does_not_import_data_backends():
-    database_dir = Path(__file__).resolve().parents[1] / "src" / "ms_flow" / "core" / "database"
-    offenders = [
-        path.relative_to(database_dir)
-        for path in database_dir.rglob("*.py")
-        if "core.data.backends" in path.read_text(encoding="utf-8")
-    ]
-    assert offenders == []
+from ms_flow.query import QuerySpec, db_pages
 
 
 def test_project_store_is_public_api_not_backend_subclass():
     assert [base.__name__ for base in ProjectStore.__bases__] == ["object"]
 
 
-class _TestMolecule(SQLModel, table=True):
-    __tablename__ = "test_project_store_molecules"
+class _TestSpecimen(SQLModel, table=True):
+    __tablename__ = "test_project_store_specimens"
 
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str
@@ -55,31 +45,32 @@ def test_project_store_crud_and_filters(tmp_path):
     project_db.connect(project_dir)
     store = ProjectStore(project_db)
 
-    first = store.insert(_TestMolecule(name="mol-a", selected=True, score=1.5))
+    first = store.insert(_TestSpecimen(name="spc-a", selected=True, score=1.5))
     assert first.id is not None
 
-    store.insert_batch(
+    store.insert_rows(
+        _TestSpecimen,
         [
-            _TestMolecule(name="mol-b", selected=False, score=2.5),
-            _TestMolecule(name="mol-c", selected=False, score=3.5),
-        ]
+            {"name": "spc-b", "selected": False, "score": 2.5},
+            {"name": "spc-c", "selected": False, "score": 3.5},
+        ],
     )
 
-    all_rows = store.select(_TestMolecule, order=("id",))
-    assert [row.name for row in all_rows] == ["mol-a", "mol-b", "mol-c"]
-    assert store.count(_TestMolecule) == 3
+    all_rows = store.select(_TestSpecimen, order=("id",))
+    assert [row.name for row in all_rows] == ["spc-a", "spc-b", "spc-c"]
+    assert store.count(_TestSpecimen) == 3
 
-    selected_rows = store.select(_TestMolecule, filters={"selected": True})
+    selected_rows = store.select(_TestSpecimen, filters={"selected": True})
     assert len(selected_rows) == 1
-    assert selected_rows[0].name == "mol-a"
+    assert selected_rows[0].name == "spc-a"
 
-    first_high_score = store.first(_TestMolecule, filters={"score__gt": 2.0}, order=("score",))
+    first_high_score = store.first(_TestSpecimen, filters={"score__gt": 2.0}, order=("score",))
     assert first_high_score is not None
-    assert first_high_score.name == "mol-b"
+    assert first_high_score.name == "spc-b"
 
-    deleted = store.delete(_TestMolecule, filters={"selected": False})
+    deleted = store.delete(_TestSpecimen, filters={"selected": False})
     assert deleted == 2
-    assert store.count(_TestMolecule) == 1
+    assert store.count(_TestSpecimen) == 1
 
 
 def test_project_store_high_level_filters_rows_and_keyset(tmp_path):
@@ -88,71 +79,48 @@ def test_project_store_high_level_filters_rows_and_keyset(tmp_path):
     project_db.connect(project_dir)
     store = ProjectStore(project_db)
 
-    store.insert_batch(
+    store.insert_rows(
+        _TestSpecimen,
         [
-            _TestMolecule(name="mol-a", selected=True, score=1.0),
-            _TestMolecule(name="mol-b", selected=True, score=3.0),
-            _TestMolecule(name="mol-c", selected=False, score=2.0),
-            _TestMolecule(name="mol-d", selected=True, score=4.0),
-        ]
+            {"name": "spc-a", "selected": True, "score": 1.0},
+            {"name": "spc-b", "selected": True, "score": 3.0},
+            {"name": "spc-c", "selected": False, "score": 2.0},
+            {"name": "spc-d", "selected": True, "score": 4.0},
+        ],
     )
 
     top_selected = store.select_rows(
-        _TestMolecule,
+        _TestSpecimen,
         fields=("id", "name", "score"),
         filters={"selected": True, "score__gt": 1.5},
         order=("-score",),
         limit=2,
     )
-    assert [row["name"] for row in top_selected] == ["mol-d", "mol-b"]
+    assert [row["name"] for row in top_selected] == ["spc-d", "spc-b"]
     assert all("selected" not in row for row in top_selected)
 
     streamed = list(
         store.stream_rows(
-            _TestMolecule,
+            _TestSpecimen,
             fields=("id", "name"),
             filters={"selected": True},
             order=("id",),
             yield_per=2,
         )
     )
-    assert [row["name"] for row in streamed] == ["mol-a", "mol-b", "mol-d"]
+    assert [row["name"] for row in streamed] == ["spc-a", "spc-b", "spc-d"]
 
-    page1, cursor = store.page_after(
-        _TestMolecule,
-        cursor_field="id",
-        after=None,
-        limit=2,
-    )
-    assert len(page1) == 2
-    assert cursor is not None
+    spec = QuerySpec(table=_TestSpecimen.__tablename__, fields=("id", "name"))
+    keyset_rows = list(db_pages(store, spec, page_size=2))
+    assert [row["name"] for row in keyset_rows] == ["spc-a", "spc-b", "spc-c", "spc-d"]
 
-    page2, cursor2 = store.page_after(
-        _TestMolecule,
-        cursor_field="id",
-        after=cursor,
-        limit=10,
-    )
-    assert len(page2) >= 1
-    assert cursor2 is not None
-
-    keyset_rows = list(
-        store.stream_keyset(
-            _TestMolecule,
-            cursor_field="id",
-            batch_size=2,
-            fields=("id", "name"),
-        )
-    )
-    assert [row["name"] for row in keyset_rows] == ["mol-a", "mol-b", "mol-c", "mol-d"]
-
-    updated = store.update_rows(
-        _TestMolecule,
-        filters={"name__in": ["mol-a", "mol-c"]},
+    updated = store.update_where(
+        _TestSpecimen,
+        filters={"name__in": ["spc-a", "spc-c"]},
         values={"selected": False},
     )
     assert updated == 2
-    assert store.count(_TestMolecule, filters={"selected": True}) == 2
+    assert store.count(_TestSpecimen, filters={"selected": True}) == 2
 
 
 def test_project_store_ops_caches_graph_model_resolution(tmp_path, monkeypatch):
@@ -344,7 +312,7 @@ def test_insert_graph_leaf_serializes_json_columns(tmp_path):
                 "parents": [{"$ref": "p1", "name": "parent-1"}],
                 "children": [
                     {"$ref": "c1", "parent_ref": "p1", "name": "with-dict",
-                     "extra": {"component_class": "ligand", "selector": "JXM:A:1"}},
+                     "extra": {"component_class": "guest", "selector": "JXM:A:1"}},
                     {"$ref": "c2", "parent_ref": "p1", "name": "with-none", "extra": None},
                 ],
             },
@@ -362,7 +330,7 @@ def test_insert_graph_leaf_serializes_json_columns(tmp_path):
     # dict was serialized to JSON text (not bound raw); None -> JSON 'null', exactly
     # what Core's JSON bind processor does (so the leaf path matches the RETURNING
     # path and reads back as None via the ORM json result processor).
-    assert by_name["with-dict"] == '{"component_class": "ligand", "selector": "JXM:A:1"}'
+    assert by_name["with-dict"] == '{"component_class": "guest", "selector": "JXM:A:1"}'
     assert by_name["with-none"] == "null"
 
 
@@ -442,11 +410,11 @@ def test_project_store_ops_caches_graph_table_reflection(tmp_path, monkeypatch):
 def test_deferred_indexes_drop_for_a_big_insert_and_come_back(tmp_path):
     store = ProjectStore()
     store.connect(tmp_path / "project")
-    table = _TestMolecule.__tablename__
+    table = _TestSpecimen.__tablename__
     indexes = {"ix_t_name": "(name)", "ix_t_selected": "(id) WHERE selected=1"}
     store.ensure_indexes(table, indexes)
     assert store.indexes_ready(table, indexes)
-    store.insert_batch([_TestMolecule(name=f"m{i}") for i in range(10)])
+    store.insert_rows(_TestSpecimen, [{"name": f"m{i}", "selected": False, "score": 0.0} for i in range(10)])
 
     assert not store.defer_indexes(table, indexes, incoming=9)  # small insert into a bigger table
     assert store.indexes_ready(table, indexes)
@@ -456,3 +424,54 @@ def test_deferred_indexes_drop_for_a_big_insert_and_come_back(tmp_path):
     store.ensure_indexes(table, {"ix_t_name": "(name)"}, retired=("ix_t_selected",))
     assert store.indexes_ready(table, ["ix_t_name"]) and not store.indexes_ready(table, ["ix_t_selected"])
     store.dispose()
+
+
+def test_change_stamp_moves_with_every_commit_of_anyone(tmp_path):
+    store, other = (ProjectStore.open_at(tmp_path, tables=[_TestSpecimen]) for _ in range(2))
+
+    def write(to):
+        with to.get_session() as session:
+            session.add(_TestSpecimen(name="a"))
+            session.commit()
+
+    seen = [store.change_stamp()]
+    assert store.change_stamp() == seen[0]  # a read changes nothing
+    for writer in (store, other):
+        write(writer)
+        assert store.change_stamp() not in seen
+        seen.append(store.change_stamp())
+    with store.publish():
+        assert store.change_stamp() is None
+    store.reconnect()
+    assert store.change_stamp() not in seen  # a new connection counts from the start
+    store.dispose()
+    other.dispose()
+
+
+def test_open_readonly_reads_a_project_on_a_read_only_mount(tmp_path):
+    """An HPC share mounted read-only: SQLite cannot create a WAL project's -shm file there."""
+    import os
+    import stat
+
+    import pytest
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes through read-only permissions")
+    store = ProjectStore.open_at(tmp_path / "shared" / "project.db")
+    with store.publish(), store.engine.connect() as conn:
+        conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES ('note', 'kept')")
+    store.dispose()
+    folder = tmp_path / "shared"
+    assert not list(folder.glob("*-wal"))  # checkpointed on close
+    paths = [folder, *folder.iterdir()]
+    for path in paths:
+        path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    try:
+        reader = ProjectStore.open_readonly(folder / "project.db")
+        try:
+            assert reader.project_metadata("note") == "kept"
+        finally:
+            reader.dispose()
+    finally:
+        for path in paths:
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)

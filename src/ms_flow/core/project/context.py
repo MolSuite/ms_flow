@@ -20,26 +20,3 @@ class ProjectContext(BaseModel):
         default_factory=datetime.now,
         validation_alias=AliasChoices("updated_at", "update_at"),
     )
-
-
-class ProjectDataContext(BaseModel):
-    """
-    Minimal context for loaders/queries of the active project.
-
-    It avoids coupling the core to app facades or runtime internals.
-    """
-
-    workspace: object
-    active_context: object | None = None
-    project_store_handle: object | None = None
-    project_resources: dict[str, object] = Field(default_factory=dict)
-
-    @property
-    def project_db(self) -> object | None:
-        # Delegated (not frozen at construction) so the context always
-        # reflects the currently active project.
-        return getattr(self.workspace, "project_db", None)
-
-    @property
-    def project_store(self) -> object | None:
-        return getattr(self.workspace, "project_store", None)
