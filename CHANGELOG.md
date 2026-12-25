@@ -4,7 +4,7 @@ Versions are git tags. While the version is 0.x, a minor one may change the API:
 change is under **Removed** and **Changed**. Before 0.14, see the
 [releases](https://github.com/MolSuite/ms_flow/releases).
 
-## Unreleased
+## 0.14.0 (2026-12-25)
 
 ### Added
 
