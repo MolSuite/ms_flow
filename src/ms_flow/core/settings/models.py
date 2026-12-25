@@ -161,7 +161,8 @@ class GeneralConfig(BaseModel):
         default=1, ge=1, le=22,
         description="How hard zstd looks for repetitions when a project's data is written: a higher level "
                     "spends more CPU for files that may be smaller. Reading costs the same, and one project "
-                    "can hold several levels. Used from the next start.",
+                    "can hold several levels. Read at the start, from the global settings: "
+                    "a value saved in a project is not used.",
     )
 
     # Chosen where the executors are started and stopped, not typed into a grid.
