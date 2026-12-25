@@ -1,0 +1,977 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="In-process job, executor and data-flow orchestrator for scientific applications.">
+      
+      
+        <meta name="author" content="MolSuite authors">
+      
+      
+        <link rel="canonical" href="https://molsuite.github.io/ms_flow/latest/strata/">
+      
+      
+      
+      
+        <link rel="prev" href="../guide/">
+      
+      
+        <link rel="next" href="../payloads/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>Tables and storage - ms_flow</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="./.." title="ms_flow" class="md-header__button md-logo" aria-label="ms_flow" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            ms_flow
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Tables and storage
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/MolSuite/ms_flow" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    MolSuite/ms_flow
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="./.." title="ms_flow" class="md-nav__button md-logo" aria-label="ms_flow" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    ms_flow
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/MolSuite/ms_flow" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    MolSuite/ms_flow
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="./.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../guide/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Tables and storage
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Tables and storage
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#storage-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Storage modes
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#a-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A table
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sets-of-ids" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sets of ids
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#several-writes-at-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Several writes at once
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#relations-between-tables" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Relations between tables
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#upkeep" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Upkeep
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#compression" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Compression
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-kept-in-ram" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What is kept in RAM
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#libraries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Libraries
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../payloads/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Payloads
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api_reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  API reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#storage-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Storage modes
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#a-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A table
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sets-of-ids" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sets of ids
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#several-writes-at-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Several writes at once
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#relations-between-tables" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Relations between tables
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#upkeep" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Upkeep
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#compression" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Compression
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-kept-in-ram" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What is kept in RAM
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#libraries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Libraries
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="tables-and-storage">Tables and storage<a class="headerlink" href="#tables-and-storage" title="Permanent link">&para;</a></h1>
+<p>A project keeps its catalog in SQLite (<code>project.db</code>) and, when it is opened with
+<code>storage_mode="strata"</code>, its data in <strong>Strata</strong>: containers of Arrow IPC files next to it. A write
+appends to a container and becomes visible when <code>project.db</code> commits, so a crash leaves either all
+of it or none.</p>
+<p>It needs <code>pip install "ms_flow[parquet]"</code> (pyarrow and numpy).</p>
+<h2 id="storage-modes">Storage modes<a class="headerlink" href="#storage-modes" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Where a table's columns are</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sqlite</code></td>
+<td>In a table of <code>project.db</code></td>
+</tr>
+<tr>
+<td><code>sqlite+volumes</code></td>
+<td>In a table of <code>project.db</code>; its binary columns in the <a href="../payloads/">volumes</a></td>
+</tr>
+<tr>
+<td><code>strata</code></td>
+<td>In Arrow containers under the project; <code>project.db</code> keeps only which files there are</td>
+</tr>
+</tbody>
+</table>
+<p>A project remembers the mode it was made with. <code>Workspace.create_or_open_project(...,
+storage_mode="strata")</code> makes one, and <code>ProjectStore.open_at</code> opens one by its path, with no app
+around it:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">pyarrow</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pa</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.api</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProjectStore</span>
+
+<span class="n">db</span> <span class="o">=</span> <span class="n">ProjectStore</span><span class="o">.</span><span class="n">open_at</span><span class="p">(</span><span class="s2">"demo_project/project.db"</span><span class="p">,</span> <span class="n">storage_mode</span><span class="o">=</span><span class="s2">"strata"</span><span class="p">)</span>
+</code></pre></div>
+<h2 id="a-table">A table<a class="headerlink" href="#a-table" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.strata</span><span class="w"> </span><span class="kn">import</span> <span class="n">Table</span>
+
+<span class="n">people</span> <span class="o">=</span> <span class="n">Table</span><span class="o">.</span><span class="n">declare</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"people"</span><span class="p">,</span> <span class="p">{</span>
+    <span class="s2">"identity"</span><span class="p">:</span> <span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">([(</span><span class="s2">"name"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">string</span><span class="p">()),</span> <span class="p">(</span><span class="s2">"team"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">string</span><span class="p">())]),</span>
+    <span class="s2">"score"</span><span class="p">:</span> <span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">([(</span><span class="s2">"points"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">float64</span><span class="p">())]),</span>
+<span class="p">},</span> <span class="n">key</span><span class="o">=</span><span class="p">(</span><span class="s2">"name"</span><span class="p">,),</span> <span class="n">indexes</span><span class="o">=</span><span class="p">{</span><span class="s2">"team"</span><span class="p">:</span> <span class="s2">"value"</span><span class="p">,</span> <span class="s2">"points"</span><span class="p">:</span> <span class="s2">"sorted"</span><span class="p">})</span>
+</code></pre></div>
+<ul>
+<li>The columns are declared in <strong>groups</strong>: those that are written together. Writing <code>points</code> does
+  not touch <code>name</code>.</li>
+<li>Every row has an integer <code>id</code>. With a <code>key</code>, <code>upsert</code> finds the row its values name; without
+  one, a row with no <code>id</code> is new.</li>
+<li><code>indexes</code> answer filters on a column (<code>"value"</code>: equality; <code>"sorted"</code>: ranges too).</li>
+<li><code>mode=</code> declares it on one of the three modes: <code>upsert</code>, <code>delete</code>, <code>read</code>, <code>scan</code>, <code>top</code>, <code>ids</code> and
+  <code>count</code> are the same on all. What follows about <code>buffered</code>, relations and upkeep is for Strata.</li>
+</ul>
+<div class="highlight"><pre><span></span><code><span class="n">people</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"name"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"ana"</span><span class="p">,</span> <span class="s2">"ben"</span><span class="p">,</span> <span class="s2">"eva"</span><span class="p">],</span> <span class="s2">"team"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"red"</span><span class="p">,</span> <span class="s2">"blue"</span><span class="p">,</span> <span class="s2">"red"</span><span class="p">]}))</span>
+<span class="n">people</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"name"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"ana"</span><span class="p">,</span> <span class="s2">"eva"</span><span class="p">],</span> <span class="s2">"points"</span><span class="p">:</span> <span class="p">[</span><span class="mf">7.5</span><span class="p">,</span> <span class="mf">9.0</span><span class="p">]}))</span>  <span class="c1"># the same rows</span>
+</code></pre></div>
+<p>Reads take columns, a filter and a set of ids. A filter is an expression over columns
+(<code>ms_flow.table</code>), with SQL's rules for nulls:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.table</span><span class="w"> </span><span class="kn">import</span> <span class="n">col</span>
+
+<span class="n">people</span><span class="o">.</span><span class="n">read</span><span class="p">([</span><span class="s2">"name"</span><span class="p">,</span> <span class="s2">"points"</span><span class="p">],</span> <span class="n">where</span><span class="o">=</span><span class="n">col</span><span class="p">(</span><span class="s2">"team"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"red"</span><span class="p">)</span>  <span class="c1"># a table</span>
+<span class="n">people</span><span class="o">.</span><span class="n">top</span><span class="p">([(</span><span class="s2">"points"</span><span class="p">,</span> <span class="s2">"descending"</span><span class="p">)],</span> <span class="mi">1</span><span class="p">,</span> <span class="p">[</span><span class="s2">"name"</span><span class="p">])</span>          <span class="c1"># the first rows by an order</span>
+<span class="n">red</span> <span class="o">=</span> <span class="n">people</span><span class="o">.</span><span class="n">ids</span><span class="p">(</span><span class="n">col</span><span class="p">(</span><span class="s2">"team"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"red"</span><span class="p">)</span>                       <span class="c1"># an IdSet</span>
+<span class="n">people</span><span class="o">.</span><span class="n">count</span><span class="p">(</span><span class="n">col</span><span class="p">(</span><span class="s2">"points"</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">8</span><span class="p">,</span> <span class="n">ids</span><span class="o">=</span><span class="n">red</span><span class="p">)</span>                     <span class="c1"># 1</span>
+
+<span class="k">for</span> <span class="n">batch</span> <span class="ow">in</span> <span class="n">people</span><span class="o">.</span><span class="n">scan</span><span class="p">([</span><span class="s2">"points"</span><span class="p">]):</span>                        <span class="c1"># any size: batch by batch</span>
+    <span class="n">batch</span><span class="o">.</span><span class="n">num_rows</span>
+</code></pre></div>
+<p><code>read</code> is for what fits in memory; <code>scan</code> never holds more than a piece of the table. <code>delete</code>
+takes ids or a filter.</p>
+<p>Many small writes cost less inside <code>buffered</code>, which commits them together at its end:</p>
+<div class="highlight"><pre><span></span><code><span class="k">with</span> <span class="n">people</span><span class="o">.</span><span class="n">buffered</span><span class="p">():</span>
+    <span class="n">people</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"name"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"ian"</span><span class="p">],</span> <span class="s2">"team"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"blue"</span><span class="p">]}))</span>
+</code></pre></div>
+<p>Four more kinds of table serve particular needs: <code>Table.grouped</code> (writes by group, without a key),
+<code>Table.versioned</code> (immutable shards, one version active at a time), <code>Table.snapshots</code> (named
+versions of a whole table) and <code>Table.file</code> (one Arrow part, such as a worker leaves).</p>
+<h2 id="sets-of-ids">Sets of ids<a class="headerlink" href="#sets-of-ids" title="Permanent link">&para;</a></h2>
+<p>An <code>IdSet</code> is a set of ids kept as bits: a million in a row take 125 kB, and <code>&amp;</code>, <code>|</code> and <code>-</code> work
+on whole sets. Reads take one in <code>ids=</code>, and it goes to a job as it is.</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.strata</span><span class="w"> </span><span class="kn">import</span> <span class="n">IdSet</span><span class="p">,</span> <span class="n">list_entity_sets</span><span class="p">,</span> <span class="n">read_entity_set_bits</span><span class="p">,</span> <span class="n">write_entity_set</span>
+
+<span class="n">chosen</span> <span class="o">=</span> <span class="n">red</span> <span class="o">-</span> <span class="n">IdSet</span><span class="o">.</span><span class="n">from_ids</span><span class="p">([</span><span class="mi">3</span><span class="p">])</span>
+<span class="n">write_entity_set</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"finalists"</span><span class="p">,</span> <span class="n">chosen</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="s2">"picked by hand"</span><span class="p">)</span>   <span class="c1"># kept in the project by name</span>
+<span class="n">read_entity_set_bits</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"finalists"</span><span class="p">)</span><span class="o">.</span><span class="n">count</span><span class="p">()</span>
+<span class="n">list_entity_sets</span><span class="p">(</span><span class="n">db</span><span class="p">)</span>                                                 <span class="c1"># {"finalists": ...}</span>
+</code></pre></div>
+<p><code>exclude</code> and <code>restore</code> leave rows of an imported dataset out, and bring them back, without
+writing its files again.</p>
+<h2 id="several-writes-at-once">Several writes at once<a class="headerlink" href="#several-writes-at-once" title="Permanent link">&para;</a></h2>
+<p><code>publish</code> commits everything inside it together, or nothing:</p>
+<div class="highlight"><pre><span></span><code><span class="k">with</span> <span class="n">db</span><span class="o">.</span><span class="n">publish</span><span class="p">():</span>
+    <span class="n">people</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"name"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"zoe"</span><span class="p">],</span> <span class="s2">"team"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"red"</span><span class="p">]}))</span>
+    <span class="n">people</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">col</span><span class="p">(</span><span class="s2">"name"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"ian"</span><span class="p">)</span>
+</code></pre></div>
+<h2 id="relations-between-tables">Relations between tables<a class="headerlink" href="#relations-between-tables" title="Permanent link">&para;</a></h2>
+<p><code>declare_relations</code> says what the deletion of a row does to others: delete them (<code>CASCADE</code>), empty
+their column (<code>SET_NULL</code>) or refuse (<code>RESTRICT</code>).</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.strata</span><span class="w"> </span><span class="kn">import</span> <span class="n">CASCADE</span><span class="p">,</span> <span class="n">Relation</span><span class="p">,</span> <span class="n">cascade_delete</span><span class="p">,</span> <span class="n">declare_relations</span><span class="p">,</span> <span class="n">orphans</span>
+
+<span class="n">notes</span> <span class="o">=</span> <span class="n">Table</span><span class="o">.</span><span class="n">declare</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"notes"</span><span class="p">,</span> <span class="p">{</span><span class="s2">"rows"</span><span class="p">:</span> <span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">([(</span><span class="s2">"person_id"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">int64</span><span class="p">()),</span> <span class="p">(</span><span class="s2">"text"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">string</span><span class="p">())])})</span>
+<span class="n">ana</span> <span class="o">=</span> <span class="n">people</span><span class="o">.</span><span class="n">read</span><span class="p">([</span><span class="s2">"name"</span><span class="p">],</span> <span class="n">where</span><span class="o">=</span><span class="n">col</span><span class="p">(</span><span class="s2">"name"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"ana"</span><span class="p">)</span>
+<span class="n">notes</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"person_id"</span><span class="p">:</span> <span class="n">ana</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="s2">"text"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"starts on Monday"</span><span class="p">]}))</span>
+<span class="n">declare_relations</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="p">[</span><span class="n">Relation</span><span class="p">(</span><span class="s2">"notes"</span><span class="p">,</span> <span class="s2">"person_id"</span><span class="p">,</span> <span class="s2">"people"</span><span class="p">,</span> <span class="s2">"id"</span><span class="p">,</span> <span class="n">CASCADE</span><span class="p">)])</span>
+
+<span class="k">with</span> <span class="n">db</span><span class="o">.</span><span class="n">publish</span><span class="p">():</span>
+    <span class="n">cascade_delete</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"people"</span><span class="p">,</span> <span class="n">ana</span><span class="p">)</span>      <span class="c1"># the note goes</span>
+    <span class="n">people</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">ana</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]</span><span class="o">.</span><span class="n">to_pylist</span><span class="p">())</span>   <span class="c1"># the row itself is yours to delete</span>
+<span class="n">orphans</span><span class="p">(</span><span class="n">db</span><span class="p">)</span>                                <span class="c1"># {}: nothing points at a row that is not there</span>
+</code></pre></div>
+<h2 id="upkeep">Upkeep<a class="headerlink" href="#upkeep" title="Permanent link">&para;</a></h2>
+<p>Many small writes leave the rows of an id range in several places, and deleted rows keep their
+room. <code>tidy</code> rewrites a table that needs it, and does nothing otherwise: call it when no job runs.</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.strata</span><span class="w"> </span><span class="kn">import</span> <span class="n">container_usage</span><span class="p">,</span> <span class="n">tidy_tables</span>
+
+<span class="n">tidy_tables</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="p">[</span><span class="s2">"people"</span><span class="p">,</span> <span class="s2">"notes"</span><span class="p">])</span>
+<span class="n">files</span><span class="p">,</span> <span class="n">size</span> <span class="o">=</span> <span class="n">container_usage</span><span class="p">(</span><span class="n">db</span><span class="p">)</span>
+</code></pre></div>
+<p>A repack may move rows inside the files, and never changes an <code>id</code>.</p>
+<p>A job that writes little by little spreads each range of ids over many small shards, and every read
+opens them all. Declare the table with <code>join_after=32</code> (<code>Table</code>, <code>Table.declare</code>, <code>Table.grouped</code>) and
+a range spread over more shards than that is joined into one while the job writes. Ranges of more than
+16 MB are left alone, so it is for light columns, not for files or images. The next <code>tidy</code> frees the space.</p>
+<p>For heavy columns, or a job that writes little by little for hours, keep its writes apart with a
+segment, a name of the job's own:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.strata</span><span class="w"> </span><span class="kn">import</span> <span class="n">Table</span>
+
+<span class="n">files</span> <span class="o">=</span> <span class="n">Table</span><span class="o">.</span><span class="n">grouped</span><span class="p">(</span><span class="n">db</span><span class="p">,</span> <span class="s2">"files"</span><span class="p">,</span> <span class="p">{</span><span class="s2">"data"</span><span class="p">:</span> <span class="p">[</span><span class="n">pa</span><span class="o">.</span><span class="n">field</span><span class="p">(</span><span class="s2">"body"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">binary</span><span class="p">())]},</span> <span class="n">span</span><span class="o">=</span><span class="mi">1024</span><span class="p">)</span>
+<span class="n">rows</span><span class="p">,</span> <span class="n">job</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"id"</span><span class="p">:</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">],</span> <span class="s2">"body"</span><span class="p">:</span> <span class="p">[</span><span class="sa">b</span><span class="s2">"one"</span><span class="p">,</span> <span class="sa">b</span><span class="s2">"two"</span><span class="p">]},</span> <span class="s2">"job-1"</span>
+<span class="n">files</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="s2">"data"</span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">segment</span><span class="o">=</span><span class="n">job</span><span class="p">)</span>   <span class="c1"># small shards go to a file of the job, whole ones do not</span>
+<span class="n">files</span><span class="o">.</span><span class="n">fold_segments</span><span class="p">(</span><span class="s2">"data"</span><span class="p">)</span>              <span class="c1"># while it runs: the ranges that are whole move to the container</span>
+<span class="n">files</span><span class="o">.</span><span class="n">seal_segment</span><span class="p">(</span><span class="s2">"data"</span><span class="p">,</span> <span class="n">job</span><span class="p">)</span>          <span class="c1"># when it ends, however it ends ...</span>
+<span class="n">files</span><span class="o">.</span><span class="n">compact_segments</span><span class="p">(</span><span class="s2">"data"</span><span class="p">)</span>           <span class="c1"># ... what is left moves too, whole or not</span>
+</code></pre></div>
+<p>Reads see a write at once, wherever it is, and each row is copied once. The app calls two
+functions of <code>ms_flow.strata</code> when it opens a project, before any job: <code>seal_open_segments(db)</code>, so that
+the next <code>tidy</code> moves what a job left if its process died, and <code>release_retained_segments(db)</code>, which
+deletes the files that jobs emptied. The second one may also run a while after the last job ends, once
+no read that started before can still hold their paths.</p>
+<p>A worker can also send its rows encoded, so that the process that stores them neither builds nor
+compresses anything: it checks the schema and the ids and appends the bytes.</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.table</span><span class="w"> </span><span class="kn">import</span> <span class="n">encode_table</span>  <span class="c1"># loads no SQL: a worker starts fast</span>
+
+<span class="n">made</span> <span class="o">=</span> <span class="n">encode_table</span><span class="p">(</span><span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"id"</span><span class="p">:</span> <span class="p">[</span><span class="mi">3</span><span class="p">,</span> <span class="mi">4</span><span class="p">],</span> <span class="s2">"body"</span><span class="p">:</span> <span class="n">pa</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="sa">b</span><span class="s2">"three"</span><span class="p">,</span> <span class="sa">b</span><span class="s2">"four"</span><span class="p">],</span> <span class="n">pa</span><span class="o">.</span><span class="n">binary</span><span class="p">())}),</span>
+                    <span class="n">group</span><span class="o">=</span><span class="s2">"data"</span><span class="p">,</span> <span class="n">span</span><span class="o">=</span><span class="mi">1024</span><span class="p">)</span>  <span class="c1"># in the worker; it travels as a task's result</span>
+<span class="n">files</span><span class="o">.</span><span class="n">write_encoded</span><span class="p">([</span><span class="n">made</span><span class="p">])</span>  <span class="c1"># where the results are stored; `segment=` as in `write`</span>
+<span class="n">db</span><span class="o">.</span><span class="n">disconnect</span><span class="p">()</span>
+</code></pre></div>
+<p>It pays most when a task returns the whole range of <code>span</code> ids: that shard is stored as it came.</p>
+<h2 id="compression">Compression<a class="headerlink" href="#compression" title="Permanent link">&para;</a></h2>
+<p>Everything a project writes is compressed with zstd, level 1. <code>general.zstd_level</code> in the settings, or
+<code>MSFLOW_ZSTD_LEVEL</code>, sets another (1 to 22): more CPU to write, the same to read, and files that may be
+smaller, depending on the data. What is already written stays as it is. A Ray or queue host takes the
+variable from its own environment.</p>
+<h2 id="what-is-kept-in-ram">What is kept in RAM<a class="headerlink" href="#what-is-kept-in-ram" title="Permanent link">&para;</a></h2>
+<p>A process keeps the columns it read, the order indexes of the views and the columns of <code>HeldColumns</code>,
+the least recently used dropped first. All of it is under one limit: a tenth of the machine's memory
+where a <code>Workspace</code> runs (512 MB at least), 512 MB in a worker. <code>MSFLOW_CACHE_MB</code> sets it by hand.</p>
+<p><code>ms_flow.table_reads.HeldColumns</code> filters columns of any source with an integer <code>id</code>. The app says how
+to read them (<code>load</code>) and which ids changed since a version (<code>changed</code>); the first filter over a column
+reads it whole, the next ones only what changed.</p>
+<p>It pays when reading the columns is dear: many shards, or values merged from several places. Over a
+light table that gets small writes all over its ids, finding and reading what changed costs more than
+reading two plain columns again: use the table's own <code>read</code> there.</p>
+<h2 id="libraries">Libraries<a class="headerlink" href="#libraries" title="Permanent link">&para;</a></h2>
+<p>A library is a project that others read from, kept in one place of the machine
+(<code>$MOLSUITE_LIBRARY_HOME</code>, or its setting). <code>ms_flow.library</code> makes, lists, opens and edits them.</p>
+<ul>
+<li><code>open_library(path)</code> opens one read-only: any number of projects may read it at once.</li>
+<li><code>edit_library(path)</code> is a context manager for one editor at a time; each edit counts a revision
+  and leaves a line in <code>library_log</code>.</li>
+<li><code>record_use(project, path)</code> notes the revision a project took data from, and
+  <code>library_changes(project)</code> gives the libraries that changed since.</li>
+</ul>
+<p>What a library holds is up to the app that made it.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../guide/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Guide">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Guide
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../payloads/" class="md-footer__link md-footer__link--next" aria-label="Next: Payloads">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Payloads
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2026 MolSuite authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["content.code.copy","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+    
+  </body>
+</html>

@@ -22,14 +22,14 @@
         <link rel="prev" href="./..">
       
       
-        <link rel="next" href="../payloads/">
+        <link rel="next" href="../strata/">
       
       
         
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="zensical-0.1.4">
+      <meta name="generator" content="zensical-0.1.8">
     
     
       
@@ -40,7 +40,7 @@
       
         
       
-      <link rel="stylesheet" href="../assets/stylesheets/modern/main.5cb9f1ba.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.537d608f.min.css">
       
         
           
@@ -65,7 +65,7 @@
       
     
     
-    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
     
       
 
@@ -363,6 +363,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Where the results go">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#several-tasks-on-each-element" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Several tasks on each element
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -430,6 +447,32 @@
   
 </nav>
       
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../strata/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Tables and storage
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -557,6 +600,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Where the results go">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#several-tasks-on-each-element" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Several tasks on each element
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -655,9 +715,9 @@ result; it takes <code>params</code> too when it names it.</p>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow</span><span class="w"> </span><span class="kn">import</span> <span class="n">task</span>
 
 
-<span class="nd">@task</span><span class="p">(</span><span class="n">cpu</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">retries</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">label</span><span class="o">=</span><span class="s2">"mol-</span><span class="si">{id}</span><span class="s2">"</span><span class="p">)</span>
-<span class="k">def</span><span class="w"> </span><span class="nf">weigh</span><span class="p">(</span><span class="n">molecule</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">params</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
-    <span class="k">return</span> <span class="p">{</span><span class="s2">"molecule_id"</span><span class="p">:</span> <span class="n">molecule</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="s2">"atoms"</span><span class="p">:</span> <span class="nb">len</span><span class="p">(</span><span class="n">molecule</span><span class="p">[</span><span class="s2">"smiles"</span><span class="p">])</span> <span class="o">*</span> <span class="n">params</span><span class="p">[</span><span class="s2">"scale"</span><span class="p">]}</span>
+<span class="nd">@task</span><span class="p">(</span><span class="n">cpu</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">retries</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">label</span><span class="o">=</span><span class="s2">"spc-</span><span class="si">{id}</span><span class="s2">"</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">weigh</span><span class="p">(</span><span class="n">specimen</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">params</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+    <span class="k">return</span> <span class="p">{</span><span class="s2">"specimen_id"</span><span class="p">:</span> <span class="n">specimen</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="s2">"mass"</span><span class="p">:</span> <span class="nb">len</span><span class="p">(</span><span class="n">specimen</span><span class="p">[</span><span class="s2">"slug"</span><span class="p">])</span> <span class="o">*</span> <span class="n">params</span><span class="p">[</span><span class="s2">"scale"</span><span class="p">]}</span>
 </code></pre></div>
 <table>
 <thead>
@@ -699,9 +759,9 @@ elements, and names the task that takes them and where the results go.</p>
 <span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.query</span><span class="w"> </span><span class="kn">import</span> <span class="n">QuerySpec</span><span class="p">,</span> <span class="n">Rows</span>
 
 
-<span class="nd">@job</span><span class="p">(</span><span class="n">task</span><span class="o">=</span><span class="n">weigh</span><span class="p">,</span> <span class="n">output</span><span class="o">=</span><span class="n">table_sink</span><span class="p">(</span><span class="s2">"weights"</span><span class="p">,</span> <span class="n">columns</span><span class="o">=</span><span class="p">(</span><span class="s2">"molecule_id"</span><span class="p">,</span> <span class="s2">"atoms"</span><span class="p">)))</span>
+<span class="nd">@job</span><span class="p">(</span><span class="n">task</span><span class="o">=</span><span class="n">weigh</span><span class="p">,</span> <span class="n">output</span><span class="o">=</span><span class="n">table_sink</span><span class="p">(</span><span class="s2">"weights"</span><span class="p">,</span> <span class="n">columns</span><span class="o">=</span><span class="p">(</span><span class="s2">"specimen_id"</span><span class="p">,</span> <span class="s2">"mass"</span><span class="p">)))</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">weigh_all</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">project</span><span class="p">):</span>
-    <span class="k">return</span> <span class="n">Rows</span><span class="p">(</span><span class="n">project</span><span class="p">,</span> <span class="n">QuerySpec</span><span class="p">(</span><span class="n">table</span><span class="o">=</span><span class="s2">"molecules"</span><span class="p">,</span> <span class="n">fields</span><span class="o">=</span><span class="p">(</span><span class="s2">"id"</span><span class="p">,</span> <span class="s2">"smiles"</span><span class="p">)))</span>
+    <span class="k">return</span> <span class="n">Rows</span><span class="p">(</span><span class="n">project</span><span class="p">,</span> <span class="n">QuerySpec</span><span class="p">(</span><span class="n">table</span><span class="o">=</span><span class="s2">"specimens"</span><span class="p">,</span> <span class="n">fields</span><span class="o">=</span><span class="p">(</span><span class="s2">"id"</span><span class="p">,</span> <span class="s2">"slug"</span><span class="p">)))</span>
 </code></pre></div>
 <p>The source is a generator, or anything read one element at a time. <code>Rows</code>
 reads a table of the project in pages, gives the job its total, and stops at
@@ -772,6 +832,27 @@ model.</p>
 <p>Each group of results is written in one transaction, on the engine's
 delivery thread, and an element counts as done once its results are in. The
 tables must exist: the app creates them.</p>
+<h3 id="several-tasks-on-each-element">Several tasks on each element<a class="headerlink" href="#several-tasks-on-each-element" title="Permanent link">&para;</a></h3>
+<p><code>chain</code> makes one task of several that run one after the other on each element. Each gets the
+element, and <code>previous</code> (what the steps before it returned) if it names it:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow</span><span class="w"> </span><span class="kn">import</span> <span class="n">chain</span><span class="p">,</span> <span class="n">graph_sink</span><span class="p">,</span> <span class="n">task</span>
+
+
+<span class="nd">@task</span><span class="p">()</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">measure</span><span class="p">(</span><span class="n">specimen</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+    <span class="k">return</span> <span class="p">{</span><span class="s2">"measures"</span><span class="p">:</span> <span class="p">[{</span><span class="s2">"specimen_id"</span><span class="p">:</span> <span class="n">specimen</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="s2">"size"</span><span class="p">:</span> <span class="mi">3</span><span class="p">}]}</span>
+
+
+<span class="nd">@task</span><span class="p">()</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">grade</span><span class="p">(</span><span class="n">specimen</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">previous</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+    <span class="k">return</span> <span class="p">{</span><span class="s2">"grades"</span><span class="p">:</span> <span class="p">[{</span><span class="s2">"specimen_id"</span><span class="p">:</span> <span class="n">specimen</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="s2">"grade"</span><span class="p">:</span> <span class="n">previous</span><span class="p">[</span><span class="s2">"measures"</span><span class="p">][</span><span class="mi">0</span><span class="p">][</span><span class="s2">"size"</span><span class="p">]</span> <span class="o">*</span> <span class="mi">2</span><span class="p">}]}</span>
+
+
+<span class="n">measure_and_grade</span> <span class="o">=</span> <span class="n">chain</span><span class="p">(</span><span class="n">measure</span><span class="p">,</span> <span class="n">grade</span><span class="p">)</span>   <span class="c1"># for a graph_sink with the nodes `measures` and `grades`</span>
+</code></pre></div>
+<p>When a step fails, those that need it (<code>needs=</code>, by default every later one) are skipped, and what
+the others returned is written. What a task leaves on disk for the next step is deleted with <code>with cleanup() as later:
+later.callback(os.unlink, path)</code>, once the last step ends.</p>
 <p>A job may write its results itself: <code>output</code> is then a function
 <code>(params, project)</code> that returns an object with <code>write(results)</code> and,
 optionally, <code>finish()</code> and <code>tables</code>. <code>writer(sink, project)</code> gives the writer
@@ -800,6 +881,10 @@ of a sink, for one that changes the results before a sink writes them.</p>
 <tr>
 <td><code>ms.job_failures(key)</code></td>
 <td>The elements that failed: <code>attempt</code>, <code>error</code> (the traceback) and <code>input</code></td>
+</tr>
+<tr>
+<td><code>ms.provenance(key)</code></td>
+<td>What the job ran with and made: <code>params</code>, <code>options</code>, <code>executor</code>, times, counts, and the machine and versions it ran on</td>
 </tr>
 </tbody>
 </table>
@@ -886,7 +971,7 @@ the resources go as <code>#$</code> lines in <code>setup</code>.</p>
 <p>A job asks otherwise for itself with <code>resources</code>, the same fields, for that run
 only; a campaign is still the same campaign (its identity does not change). A
 job that is not a campaign has to go to a journal (<code>ms.submit</code> always does):</p>
-<div class="highlight"><pre><span></span><code><span class="n">ms</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">screen</span><span class="p">,</span> <span class="n">params</span><span class="p">,</span> <span class="n">executor</span><span class="o">=</span><span class="s2">"hpc"</span><span class="p">,</span> <span class="n">resources</span><span class="o">=</span><span class="p">{</span><span class="s2">"cpus"</span><span class="p">:</span> <span class="mi">32</span><span class="p">,</span> <span class="s2">"time"</span><span class="p">:</span> <span class="s2">"12:00:00"</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><span class="n">ms</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">sweep</span><span class="p">,</span> <span class="n">params</span><span class="p">,</span> <span class="n">executor</span><span class="o">=</span><span class="s2">"hpc"</span><span class="p">,</span> <span class="n">resources</span><span class="o">=</span><span class="p">{</span><span class="s2">"cpus"</span><span class="p">:</span> <span class="mi">32</span><span class="p">,</span> <span class="s2">"time"</span><span class="p">:</span> <span class="s2">"12:00:00"</span><span class="p">})</span>
 </code></pre></div>
 <h2 id="the-engine-without-a-project">The engine without a project<a class="headerlink" href="#the-engine-without-a-project" title="Permanent link">&para;</a></h2>
 <p><code>ms_flow.engine.Engine</code> runs a function on every element of an iterable, with
@@ -957,13 +1042,13 @@ no project and no journal.</p>
         
         
           
-          <a href="../payloads/" class="md-footer__link md-footer__link--next" aria-label="Next: Payloads">
+          <a href="../strata/" class="md-footer__link md-footer__link--next" aria-label="Next: Tables and storage">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Payloads
+                Tables and storage
               </div>
             </div>
             <div class="md-footer__button md-icon">
@@ -1011,7 +1096,7 @@ no project and no journal.</p>
       <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["content.code.copy","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
     
     
-      <script src="../assets/javascripts/bundle.ef37db6d.min.js"></script>
+      <script src="../assets/javascripts/bundle.3509a7a6.min.js"></script>
       
       
     
