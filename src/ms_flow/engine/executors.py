@@ -783,10 +783,11 @@ def _serve(conn, workers: int) -> None:
 
 
 def _hosted(task):
+    fresh = _fresh  # before the imports: every task here until one ends waited for the start-up, not only the first
     call, *task = pickle.loads(task)
     result, used = call(*task)
     # ponytail: where and how long only; cores and memory would be the process's, shared by its threads.
-    return result, {"where": used["where"], "seconds": used["seconds"], "fresh": used["fresh"]}
+    return result, {"where": used["where"], "seconds": used["seconds"], "fresh": fresh}
 
 
 # --- Worker side --------------------------------------------------------------------
